@@ -60,19 +60,34 @@ def arm_gains(profile: dict) -> dict[str, dict[str, float]]:
     return out
 
 
+def gripper_open_limit(profile: dict) -> float:
+    """The gripper soft limit at which the jaw is fully open (rad).
+
+    The vendor profile (maker-arm-sdk 0245316, the MIT wire) has angle 0 at the closed jaw and
+    opens toward negative angles, so the open limit is the gripper's ``q_lo``.
+    """
+    return float(profile["joints"][GRIPPER_INDEX]["q_lo"])
+
+
+def gripper_closed_limit(profile: dict) -> float:
+    """The gripper soft limit nearest the closed jaw (rad): ``q_hi``, see
+    ``gripper_open_limit``."""
+    return float(profile["joints"][GRIPPER_INDEX]["q_hi"])
+
+
 def gripper_angle(profile: dict, open_fraction: float) -> float:
     """Provisional linear map from opening fraction to the profile gripper's motor range.
 
-    Which end is open is unknown until the arm is calibrated (spec section 7); the sim's own
-    gripper is driven in metres and does not depend on this. The value only fills the seventh
+    Fraction 0 is the closed limit and 1 the open limit (``gripper_open_limit``). The real jaw
+    is a crank and a rail, so a measured gripper map replaces this on the arm; the sim's own
+    gripper is driven in metres and does not depend on it. The value only fills the seventh
     clamp slot, where it is in range by construction.
     """
-    g = profile["joints"][GRIPPER_INDEX]
+    closed, opened = gripper_closed_limit(profile), gripper_open_limit(profile)
     f = float(open_fraction)
-    # Endpoint-exact form of the same linear map: `q_lo + f * (q_hi - q_lo)` loses the last ULP
-    # at f=1.0 for this profile's endpoints (-2.092, -0.039), so f=0.0/1.0 no longer round-trip
-    # to exactly q_lo/q_hi.
-    return g["q_lo"] * (1.0 - f) + g["q_hi"] * f
+    # Endpoint-exact form of the linear map: `closed + f * (opened - closed)` can lose the last
+    # ULP at f=1.0, so f=0.0/1.0 would no longer round-trip to exactly the two limits.
+    return closed * (1.0 - f) + opened * f
 
 
 def clamp_joint_targets(

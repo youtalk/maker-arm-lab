@@ -29,9 +29,12 @@ TOKENS = (
     "GRIPPER_MAP_FAIL",
 )
 HOLD = ["--hold_steps", "0"]
-REAL_CENTER = [1.0, -1.1, 7.5, 1.1, 1.5, 2.0]
-"""A center inside the real profile's windows (still its motor-frame numbers, ruling R20) that
-keeps the arm clear of the desk."""
+REAL_CENTER = list(excitation.EXCITE_CENTER)
+"""A center inside the real profile's windows that keeps the arm clear of the desk. The vendor
+profile's limits are in the vendor zero, so ``EXCITE_CENTER`` fits them (ruling R20 no longer
+applies)."""
+OUTSIDE_CENTER = [0.0, -1.6, 7.5, 0.4, 0.0, 0.0]
+"""``EXCITE_CENTER`` with j3 past the real profile's upper limit (4.12 rad)."""
 
 
 def _run(script, args, timeout=300):
@@ -120,9 +123,9 @@ def test_the_excitation_script_refuses_a_poorly_conditioned_set(tmp_path, monkey
 
 
 def test_the_excitation_script_refuses_a_center_outside_the_profile(tmp_path):
-    # EXCITE_CENTER is in URDF joint coordinates; the real profile's j3 window is not (R20)
     out = tmp_path / "exc"
-    code, tokens, _ = _run(EXCITE, ["--rig", _rig(tmp_path), "--seed", 5, "--out_dir", out])
+    args = ["--rig", _rig(tmp_path), "--seed", 5, "--center", *OUTSIDE_CENTER]
+    code, tokens, _ = _run(EXCITE, [*args, "--out_dir", out])
     assert code == 1 and len(tokens) == 1
     payload = _payload(tokens[0])
     assert payload["reason"] == "design" and "j3" in payload["detail"] and not out.exists()
@@ -332,7 +335,7 @@ def _gripper_run(tmp_path, answer, extra=(), rig_out="rig_out.json", **rig_field
 
 
 def test_the_gripper_map_script_fits_the_caliper_line_and_writes_the_rig(tmp_path):
-    a, b = 0.025, 0.0523  # m per rad, m: 61 mm at the profile's open limit
+    a, b = -0.050667, -0.001733  # m per rad, m: the map measured on the arm, 83 mm at q_lo
 
     def caliper(angle, n):
         return {2: "abc", 3: "5000"}.get(n) or f"{1000.0 * (a * angle + b):.3f}"
@@ -343,8 +346,8 @@ def test_the_gripper_map_script_fits_the_caliper_line_and_writes_the_rig(tmp_pat
     out = _payload(tokens[0])
     assert out["a"] == pytest.approx(a, rel=1e-3) and out["b"] == pytest.approx(b, rel=1e-3)
     assert out["rms_mm"] < 0.01
-    q_hi = core_profile.load_profile()["joints"][6]["q_hi"]
-    assert out["full_gap_mm"] == pytest.approx(1000.0 * (a * q_hi + b), rel=1e-3)
+    q_open = core_profile.gripper_open_limit(core_profile.load_profile())
+    assert out["full_gap_mm"] == pytest.approx(1000.0 * (a * q_open + b), rel=1e-3)
     written = json.loads((tmp_path / "rig_out.json").read_text())
     assert written["gripper_map"] == pytest.approx([out["a"], out["b"]])
     assert json.loads((tmp_path / "rig.json").read_text()).get("gripper_map") is None

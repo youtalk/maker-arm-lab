@@ -217,8 +217,8 @@ def test_a_fourier_trajectory_refuses_coefficients_that_do_not_rest():
 
 REAL = core_profile.load_profile()
 REAL_MID = [0.5 * (j["q_lo"] + j["q_hi"]) for j in REAL["joints"][:6]]
-"""The real profile's limits are still its motor-frame numbers (ruling R20), so its center is
-the middle of its own windows, not EXCITE_CENTER."""
+"""The middle of the real profile's own windows, so the real case swings about a center that
+differs from the sim case's EXCITE_CENTER."""
 
 
 @pytest.mark.parametrize(
