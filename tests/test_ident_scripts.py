@@ -332,7 +332,7 @@ def _gripper_run(tmp_path, answer, extra=(), rig_out="rig_out.json", **rig_field
 
 
 def test_the_gripper_map_script_fits_the_caliper_line_and_writes_the_rig(tmp_path):
-    a, b = 0.025, 0.0523  # m per rad, m: 61 mm at the profile's open limit
+    a, b = -0.050667, -0.001733  # m per rad, m: the map measured on the arm, 83 mm at q_lo
 
     def caliper(angle, n):
         return {2: "abc", 3: "5000"}.get(n) or f"{1000.0 * (a * angle + b):.3f}"
@@ -343,8 +343,8 @@ def test_the_gripper_map_script_fits_the_caliper_line_and_writes_the_rig(tmp_pat
     out = _payload(tokens[0])
     assert out["a"] == pytest.approx(a, rel=1e-3) and out["b"] == pytest.approx(b, rel=1e-3)
     assert out["rms_mm"] < 0.01
-    q_hi = core_profile.load_profile()["joints"][6]["q_hi"]
-    assert out["full_gap_mm"] == pytest.approx(1000.0 * (a * q_hi + b), rel=1e-3)
+    q_open = core_profile.gripper_open_limit(core_profile.load_profile())
+    assert out["full_gap_mm"] == pytest.approx(1000.0 * (a * q_open + b), rel=1e-3)
     written = json.loads((tmp_path / "rig_out.json").read_text())
     assert written["gripper_map"] == pytest.approx([out["a"], out["b"]])
     assert json.loads((tmp_path / "rig.json").read_text()).get("gripper_map") is None

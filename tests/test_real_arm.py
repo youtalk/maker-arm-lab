@@ -22,27 +22,28 @@ def test_jaw_fraction_inverts_the_provisional_transmission_and_clips():
     for f in (0.0, 0.25, 1.0):
         assert real_arm.jaw_fraction(profile, gripper_angle(profile, f)) == pytest.approx(f)
     g = profile["joints"][6]
-    assert real_arm.jaw_fraction(profile, g["q_hi"] + 0.5) == 1.0
-    assert real_arm.jaw_fraction(profile, g["q_lo"] - 0.5) == 0.0
+    # the vendor profile opens toward negative angles: q_lo is open, q_hi closed
+    assert real_arm.jaw_fraction(profile, g["q_lo"] - 0.5) == 1.0
+    assert real_arm.jaw_fraction(profile, g["q_hi"] + 0.5) == 0.0
 
 
 def test_the_gripper_map_replaces_the_provisional_one():
     profile = sim_profile()
     g = profile["joints"][6]
-    a, b = 0.03, 0.065  # m per rad, m: the gap at angle 0
-    full = a * g["q_hi"] + b
+    a, b = -0.050667, -0.001733  # m per rad, m: the map measured on the arm (maker_arm_ros2)
+    full = a * g["q_lo"] + b
     mid = 0.5 * (g["q_lo"] + g["q_hi"])
     got = real_arm.jaw_fraction(profile, mid, gripper_map=(a, b))
     assert got == pytest.approx((a * mid + b) / full)
-    assert real_arm.jaw_fraction(profile, g["q_hi"], gripper_map=(a, b)) == pytest.approx(1.0)
-    assert real_arm.jaw_fraction(profile, g["q_hi"] + 1.0, gripper_map=(a, b)) == 1.0
-    assert real_arm.jaw_fraction(profile, g["q_lo"] - 5.0, gripper_map=(a, b)) == 0.0
+    assert real_arm.jaw_fraction(profile, g["q_lo"], gripper_map=(a, b)) == pytest.approx(1.0)
+    assert real_arm.jaw_fraction(profile, g["q_lo"] - 1.0, gripper_map=(a, b)) == 1.0
+    assert real_arm.jaw_fraction(profile, g["q_hi"] + 5.0, gripper_map=(a, b)) == 0.0
     # without the map the provisional line stays
     assert real_arm.jaw_fraction(profile, mid) == real_arm.jaw_fraction(
         profile, mid, gripper_map=None
     )
     with pytest.raises(ValueError, match="open limit"):
-        real_arm.jaw_fraction(profile, mid, gripper_map=(a, -1.0))
+        real_arm.jaw_fraction(profile, mid, gripper_map=(-a, b))
 
 
 def test_the_pick_jacobian_predicts_a_small_motion():
@@ -119,13 +120,13 @@ def test_a_raised_profile_is_refused_before_the_sdk_arm_connects():
 def test_gripper_angle_of_inverts_jaw_fraction_under_a_map_and_clamps():
     profile = sim_profile()
     g = profile["joints"][6]
-    for gripper_map in ((0.03, 0.065), (0.025, 0.0523), None):
+    for gripper_map in ((-0.050667, -0.001733), (-0.03, 0.002), None):
         for f in np.linspace(0.0, 1.0, 11):
             angle = real_arm.gripper_angle_of(profile, float(f), gripper_map)
             assert g["q_lo"] <= angle <= g["q_hi"]
             if gripper_map is None or f > 0.0:
                 assert real_arm.jaw_fraction(profile, angle, gripper_map) == pytest.approx(f)
-    # a map whose closed gap is positive cannot reach fraction 0: the command stops at q_lo
-    assert real_arm.gripper_angle_of(profile, 0.0, (0.03, 0.065)) == g["q_lo"]
+    # a map whose closed gap is positive cannot reach fraction 0: the command stops at q_hi
+    assert real_arm.gripper_angle_of(profile, 0.0, (-0.03, 0.002)) == g["q_hi"]
     with pytest.raises(ValueError):
         real_arm.gripper_angle_of(profile, 0.5, (0.0, 0.05))
