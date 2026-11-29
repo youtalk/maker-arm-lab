@@ -29,9 +29,12 @@ TOKENS = (
     "GRIPPER_MAP_FAIL",
 )
 HOLD = ["--hold_steps", "0"]
-REAL_CENTER = [1.0, -1.1, 7.5, 1.1, 1.5, 2.0]
-"""A center inside the real profile's windows (still its motor-frame numbers, ruling R20) that
-keeps the arm clear of the desk."""
+REAL_CENTER = list(excitation.EXCITE_CENTER)
+"""A center inside the real profile's windows that keeps the arm clear of the desk. The vendor
+profile's limits are in the vendor zero, so ``EXCITE_CENTER`` fits them (ruling R20 no longer
+applies)."""
+OUTSIDE_CENTER = [0.0, -1.6, 7.5, 0.4, 0.0, 0.0]
+"""``EXCITE_CENTER`` with j3 past the real profile's upper limit (4.12 rad)."""
 
 
 def _run(script, args, timeout=300):
@@ -120,9 +123,9 @@ def test_the_excitation_script_refuses_a_poorly_conditioned_set(tmp_path, monkey
 
 
 def test_the_excitation_script_refuses_a_center_outside_the_profile(tmp_path):
-    # EXCITE_CENTER is in URDF joint coordinates; the real profile's j3 window is not (R20)
     out = tmp_path / "exc"
-    code, tokens, _ = _run(EXCITE, ["--rig", _rig(tmp_path), "--seed", 5, "--out_dir", out])
+    args = ["--rig", _rig(tmp_path), "--seed", 5, "--center", *OUTSIDE_CENTER]
+    code, tokens, _ = _run(EXCITE, [*args, "--out_dir", out])
     assert code == 1 and len(tokens) == 1
     payload = _payload(tokens[0])
     assert payload["reason"] == "design" and "j3" in payload["detail"] and not out.exists()

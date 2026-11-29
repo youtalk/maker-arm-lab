@@ -78,12 +78,12 @@ def test_a_step_pushes_the_clamped_row_one_period_ahead_and_waits_for_the_tick()
 
 
 def test_commands_and_state_share_the_gripper_map():
-    rig = RigConfig(gripper_map=(0.03, 0.065))
+    rig = RigConfig(gripper_map=(-0.03, 0.002))
     env, arm, _ = make_env(rig=rig)
     env.step(_action(0.03))
     angle = arm.pushes[-1][2][6]
     assert angle == pytest.approx(
-        real_arm.gripper_angle_of(sim_profile(), 0.03 / JAW_FULL_GAP, (0.03, 0.065))
+        real_arm.gripper_angle_of(sim_profile(), 0.03 / JAW_FULL_GAP, (-0.03, 0.002))
     )
     assert angle != pytest.approx(gripper_angle(sim_profile(), 0.03 / JAW_FULL_GAP))
     clock = FakeClock()
@@ -108,7 +108,8 @@ def test_the_episode_truncates_at_its_length():
 
 def test_a_gripper_angle_past_its_range_keeps_the_state_fraction_in_range():
     g = sim_profile()["joints"][6]
-    for angle, want in ((g["q_hi"] + 0.5, 1.0), (g["q_lo"] - 0.5, 0.0)):
+    # the vendor profile opens toward negative angles: past q_lo is open, past q_hi closed
+    for angle, want in ((g["q_lo"] - 0.5, 1.0), (g["q_hi"] + 0.5, 0.0)):
         clock = FakeClock()
         env, _, _ = make_env(clock=clock, arm=FakeArm(clock, gripper=angle))
         assert policy_state(env.scene["robot"].data.joint_pos)[0, 6].item() == pytest.approx(want)
