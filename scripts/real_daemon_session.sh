@@ -91,7 +91,7 @@ DYNAMICS=${MS5_DYNAMICS:-$D/dynamics_urdf.json}
 serve=("$CLI" serve "--interface=$IF" "--profile=$PROFILE" "--dynamics=$DYNAMICS"
   "--gripper_map=$(cat "$D/gripper_map.txt")" "--telemetry=$C/logs/$NAME.jsonl")
 # The plugin connects only to a daemon with its own digest: give the launch the same files.
-[ "$IF" = sim ] || launch+=("profile:=$PROFILE" "dynamics:=$DYNAMICS")
+launch+=("profile:=$PROFILE" "dynamics:=$DYNAMICS")
 if [ -n "$PARAMS" ]; then
   serve+=("--params=$PARAMS")
   launch+=("params:=$PARAMS")
