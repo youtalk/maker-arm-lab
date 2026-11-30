@@ -31,8 +31,11 @@ keep theirs), at most ``MAX_GROWTHS`` times.
 
 Only free-motion samples enter: the controller's gate is 1 (``trk/gate``, joined on ``t ==
 trk/tick_t``), the command was not clamped, and the tick is outside every prompt segment.
-The acceleration is the centred difference of the velocity after a ``SMOOTH_TICKS`` moving
-average; a sample whose window crosses a gap in the log is dropped. The torque is the
+The acceleration is the second centred difference of the reference the controller tracks
+(``trk/q_r``), not of the feedback: on the arm the velocity feedback carries 0.04 to 0.09 rad/s
+of noise, and its difference was 82 to 95 % noise against the 0.5 rad/s^2 of a slow excitation
+(2026-11-29; the inertia columns then explain nothing and the bodies read unphysical). A
+sample whose stencil crosses a gap in the log is dropped. The torque is the
 torque that moved the arm through each held command, paired with the state averaged over
 that hold (``hold_model``).
 
@@ -81,7 +84,6 @@ constant-velocity sweep of one joint at two ``kp`` caps (ddq = 0, so the hold co
 viscous term is the same at both caps; with ``None`` it moves by ``(kp_1 - kp_2) T / 2``.
 ``scripts/real_ident.py`` takes ``--hold_steps`` with no default and reports the fit under
 both ``none`` and the chosen value."""
-SMOOTH_TICKS = 9
 MAX_GROWTHS = 5
 RIDGE_GROWTH = 10.0
 PRIOR_MIN_RATIO = 0.1
@@ -324,8 +326,9 @@ def free_motion_ticks(
     """Every tick of one session log, with the free-motion rule ``fit`` uses on it: ``t`` (N,),
     ``q``, ``dq``, ``tau``, ``kp``, ``kd`` and ``ddq`` (N, 6), ``free`` (N,) the ticks with a
     tracking row whose gate is 1, not clamped and outside every prompt segment, ``valid``
-    (N,) the ticks whose ``ddq`` (a centred moving average of ``SMOOTH_TICKS`` of dq, then a
-    centred difference) spans only regular steps, ``regular`` (N - 1,) the steps within half a
+    (N,) the ticks whose ``ddq`` (the second centred difference of ``trk/q_r``, the reference
+    the controller tracks) spans only regular steps between ticks that have a tracking row,
+    ``regular`` (N - 1,) the steps within half a
     period of the median, ``segments`` the log's segment rows and ``attrs`` its revisions.
     ``columns`` names more root columns to return as they are (``temp``, ...). With
     ``segment_prefix``, ``free`` keeps only the ticks inside a ``traj`` segment whose label
@@ -346,6 +349,7 @@ def free_motion_ticks(
         clamped = np.asarray(f["clamped"][:], dtype=bool)
         trk_t = f["trk/tick_t"][:]
         gate = f["trk/gate"][:]
+        q_r = f["trk/q_r"][:, :ARM_DOF].astype(np.float64)
         ripple = f["trk/tau_rip"][:].astype(np.float64) if "trk/tau_rip" in f else None
         segments = f["segments"][:]
         attrs = {k: _decode(f.attrs[k]) for k in ("lab_revision", "sdk_revision") if k in f.attrs}
@@ -353,15 +357,17 @@ def free_motion_ticks(
     if clamped.ndim > 1:
         clamped = clamped.any(axis=1)
     n = t.shape[0]
-    free = np.zeros(n, dtype=bool)
+    free, joined = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
+    ref = np.zeros_like(q)
     if trk_t.shape[0]:
         # join on t == tick_t, not on the index: a fault-hold tick has no tracking row
         order = np.argsort(trk_t, kind="stable")
         trk_t, gate = trk_t[order], gate[order]
         idx = np.minimum(np.searchsorted(trk_t, t), trk_t.shape[0] - 1)
-        free = (trk_t[idx] == t) & (gate[idx] == 1.0) & ~clamped
+        joined = trk_t[idx] == t
+        free = joined & (gate[idx] == 1.0) & ~clamped
+        ref = q_r[order][idx]
         if ripple is not None:
-            joined = trk_t[idx] == t
             tau[joined] -= ripple[order][idx][joined]
     for seg in segments:
         if _decode(seg["kind"]) == "prompt":
@@ -372,8 +378,7 @@ def free_motion_ticks(
             if _decode(seg["kind"]) == "traj" and _decode(seg["label"]).startswith(segment_prefix):
                 named |= (t >= seg["start_t"]) & (t <= seg["end_t"])
         free &= named
-    # The acceleration: a centred moving average of dq, then a centred difference.
-    half = SMOOTH_TICKS // 2
+    # The acceleration: the reference's centred difference, twice.
     valid = np.zeros(n, dtype=bool)
     ddq = np.zeros_like(dq)
     step = np.diff(t)
@@ -381,15 +386,14 @@ def free_motion_ticks(
     if n >= 2:
         dt = float(np.median(step))
         regular = np.abs(step - dt) < 0.5 * dt
-    if n > SMOOTH_TICKS + 2:
-        kernel = np.ones(SMOOTH_TICKS) / SMOOTH_TICKS
-        smooth = np.stack([np.convolve(dq[:, j], kernel, mode="same") for j in range(ARM_DOF)], 1)
-        ddq[1:-1] = (smooth[2:] - smooth[:-2]) / (t[2:] - t[:-2])[:, None]
-        # sample i reads dq over i - half - 1 .. i + half + 1: every step in that span regular
-        span = SMOOTH_TICKS + 1
-        bad = np.concatenate([[0], np.cumsum(~regular)])
-        ok = (bad[span:] - bad[:-span]) == 0  # steps i - half - 1 .. i + half, for i = half + 1..
-        valid[half + 1 : half + 1 + ok.size] = ok
+    if n > 4:
+        span = (t[2:] - t[:-2])[:, None]
+        vel = np.zeros_like(ref)
+        vel[1:-1] = (ref[2:] - ref[:-2]) / span
+        ddq[1:-1] = (vel[2:] - vel[:-2]) / span
+        # sample i reads the reference at i - 2 .. i + 2: those ticks joined, their steps regular
+        bad = np.concatenate([[0], np.cumsum(~(regular & joined[1:] & joined[:-1]))])
+        valid[2:-2] = (bad[4:] - bad[:-4]) == 0  # steps i - 2 .. i + 1
     return {
         "t": t,
         "q": q,
