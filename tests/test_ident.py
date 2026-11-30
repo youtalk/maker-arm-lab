@@ -631,3 +631,26 @@ def test_the_ripple_feed_forward_is_not_part_of_the_torque_the_fit_reads(tmp_pat
     keep = np.arange(n) != 5
     assert ticks["tau"][keep] == pytest.approx(1.0 - rip[keep])
     assert ticks["tau"][5] == pytest.approx(1.0) and not ticks["free"][5]
+
+
+def test_a_read_at_rest_is_the_gravity_torque_whatever_the_reported_velocity(tmp_path):
+    """A held pose whose reported velocity is one step either side of zero (the real motors'
+    feedback): at rest the model with friction reads the gravity residual alone, and two
+    models that differ only in friction cannot be told apart."""
+    n = 400
+    t = np.arange(n) * 0.005
+    q = np.tile(np.asarray(excitation.EXCITE_CENTER), (n, 1))
+    dq = 0.016 * np.where(np.arange(n) % 2 == 0, 1.0, -1.0)[:, None] * np.ones((1, 6))
+    plain = dm.dynamics(dm.urdf_bodies())
+    rough = dm.dynamics(dm.urdf_bodies(), [(0.2, 0.0, 0.01, 0.2, 0.05)] * 6)
+    gravity = np.array(plain.inverse(q[0].tolist(), [0.0] * 6, [0.0] * 6))
+    segments = [(0.0, t[-1], "traj", "static_00.npz")]
+    log = write_session_log(
+        tmp_path / "s.h5", t, q, dq, np.tile(gravity, (n, 1)), segments=segments
+    )
+    kw = {"hold_steps": None, "segment_prefix": "static_"}
+    moving = fit.residual_rms([log], rough, **kw)
+    resting = fit.residual_rms([log], rough, at_rest=True, **kw)
+    assert min(moving) > 0.15 and max(resting) < 1e-9
+    assert max(fit.prediction_spread([log], rough, plain, at_rest=True, **kw)) < 1e-9
+    assert min(fit.prediction_spread([log], rough, plain, **kw)) > 0.15

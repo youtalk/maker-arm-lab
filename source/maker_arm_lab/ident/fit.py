@@ -656,20 +656,34 @@ def fit(
     )
 
 
+def _predict(dynamics: maker_arm_rs.Dynamics, q, dq, ddq, at_rest: bool) -> np.ndarray:
+    """``inverse + friction`` at the sample, or at rest the gravity torque at ``q``."""
+    if at_rest:
+        zero = [0.0] * ARM_DOF
+        return np.asarray(dynamics.inverse(q, zero, zero))
+    return np.add(dynamics.inverse(q, dq, ddq), dynamics.friction(dq))
+
+
 def residual_rms(
     logs: Sequence[Path],
     dynamics: maker_arm_rs.Dynamics,
     hold_steps: int | None = HOLD_STEPS,
     segment_prefix: str | None = None,
+    at_rest: bool = False,
 ) -> list[float]:
     """Per joint, N m: the RMS of the torque (``load_free_motion``) less ``inverse +
     friction`` of ``dynamics``, over the free-motion samples of ``logs`` (only those of the
-    ``traj`` segments named by ``segment_prefix``, if given)."""
+    ``traj`` segments named by ``segment_prefix``, if given).
+
+    ``at_rest`` reads the model at zero velocity and zero acceleration, so its prediction is
+    its gravity torque: the read of a held pose (``docs/ms5-foundations.md`` section 7.9).
+    The reported velocity of a motor at rest is never zero (it has a step of 0.016 or 0.0215
+    rad/s), and a friction law on it predicts a torque that flips sign."""
     sq, n = np.zeros(ARM_DOF), 0
     for path in logs:
         d = load_free_motion(path, hold_steps, segment_prefix)
         for q, dq, ddq, tau in zip(*(d[k].tolist() for k in ("q", "dq", "ddq", "tau"))):
-            pred = np.add(dynamics.inverse(q, dq, ddq), dynamics.friction(dq))
+            pred = _predict(dynamics, q, dq, ddq, at_rest)
             sq += (np.asarray(tau) - pred) ** 2
         n += d["samples"]
     if n == 0:
@@ -683,17 +697,18 @@ def prediction_spread(
     b: maker_arm_rs.Dynamics,
     hold_steps: int | None = HOLD_STEPS,
     segment_prefix: str | None = None,
+    at_rest: bool = False,
 ) -> list[float]:
     """Per joint, N m: the largest |difference| between the ``inverse + friction`` of ``a``
-    and of ``b`` over the samples ``residual_rms`` reads. Zero on a joint the samples cannot
-    tell the two models apart on: at rest, the base yaw joint carries no gravity torque under
-    any masses, and Coulomb friction and armature act only in motion."""
+    and of ``b`` over the samples ``residual_rms`` reads (``at_rest`` as there). Zero on a
+    joint the samples cannot tell the two models apart on: at rest, the base yaw joint
+    carries no gravity torque under any masses, and Coulomb friction and armature act only
+    in motion."""
     spread = np.zeros(ARM_DOF)
     for path in logs:
         d = load_free_motion(path, hold_steps, segment_prefix)
         for q, dq, ddq in zip(*(d[k].tolist() for k in ("q", "dq", "ddq"))):
-            pa = np.add(a.inverse(q, dq, ddq), a.friction(dq))
-            pb = np.add(b.inverse(q, dq, ddq), b.friction(dq))
+            pa, pb = _predict(a, q, dq, ddq, at_rest), _predict(b, q, dq, ddq, at_rest)
             spread = np.maximum(spread, np.abs(pa - pb))
     return [float(v) for v in spread]
 
