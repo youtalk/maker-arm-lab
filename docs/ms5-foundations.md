@@ -373,13 +373,31 @@ This section fixes a fourth attempt before any of its numbers exists.
 - The attempt runs on a later day than 2026-11-29, in one motor power-up. It follows the
   procedure of section 7.10: the ripple-map run, the lines, then the identification runs
   with the lines on.
-- The fit runs record `exc_00` to `exc_07` of the seed 20261016 again. The held-out run is
-  `exc_08`, `exc_09` and `static_00` to `static_02` of the seed 20261202.
+- The fit runs record `exc_00` to `exc_07` of the seed 20261016 again. The held-out set is
+  `exc_08`, `exc_09` and `static_00` to `static_23` of the seed 20261202. The second
+  addition below gives the reason for 24 static poses.
 - No log of 2026-11-29 is read for this verdict. Those logs chose the change.
 - The rule is that of section 7.9: both groups, margin 0, `TIE_NM` 0.01, the static group at
   rest. `hold_steps` stays `none`.
 - If the daemon refuses the fitted lines, or the rule fails, the attempt ends. No further
   attempt runs that day.
+
+A second addition came on 2026-11-30, before any number of the fourth attempt. A diagnostic
+run of 2026-11-29 read a plan that no fit and no verdict used (seed 20261203). It is not a
+verdict.
+
+- On the trajectories the change did what the study said. The identified model read
+  0.150 N m on j4 against 0.209 N m for the URDF model. With the acceleration of the
+  velocity feedback the same data read 0.274 N m against 0.214 N m.
+- The static group failed on j4, 0.180 N m against 0.111 N m. The torque of j4 at rest
+  scatters about the gravity torque of the identified model by up to 0.25 N m, in both
+  directions. That is the stiction of the joint. The error of the URDF model on j4 at those
+  poses has the same size. Three poses cannot separate the two models on j4.
+- So the held-out set holds 24 static poses (`scripts/real_excitation.py --static_poses
+  24`). The held-out runs are the three that `--run_s 150` cuts, in the one power-up of
+  the attempt.
+- The rule and its reader do not change. The static group is the RMS over every static
+  sample, with both models at rest.
 
 ## Results
 
