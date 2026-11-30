@@ -1,5 +1,6 @@
-"""The Conduit stream into the loop process (MS5 design section 4.2): the only module under
-``source/`` that imports rclpy.
+"""The Conduit stream into the loop process (MS5 design section 4.2) and the trajectory
+client of a run through the serve daemon: the only module under ``source/`` that imports
+rclpy.
 
 The Conduit topic contract (Conduit design 2026-09-26-ar-aligned-depth, its section 5):
 namespace ``/conduit``, frame ``camera_back_optical_frame``, four topics, and every message of
@@ -119,5 +120,100 @@ class ConduitSubscriber:
     def close(self) -> None:
         self._executor.shutdown()
         self._thread.join(timeout=2.0)
+        self._node.destroy_node()
+        rclpy.try_shutdown()
+
+
+class TrajectoryClient:
+    """The surface ``real.daemon_run`` plays a plan on: one ``FollowJointTrajectory`` goal at
+    a time on ``arm_controller``, and the measured angles of ``joint_names`` from
+    ``/joint_states``. Nothing spins on its own: the caller calls ``spin``. The ros2_control
+    messages load here, so the Conduit path needs no ros2_control."""
+
+    def __init__(
+        self,
+        joint_names,
+        action: str = "/arm_controller/follow_joint_trajectory",
+        node_name: str = "maker_arm_lab_daemon_run",
+        wait_s: float = 10.0,
+    ):
+        from control_msgs.action import FollowJointTrajectory
+        from rclpy.action import ActionClient
+        from sensor_msgs.msg import JointState
+        from trajectory_msgs.msg import JointTrajectoryPoint
+
+        self._goal_type, self._point_type = FollowJointTrajectory.Goal, JointTrajectoryPoint
+        self._names = list(joint_names)
+        self._q: list[float] | None = None
+        self._at = 0.0
+        self._handle = self._result = None
+        if not rclpy.ok():
+            rclpy.init()
+        self._node = rclpy.create_node(node_name)
+        # A message without the arm's joints is dropped: stale angles then stop the run.
+        self._node.create_subscription(
+            JointState,
+            "/joint_states",
+            relay("joint_states", self._angles, self._keep, lambda _key, _err: None),
+            10,
+        )
+        self._client = ActionClient(self._node, FollowJointTrajectory, action)
+        if not self._client.wait_for_server(timeout_sec=wait_s):
+            raise RuntimeError(f"no action server {action}")
+        end = time.monotonic() + wait_s
+        while self._q is None and time.monotonic() < end:
+            self.spin(0.1)
+        if self._q is None:
+            raise RuntimeError("no /joint_states")
+
+    def _angles(self, msg) -> list[float]:
+        return [float(msg.position[msg.name.index(n)]) for n in self._names]
+
+    def _keep(self, q: list[float]) -> None:
+        self._q, self._at = q, time.monotonic()
+
+    def spin(self, seconds: float) -> None:
+        rclpy.spin_once(self._node, timeout_sec=seconds)
+
+    def measured(self) -> tuple[list[float], float] | None:
+        """The measured angles and their age in seconds, or None before the first message."""
+        return None if self._q is None else (self._q, time.monotonic() - self._at)
+
+    def send(self, t, q) -> None:
+        """Send rows ``q`` (N, 6) at times ``t`` (N,) from 0, at rest at the last row. Raises
+        RuntimeError when the controller does not accept the goal."""
+        from rclpy.duration import Duration
+
+        t, q = np.asarray(t, dtype=np.float64), np.asarray(q, dtype=np.float64)
+        v = np.gradient(q, t, axis=0) if t.size > 1 else np.zeros_like(q)
+        v[-1] = 0.0
+        goal = self._goal_type()
+        goal.trajectory.joint_names = self._names
+        for ti, qi, vi in zip(t, q, v):
+            point = self._point_type(positions=qi.tolist(), velocities=vi.tolist())
+            # The lead lets the controller take the first row without a step.
+            point.time_from_start = Duration(seconds=float(ti) + 0.05).to_msg()
+            goal.trajectory.points.append(point)
+        self._handle = self._result = None
+        sent = self._client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(self._node, sent, timeout_sec=5.0)
+        handle = sent.result() if sent.done() else None
+        if handle is None or not handle.accepted:
+            raise RuntimeError("the controller did not accept the goal")
+        self._handle, self._result = handle, handle.get_result_async()
+
+    def result(self) -> int | None:
+        """None while the goal runs (or before one), then its error code: 0 is success."""
+        if self._result is None or not self._result.done():
+            return None
+        return int(self._result.result().result.error_code)
+
+    def cancel(self) -> None:
+        """Cancel a running goal: ``arm_controller`` then holds the arm where it is."""
+        if self._handle is not None and self.result() is None:
+            self._handle.cancel_goal_async()
+            self.spin(0.2)
+
+    def close(self) -> None:
         self._node.destroy_node()
         rclpy.try_shutdown()
