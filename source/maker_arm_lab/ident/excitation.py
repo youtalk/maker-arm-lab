@@ -17,6 +17,8 @@ two constraints; ``fourier_trajectory`` refuses coefficients that miss them.
 ``design_excitation`` draws the coefficients and scales each joint into its soft-limit window
 (less ``margin_rad``, and at most ``amplitude_rad`` from the center) and under ``v_scale`` of
 the profile's velocity cap, so that every trajectory passes ``real.session.check_traj``.
+``v_max`` and ``a_max`` add an absolute speed and acceleration ceiling: a run through the
+serve daemon must stay under the ROS joint limits (``real.daemon_run``).
 
 numpy and ``maker_arm_lab.core`` only.
 """
@@ -131,12 +133,15 @@ def design_excitation(
     *,
     duration_s: float = 20.0,
     amplitude_rad: float | None = EXCITE_AMPLITUDE_RAD,
+    v_max: float | None = None,
+    a_max: float | None = None,
 ) -> list[dict]:
     """``count`` excitations about ``q_center``, each a dict of ``t``, ``q``, ``dq``, ``ddq``,
     ``grip`` (the gripper held at the model's lumped opening), ``a``, ``b`` and ``q0``. Every
-    joint is scaled to fill the smaller of its window (``_windows``) and ``v_scale`` of the
-    profile's ``max_velocity``; the swing is centred on ``q_center``. ``amplitude_rad`` None
-    swings to the soft limits less ``margin_rad``."""
+    joint is scaled to fill the smallest of its window (``_windows``), ``v_scale`` of the
+    profile's ``max_velocity``, ``v_max`` (rad/s) and ``a_max`` (rad/s^2), where given; the
+    swing is centred on ``q_center``. ``amplitude_rad`` None swings to the soft limits less
+    ``margin_rad``."""
     if count < 1 or harmonics < 2:
         raise ValueError("need count >= 1 and harmonics >= 2 (one harmonic cannot rest)")
     if not 0.0 < v_scale <= 1.0:
@@ -144,6 +149,8 @@ def design_excitation(
     q_center = np.asarray(q_center, dtype=np.float64)
     half = _windows(profile, q_center, margin_rad, amplitude_rad)
     v_cap = v_scale * float(profile["max_velocity"])
+    if v_max is not None:
+        v_cap = min(v_cap, float(v_max))
     grip = _profile.gripper_angle(profile, dynamics_model.JAW_FRACTION)
     zero = np.zeros(ARM_DOF)
     out = []
@@ -151,9 +158,12 @@ def design_excitation(
         a, b = rest_coefficients(
             rng.normal(0.0, 1.0, (ARM_DOF, harmonics)), rng.normal(0.0, 1.0, (ARM_DOF, harmonics))
         )
-        _, f, df, _ = fourier_trajectory(zero, a, b, wf_hz, duration_s)
+        _, f, df, ddf = fourier_trajectory(zero, a, b, wf_hz, duration_s)
         hi, lo = f.max(axis=0), f.min(axis=0)
-        k = FILL * np.minimum(half / (0.5 * (hi - lo)), v_cap / np.abs(df).max(axis=0))
+        k = np.minimum(half / (0.5 * (hi - lo)), v_cap / np.abs(df).max(axis=0))
+        if a_max is not None:
+            k = np.minimum(k, float(a_max) / np.abs(ddf).max(axis=0))
+        k = FILL * k
         a, b = a * k[:, None], b * k[:, None]
         q0 = q_center - k * 0.5 * (hi + lo)
         t, q, dq, ddq = fourier_trajectory(q0, a, b, wf_hz, duration_s)

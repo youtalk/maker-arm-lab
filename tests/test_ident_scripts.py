@@ -112,6 +112,48 @@ def test_the_excitation_script_writes_a_fit_plan_and_a_held_out_plan(tmp_path):
             assert np.array_equal(a["q"], b["q"])
 
 
+def test_the_excitation_script_designs_for_a_run_through_the_daemon(tmp_path):
+    """``--profile`` is the daemon's file: the files stay under the ROS joint limits and the
+    plans are cut into runs."""
+    from maker_arm_lab.real import daemon_run
+
+    profile = core_profile.load_profile()
+    profile_path = tmp_path / "profile.json"
+    profile_path.write_text(json.dumps(profile))
+    out = tmp_path / "exc"
+    args = ["--profile", profile_path, "--seed", 5, "--center", *REAL_CENTER,
+            "--v_max", 1.8, "--a_max", 3.6, "--run_s", 100, "--out_dir", out]  # fmt: skip
+    code, tokens, err = _run(EXCITE, args)
+    assert code == 0 and len(tokens) == 1 and tokens[0].startswith("EXCITE_OK"), err
+    payload = _payload(tokens[0])
+    # 100 s holds two 5 s holds and three 20 s files with their 8 s walks.
+    fit_plans = ["plan_fit_0.json", "plan_fit_1.json", "plan_fit_2.json"]
+    assert payload["plans"] == [*fit_plans, "plan_heldout.json"]
+    seen = []
+    for name in payload["plans"]:
+        for seg in session.load_plan(out / name, profile):
+            if seg["kind"] == "traj":
+                daemon_run.check_ros_limits(seg["traj"], seg["label"])
+                seen.append(seg["label"])
+    assert seen == [*payload["fit"], *payload["heldout"]]
+    with np.load(out / "exc_00.npz") as data:
+        assert np.abs(data["dq"]).max() <= 1.8 and np.abs(data["ddq"]).max() <= 3.6
+    plan = json.loads((out / "plan_fit_1.json").read_text())
+    assert [seg.get("traj") for seg in plan["segments"][1:-1]] == payload["fit"][3:6]
+    assert plan["excitation"]["run_s"] == 100 and plan["excitation"]["a_max"] == 3.6
+    assert payload["avoid_m"] == []
+    # A camera 0.1 m above the center pose's wrist is in the way; one 2 m away is not.
+    near = [*args[:-1], tmp_path / "near", "--avoid", 0.27, 0.0, 0.72, 0.25]
+    code, tokens, _ = _run(EXCITE, near)
+    assert code == 1 and _payload(tokens[0])["reason"] == "avoid"
+    assert not (tmp_path / "near").exists()
+    far = [*args[:-1], tmp_path / "far", "--avoid", 0.0, 2.0, 0.5, 0.25]
+    assert _payload(_run(EXCITE, far)[1][0])["avoid_m"][0] > 1.0
+    both = ["--rig", _rig(tmp_path), "--profile", profile_path, "--seed", 5, "--out_dir", out]
+    code, tokens, _ = _run(EXCITE, both)
+    assert code == 1 and _payload(tokens[0])["reason"] == "usage"
+
+
 def test_the_excitation_script_refuses_a_poorly_conditioned_set(tmp_path, monkeypatch, capsys):
     script = load_script(EXCITE)
     monkeypatch.setattr(script, "COND_MAX", 1.0)
