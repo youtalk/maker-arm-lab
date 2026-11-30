@@ -399,3 +399,25 @@ Three poses cannot judge a joint whose ripple is that large. Less the ripple, th
 identified j4 still reads about 0.2 N m under the measured torque at five of six poses.
 Section 7.4 chose to identify with no ripple lines. That choice left the ripple in the fit
 data and in the static read.
+
+### Identification, third verdict (2026-11-29): the rule failed
+
+This is the attempt of section 7.10, in one motor power-up. A ripple-map run gave the lines
+(first-line amplitudes of 0.06 to 0.34 N m, the sum on j4 0.476 N m). The two fit runs and
+the held-out run carried them (48531 fit samples, condition number 83.9). Every read takes
+the torque less the ripple feed-forward. Residual torque RMS, N m:
+
+| Group | j1 | j2 | j3 | j4 | j5 | j6 | Verdict |
+|---|---|---|---|---|---|---|---|
+| Trajectories, identified | 0.0816 | 0.4406 | 0.3391 | 0.2636 | 0.0792 | 0.0974 | fail |
+| Trajectories, URDF | 0.1290 | 0.8785 | 0.9075 | 0.2517 | 0.1243 | 0.1334 | |
+| Static poses, identified | tied | 0.1606 | 0.2176 | 0.1130 | tied | tied | pass |
+| Static poses, URDF | tied | 0.8394 | 0.8984 | 0.2199 | tied | tied | |
+
+The static group passed. The trajectory group failed on j4 by 0.012 N m, so the rule failed.
+By section 7.10 no further attempt ran that evening. No identified model is adopted, and no
+arm of section 7.8 runs.
+
+Outside the rule: with the lines on, the static residual of j4 fell from 0.498 to 0.113 N m,
+so the ripple was the larger part of it. The fit holds every armature at zero and the
+viscous term of j4 at zero, and its prior did not settle. The model of j4 is the weak part.
