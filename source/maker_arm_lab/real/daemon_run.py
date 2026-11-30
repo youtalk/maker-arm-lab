@@ -13,8 +13,10 @@ run never opens the bus, never enables and never releases. It plays the plan of
 - ``result()``: None while the goal runs, then its error code (0 is success).
 - ``cancel()`` and ``spin(seconds)``.
 
-Before a ``traj`` the arm walks from its measured pose to row 0 by a minimum-jerk move
-(``real.session.approach_rows``), marked as its own ``approach`` segment. A segment's start
+Before a ``traj`` the arm walks to row 0 by a minimum-jerk move
+(``real.session.approach_rows``), marked as its own ``approach`` segment. The walk starts at
+the last row of the goal before it, which the controller holds, and at the measured pose
+when no whole goal came before. A segment's start
 and end are ``time.time_ns()``, the clock of the telemetry's clock pairs. The marks file is
 rewritten after every segment, so a run that dies keeps the segments before.
 
@@ -151,6 +153,7 @@ class _Run:
         self.client, self.marks, self.status, self.lines = client, marks, status, lines
         self.stop_temp, self.out, self.interrupted = stop_temp, out, interrupted
         self._next_watch = 0.0
+        self.commanded = None  # the last row of the last whole goal: the controller holds it
 
     def watch(self) -> None:
         """Raise RunFailure when the arm must stop."""
@@ -176,6 +179,7 @@ class _Run:
             self.watch()
 
     def send(self, t: np.ndarray, q: np.ndarray) -> None:
+        self.commanded = None
         try:
             self.client.send(t, q)
         except RuntimeError as err:
@@ -186,12 +190,21 @@ class _Run:
             raise RunFailure("ros", "the goal did not finish")
         if code != 0:
             raise RunFailure("ros", f"the goal ended with error code {code}")
+        self.commanded = np.array(q[-1], dtype=np.float64)
 
     def walk(self, label: str, target) -> None:
-        measured = self.client.measured()
-        if measured is None:
-            raise RunFailure("ros", "no joint states")
-        here, target = np.asarray(measured[0]), np.asarray(target, dtype=np.float64)
+        """Walk to ``target`` from the controller's last command. The arm holds a pose with a
+        static error, and ``arm_controller`` starts a goal from its last command
+        (``interpolate_from_desired_state``): a walk from the measured pose steps the command
+        by that error. Only the first goal, and the one after a cut goal, start at the
+        measured pose."""
+        target = np.asarray(target, dtype=np.float64)
+        here = self.commanded
+        if here is None:
+            measured = self.client.measured()
+            if measured is None:
+                raise RunFailure("ros", "no joint states")
+            here = np.asarray(measured[0])
         if float(np.abs(target - here).max()) <= AT_START_RAD:
             return
         rows = session.approach_rows(here, target, APPROACH_SPEED_RAD_S)

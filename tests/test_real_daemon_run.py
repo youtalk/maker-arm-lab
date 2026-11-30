@@ -102,6 +102,38 @@ def test_a_plan_becomes_goals_and_marks(tmp_path):
     assert np.diff(first[0]) == pytest.approx(0.01) and first[0][-1] == pytest.approx(0.5)
 
 
+class SaggingClient(FakeClient):
+    """An arm that holds every pose with a static error: it stops ``SAG`` short on joint 1."""
+
+    SAG = 0.02
+
+    def send(self, t, q):
+        super().send(t, q)
+        self.q[1] -= self.SAG
+
+
+def test_a_walk_starts_from_the_last_command_not_from_the_sagged_pose(tmp_path):
+    assert SaggingClient.SAG > daemon_run.AT_START_RAD
+    away, far = [MID[0] + 0.2, *MID[1:6]], [MID[0] - 0.2, *MID[1:6]]
+    segments = [
+        {"traj": _traj(tmp_path, "exc_00.npz", away)},
+        {"traj": _traj(tmp_path, "exc_01.npz", away)},
+        {"traj": _traj(tmp_path, "exc_02.npz", far)},
+    ]
+    client = SaggingClient()
+    _, marks = _play(tmp_path, segments, client)
+    rows = [(s["kind"], s["label"]) for s in json.loads(marks.path.read_text())["segments"]]
+    # The controller holds its last command. The second file starts at that command, so the
+    # sag is no reason to walk. The walk to the third file starts at that command too.
+    assert rows == [
+        ("approach", "exc_00.npz"), ("traj", "exc_00.npz"), ("traj", "exc_01.npz"),
+        ("approach", "exc_02.npz"), ("traj", "exc_02.npz"),
+    ]  # fmt: skip
+    first_walk, _, _, walk, _ = client.goals
+    assert first_walk[1][0] == pytest.approx(MID[:6])  # no command yet: the measured pose
+    assert walk[1][0] == pytest.approx(away) and walk[1][-1] == pytest.approx(far)
+
+
 def test_the_goal_rows_keep_the_last_row_and_the_ros_limits_hold():
     q = np.arange(8.0)[:, None] * np.ones((1, 6))
     t, rows = daemon_run.goal_rows(q)
