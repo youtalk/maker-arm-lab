@@ -250,6 +250,11 @@ gave four facts that this section uses:
   choice of 2026-11-29). With the default `k_o` of 50, the velocity step of the feedback
   gives a deadband of about 2.9 N m on j2. A 5 N push cannot pass it.
 - `K_DEADBAND` stays 4, read on the identified model's free-motion residual at that `k_o`.
+- The 5 N push of section 4 is a known load (amended 2026-11-30, before the first run of
+  arm 1). The operator hangs a mass of 0.50 to 0.53 kg on the gripper for 5 s: a 500 mL
+  bottle of water. Its weight is 4.9 to 5.2 N, straight down. No scale reads the push,
+  because the owner has no scale that reads 0.5 kg. The prompt of run A keeps its text, and
+  the operator types the weight in N.
 - Both bars of section 4 stay.
 
 ### 7.6 The jitter table (changes section 5)
