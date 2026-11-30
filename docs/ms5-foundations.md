@@ -174,7 +174,325 @@ observer parameters and the trained residual; its `residual_active_share` must b
 the read timed a residual that skipped every tick. A layer that breaks the bar is not
 adopted, whatever its jitter gain.
 
+## 7. The daemon path (amended 2026-11-29, before the first official read on the arm)
+
+Source: the residual suppression design (claude-memory,
+`specs/2026-11-29-residual-suppression-real-arm-design.md`, with its revision 1). The arm of
+sections 1 to 6 never ran a model-based session: the joint frame gate of section 1 still
+refuses it. The vendor firmware now runs the arm through `maker-arm-cli serve` under ROS 2.
+This section moves the model-based work of sections 2 to 6 to that path. Where it differs
+from a section above, this section wins. Every other rule stays as written.
+
+Pilot runs came before this amendment, on 2026-11-29 (ledger
+`~/data/maker-arm-ms5/control/README.md`). No number of theirs is an official read. They
+gave four facts that this section uses:
+
+- The low-speed pulse is a torque ripple of the motors that is fixed in the joint angle.
+- The loop on `can0` runs at 178 to 196 Hz.
+- The velocity feedback is coarse.
+- J3 heats about 3 C per minute of torque.
+
+### 7.1 The path, the log and the host
+
+- The real arm runs under `real.launch.py` with the serve daemon. The lab does not open
+  `can0`. The joint frame gate of section 1 stays: `scripts/real_session.py --controller
+  tracking` is still refused on the real arm.
+- `scripts/real_daemon_run.py` plays a session plan through `arm_controller` and writes the
+  segment marks. The daemon writes every tick (`serve --telemetry`).
+  `scripts/real_daemon_log.py` joins the two into the session log that the other scripts
+  read.
+- The host is the desktop. The timing bar of section 6 is read on the desktop, with the same
+  100 us.
+- Every arm runs the profile `real_profile_caps05.json` (caps 0.5) and the default
+  `motion_ff`. This work does not promote to nominal caps.
+
+### 7.2 The run protocol
+
+- A person stays at the e-stop. Power-up: AC on with the e-stop pressed, wait about 30 s,
+  then release it.
+- Every launch sets `auto_park` false and `idle_home_s` 0.
+- One run is one daemon life and at most 4 minutes of torque (`INITIAL`).
+- Before a run starts, every motor must be under 45 C (`INITIAL`). If the plan is under 3
+  minutes, the limit is 50 C. At 60 C (`INITIAL`) the run script cancels the goal.
+- A run ends with a walk to a park pose near the folded rest, then `go_home`, then the
+  release. A temperature stop walks to the park pose too. After any other cut the arm holds
+  where it is, and the operator decides.
+- A cut segment is not read. It is run again in a later run.
+- Each ledger line gets its time from `date`.
+
+### 7.3 Bring-up (changes section 2)
+
+- The telemetry rule is read on every run, not on one 10-minute capture: no fault and no
+  dropped tick (`faults` and `dropped` are zero).
+- `late_ticks` is reported with no bar. One tick is seven serial round trips on the bus.
+  So the loop runs under its nominal 200 Hz, and many steps pass 7.5 ms. Every lab
+  computation uses the measured tick times. `max_interval_s` is reported next to it.
+
+### 7.4 Identification (changes section 3)
+
+- The excitations are designed against the daemon's profile file, with ceilings of 1.8 rad/s
+  and 3.6 rad/s^2 (the ROS joint limits are 2.0 and 4.0). The seed stays 20261016.
+- Center `(0, -1.1, 1.4, -0.7, 0, 0)` rad and amplitude 0.3 rad (`INITIAL`). With them the
+  condition number is 68.5. The lowest link origin is 0.068 m above the desk. No link origin
+  comes closer than 0.306 m to the overhead camera. The design refuses a set that comes
+  within 0.25 m of the camera (`--avoid`). The owner checks the swept volume on the rig
+  before the first run.
+- Each plan is cut into runs of at most 150 s of plan time (`INITIAL`). The fit reads the
+  logs of all the fit runs.
+- The identification runs carry no ripple lines. In a log of a run with ripple lines, the
+  fit reads the motor torque less the ripple feed-forward (`trk/tau_rip`).
+- Before the fit, a one-joint sweep at two `kp` values chooses `hold_steps`
+  (`ident/fit.py`). The value goes into the ledger before the fit.
+
+### 7.5 The deadband (changes section 4)
+
+- The observer gain `k_o` is 10 and the yield corner is 0.5 Hz (`INITIAL`, the owner's
+  choice of 2026-11-29). With the default `k_o` of 50, the velocity step of the feedback
+  gives a deadband of about 2.9 N m on j2. A 5 N push cannot pass it.
+- `K_DEADBAND` stays 4, read on the identified model's free-motion residual at that `k_o`.
+- Both bars of section 4 stay.
+
+### 7.6 The jitter table (changes section 5)
+
+- The table gets one row: motor side, `slow_pulse`, in rad. It is read on a slow sweep of
+  one joint. It is the size of the tracking error at the torque ripple lines of that
+  joint's motor. The lines are 14, 28, 24 and 48 cycles per rotor turn, times the gear
+  ratio. The read is in the joint angle, so it does not move with the sweep speed. Its
+  target is met on the worst swept joint and the worst speed.
+- The gripper tag does not exist yet. Until it does, the tip rows (`tip_sway`, `flex_share`,
+  the tip path error) are not read. Their targets are not written and not judged.
+- The baseline column stays the URDF model, run through the daemon.
+
+### 7.7 The fixed trajectory set
+
+- Run A: one 60 s hold, transports of J1, J2 and J3 with a stop after each, and the push
+  prompts of section 4.
+- Run B: a 10 s hold, then slow sweeps of every joint about the SRDF `work` pose, 0.2 rad
+  each way, at 0.05, 0.15 and 0.25 rad/s (`INITIAL`). Their labels start with `slow_`.
+- `scripts/real_fixed_set.py` writes both plans.
+- A read pools the logs of both runs. An arm that ran the set more than once pools all its
+  runs. The reads of two arms must hold the same labels, each as often per run of the set.
+
+### 7.8 The A/B rule (changes section 6)
+
+The arms are four. Each differs from the one before in one layer:
+
+1. Arm 1: the identified model with the deadband of 7.5.
+2. Arm 1r: arm 1 plus the ripple lines (maker-arm-rs `TrackingParams.ripple`).
+3. Arm 2: arm 1r plus the observer compensation.
+4. Arm 3: arm 2 plus the learned residual (MLP).
+
+The adoption rule of section 6 applies to each layer against the arm before it, with these
+changes:
+
+- "No worse tip sway" becomes no worse `stop_sway` and no worse `slow_pulse`.
+- "No worse" has a tolerance, because a worst-joint value moves from run to run. The earlier
+  arm runs the set twice before the later arm runs. If a metric of the later arm rises by at
+  most the spread between those two repeats, it is no worse.
+- Each A/B interleaves its two arms: earlier, earlier, later, earlier, later. The reads of
+  one arm are pooled.
+- The ripple coefficients come from the 0.05 rad/s sweeps of a run B of arm 1. The fit reads
+  the part of the motor torque that repeats with the angle. Only legs at 0.06 rad/s or
+  slower enter the fit. `ripple_lead` is 0.008 s (`INITIAL`). An arm with ripple lines is
+  never judged on the run that gave its coefficients.
+- A motor power-up can move a line (j1 moved by 37 % and 20 degrees in the pilot). So after
+  each power-up a new run B of arm 1 is fitted before an arm with ripple lines runs.
+- Exposure: the "one joint at low caps" step is replaced, because no layer can run on one
+  joint alone. The layer's own clamp bounds its torque: 0.5 N m for the ripple lines,
+  `tau_th` for the observer compensation and `out_max` for the MLP. The first run of each
+  layer is run B, and it is read before run A runs. The bench step stays first.
+- If the trained model does not beat the zero model on its validation rows, arm 3 does not
+  run.
+
+### 7.9 The static group reads the models at rest (amended 2026-11-29, after the first verdict)
+
+The first identification verdict on this path failed (Results). The held-out trajectories
+passed on every joint. The held-out static poses failed on j1, j5 and j6. The owner chose
+this change and a new held-out run.
+
+- Cause: the rule of section 3 read both models at the measured velocity. At a held pose
+  the reported velocity is never zero, because it has a step of 0.016 or 0.0215 rad/s. On
+  such a velocity a friction law predicts a torque that flips sign. The URDF model has no
+  friction, so it predicts none.
+- Change: the static group reads each model at rest, with zero velocity and zero
+  acceleration. So at a static pose a model predicts its gravity torque. The tracking
+  controller does the same: its friction feed-forward reads the reference velocity, which is
+  zero at a held pose.
+- The trajectory group, the margin of 0, `TIE_NM` and the fit do not change. The fit logs
+  stay those of 2026-11-29 (`exc_00` to `exc_07` of the seed 20261016). `hold_steps` stays
+  `none`.
+- The second verdict is read on a held-out run that nobody has read: `exc_08`, `exc_09` and
+  `static_00` to `static_02` of the seed 20261130, with the same center, amplitude and
+  ceilings. The held-out run of the first verdict is not read again for a verdict.
+- This change came after a failed verdict. The Results section keeps the first verdict.
+
+### 7.10 Identification with the ripple lines on (amended 2026-11-29, after the second verdict)
+
+The second verdict failed on j4 at the static poses (Results). The torque at a held pose
+holds the motor's torque ripple, and section 7.4 identified with no ripple lines. The owner
+chose a third attempt the same evening, with the ripple handled first. This section fixes
+it before any of its numbers exists.
+
+- A ripple-map run comes first, under the URDF model with no ripple lines. Each joint in
+  turn sweeps 0.3 rad each way about the excitation center at 0.05 rad/s.
+  `scripts/real_ripple_fit.py` fits the lines of section 7.8 on it. `ripple_lead` is
+  0.008 s.
+- The identification runs carry those lines. This replaces the fourth point of section 7.4.
+  The fit and both held-out reads take the motor torque less the ripple feed-forward
+  (`trk/tau_rip`). That holds for the identified model and for the URDF model alike.
+- All runs of this attempt are in one motor power-up. If the power cycles, the map run and
+  every run after it start again.
+- The fit runs record `exc_00` to `exc_07` of the seed 20261016 again, with the lines on.
+  The held-out run is `exc_08`, `exc_09` and `static_00` to `static_02` of the seed
+  20261201. No earlier log is read for this verdict.
+- The rule is that of section 7.9: both groups, margin 0, `TIE_NM` 0.01, the static group at
+  rest. `hold_steps` stays `none`.
+- If the daemon refuses the fitted lines, or the rule fails, the attempt ends. No further
+  attempt runs that evening.
+
+### 7.11 Identification with the acceleration of the reference (amended 2026-11-29, after the third verdict)
+
+The third verdict failed on j4 of the trajectories (Results). A study of the logs of the
+three verdicts found the cause. The study is a diagnostic. It is not a verdict.
+
+- The fit took the acceleration from the velocity feedback. On the excitation ticks that
+  acceleration has an RMS of 0.92 to 1.89 rad/s^2. The acceleration of the reference has an
+  RMS of 0.41 to 0.55 rad/s^2. Thus 82 to 95 % of the measured acceleration is noise.
+- With that noise the inertia columns of the fit explain nothing. The bodies come out
+  unphysical, and the fit grows the ridge on the wrist bodies by 100 to 1000. Their first
+  moments then stay near the URDF values. That left a mean residual of -0.20 N m on j4.
+- A synthetic log with 0.06 rad/s of velocity noise shows the same failure with no arm.
+
+The change is one line of the method. `ident.fit.free_motion_ticks` takes the acceleration
+from the second central difference of `trk/q_r`, the reference that the controller tracks.
+The fit and both held-out reads take that acceleration, for the identified model and for
+the URDF model alike. Nothing else in the fit changes.
+
+This section fixes a fourth attempt before any of its numbers exists.
+
+- The attempt runs on a later day than 2026-11-29, in one motor power-up. It follows the
+  procedure of section 7.10: the ripple-map run, the lines, then the identification runs
+  with the lines on.
+- The fit runs record `exc_00` to `exc_07` of the seed 20261016 again. The held-out set is
+  `exc_08`, `exc_09` and `static_00` to `static_23` of the seed 20261202. The second
+  addition below gives the reason for 24 static poses.
+- No log of 2026-11-29 is read for this verdict. Those logs chose the change.
+- The rule is that of section 7.9: both groups, margin 0, `TIE_NM` 0.01, the static group at
+  rest. `hold_steps` stays `none`.
+- If the daemon refuses the fitted lines, or the rule fails, the attempt ends. No further
+  attempt runs that day.
+
+A second addition came on 2026-11-30, before any number of the fourth attempt. A diagnostic
+run of 2026-11-29 read a plan that no fit and no verdict used (seed 20261203). It is not a
+verdict.
+
+- On the trajectories the change did what the study said. The identified model read
+  0.150 N m on j4 against 0.209 N m for the URDF model. With the acceleration of the
+  velocity feedback the same data read 0.274 N m against 0.214 N m.
+- The static group failed on j4, 0.180 N m against 0.111 N m. The torque of j4 at rest
+  scatters about the gravity torque of the identified model by up to 0.25 N m, in both
+  directions. That is the stiction of the joint. The error of the URDF model on j4 at those
+  poses has the same size. Three poses cannot separate the two models on j4.
+- So the held-out set holds 24 static poses (`scripts/real_excitation.py --static_poses
+  24`). The held-out runs are the three that `--run_s 150` cuts, in the one power-up of
+  the attempt.
+- The rule and its reader do not change. The static group is the RMS over every static
+  sample, with both models at rest.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
 session 1, except the target column of section 5, which is written once, before session 6.
+Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.11 are the
+additions after that read.
+
+### Identification, first verdict (2026-11-29): the rule failed
+
+The runs went through the daemon at caps 0.5 with the URDF model. Two fit runs gave `exc_00`
+to `exc_07` (51608 fit samples, condition number 64.6), and one run gave the held-out set.
+`hold_steps` is `none`, from the check of section 7.4. Between `kp` 30 and `kp` 21 the
+fitted viscous term of j1 moved by 0.015 N m s/rad under `none`. Under the hold models 0 to
+5 it moved by 0.11 to 0.12.
+
+Residual torque RMS on the held-out run, the identified model against the URDF model, N m:
+
+| Group | j1 | j2 | j3 | j4 | j5 | j6 | Verdict |
+|---|---|---|---|---|---|---|---|
+| Trajectories, identified | 0.0975 | 0.5184 | 0.4011 | 0.3180 | 0.0835 | 0.1646 | pass |
+| Trajectories, URDF | 0.1338 | 0.9089 | 0.9283 | 0.3378 | 0.1268 | 0.2079 | |
+| Static poses, identified | 0.1101 | 0.5580 | 0.4273 | 0.2102 | 0.0960 | 0.2145 | fail |
+| Static poses, URDF | 0.0940 | 0.8958 | 0.9094 | 0.2396 | 0.0925 | 0.2117 | |
+
+No joint was tied. The rule needs both groups, so it failed. Section 7.9 gives the cause and
+the change.
+
+### Identification, second verdict (2026-11-29): the rule failed
+
+The fit is the same. The held-out run is the new one of section 7.9 (seed 20261130). The
+static group reads both models at rest. Residual torque RMS, N m:
+
+| Group | j1 | j2 | j3 | j4 | j5 | j6 | Verdict |
+|---|---|---|---|---|---|---|---|
+| Trajectories, identified | 0.1223 | 0.5085 | 0.4771 | 0.3328 | 0.1011 | 0.1462 | pass |
+| Trajectories, URDF | 0.1593 | 0.8282 | 0.9655 | 0.3347 | 0.1458 | 0.1931 | |
+| Static poses, identified | tied | 0.2264 | 0.3055 | 0.4984 | 0.1117 | 0.0992 | fail |
+| Static poses, URDF | tied | 0.7591 | 0.9172 | 0.4212 | 0.1266 | 0.1050 | |
+
+The static group failed on j4, so the rule failed again. The work stops at stage 1. No
+identified model is adopted, and no arm of section 7.8 runs.
+
+The data shows one more thing, outside the rule. The torque at a held pose holds the motor's
+torque ripple at that angle, up to 0.33 N m on j4. No model has it. The ripple lines of an
+earlier fit predict the sign of the static residual on j2, j4 and j6 at the held-out poses.
+Three poses cannot judge a joint whose ripple is that large. Less the ripple, the
+identified j4 still reads about 0.2 N m under the measured torque at five of six poses.
+Section 7.4 chose to identify with no ripple lines. That choice left the ripple in the fit
+data and in the static read.
+
+### Identification, third verdict (2026-11-29): the rule failed
+
+This is the attempt of section 7.10, in one motor power-up. A ripple-map run gave the lines
+(first-line amplitudes of 0.06 to 0.34 N m, the sum on j4 0.476 N m). The two fit runs and
+the held-out run carried them (48531 fit samples, condition number 83.9). Every read takes
+the torque less the ripple feed-forward. Residual torque RMS, N m:
+
+| Group | j1 | j2 | j3 | j4 | j5 | j6 | Verdict |
+|---|---|---|---|---|---|---|---|
+| Trajectories, identified | 0.0816 | 0.4406 | 0.3391 | 0.2636 | 0.0792 | 0.0974 | fail |
+| Trajectories, URDF | 0.1290 | 0.8785 | 0.9075 | 0.2517 | 0.1243 | 0.1334 | |
+| Static poses, identified | tied | 0.1606 | 0.2176 | 0.1130 | tied | tied | pass |
+| Static poses, URDF | tied | 0.8394 | 0.8984 | 0.2199 | tied | tied | |
+
+The static group passed. The trajectory group failed on j4 by 0.012 N m, so the rule failed.
+By section 7.10 no further attempt ran that evening. No identified model is adopted, and no
+arm of section 7.8 runs.
+
+Outside the rule: with the lines on, the static residual of j4 fell from 0.498 to 0.113 N m,
+so the ripple was the larger part of it. The fit holds every armature at zero and the
+viscous term of j4 at zero, and its prior did not settle. The model of j4 is the weak part.
+
+### Identification, fourth verdict (2026-11-30): the rule passed
+
+This is the attempt of section 7.11, in one motor power-up on 2026-11-30. A new ripple-map
+run gave the lines (first-line amplitudes of 0.02 to 0.34 N m, the sum on j4 0.488 N m). The
+two fit runs and the three held-out runs carried them (49633 fit samples, condition number
+93.7). The fit and every read take the acceleration of the reference. No log of 2026-11-29
+was read. Residual torque RMS, N m:
+
+| Group | j1 | j2 | j3 | j4 | j5 | j6 | Verdict |
+|---|---|---|---|---|---|---|---|
+| Trajectories, identified | 0.0709 | 0.1772 | 0.2020 | 0.1689 | 0.0896 | 0.0900 | pass |
+| Trajectories, URDF | 0.1200 | 0.8031 | 0.9234 | 0.2428 | 0.1326 | 0.1317 | |
+| Static poses, identified | tied | 0.1618 | 0.2417 | 0.1646 | 0.1073 | 0.1122 | pass |
+| Static poses, URDF | tied | 0.7465 | 0.9430 | 0.1737 | 0.1168 | 0.1213 | |
+
+Both groups passed on every judged joint, so the rule passed. The identified model of this
+read is the model of arm 1 of section 7.8.
+
+One held-out run was refused at its start. The daemon read 47 C on J3 after the walk to
+home, over the start limit of 45 C. No segment ran, the power stayed on, and the run started
+again after the motor cooled.
+
+Outside the rule: the static margins on j4, j5 and j6 are 0.009 N m each. The fit still
+grows the ridge on five bodies, by 10 to 100. It holds every armature at zero, and its prior
+did not settle.
