@@ -326,12 +326,36 @@ this change and a new held-out run.
   ceilings. The held-out run of the first verdict is not read again for a verdict.
 - This change came after a failed verdict. The Results section keeps the first verdict.
 
+### 7.10 Identification with the ripple lines on (amended 2026-11-29, after the second verdict)
+
+The second verdict failed on j4 at the static poses (Results). The torque at a held pose
+holds the motor's torque ripple, and section 7.4 identified with no ripple lines. The owner
+chose a third attempt the same evening, with the ripple handled first. This section fixes
+it before any of its numbers exists.
+
+- A ripple-map run comes first, under the URDF model with no ripple lines. Each joint in
+  turn sweeps 0.3 rad each way about the excitation center at 0.05 rad/s.
+  `scripts/real_ripple_fit.py` fits the lines of section 7.8 on it. `ripple_lead` is
+  0.008 s.
+- The identification runs carry those lines. This replaces the fourth point of section 7.4.
+  The fit and both held-out reads take the motor torque less the ripple feed-forward
+  (`trk/tau_rip`). That holds for the identified model and for the URDF model alike.
+- All runs of this attempt are in one motor power-up. If the power cycles, the map run and
+  every run after it start again.
+- The fit runs record `exc_00` to `exc_07` of the seed 20261016 again, with the lines on.
+  The held-out run is `exc_08`, `exc_09` and `static_00` to `static_02` of the seed
+  20261201. No earlier log is read for this verdict.
+- The rule is that of section 7.9: both groups, margin 0, `TIE_NM` 0.01, the static group at
+  rest. `hold_steps` stays `none`.
+- If the daemon refuses the fitted lines, or the rule fails, the attempt ends. No further
+  attempt runs that evening.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
 session 1, except the target column of section 5, which is written once, before session 6.
-Section 7 is fixed from the first official read on the daemon path. Section 7.9 is the one
-addition after that read.
+Section 7 is fixed from the first official read on the daemon path. Sections 7.9 and 7.10 are the
+additions after that read.
 
 ### Identification, first verdict (2026-11-29): the rule failed
 
