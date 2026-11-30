@@ -330,7 +330,14 @@ def free_motion_ticks(
     ``columns`` names more root columns to return as they are (``temp``, ...). With
     ``segment_prefix``, ``free`` keeps only the ticks inside a ``traj`` segment whose label
     (the plan's file name) starts with it: ``exc_`` the held-out excitations, ``static_`` the
-    static poses (``scripts/real_excitation.py``); an ``approach`` walk never counts."""
+    static poses (``scripts/real_excitation.py``); an ``approach`` walk never counts.
+
+    ``tau`` is the motor torque less the controller's ripple feed-forward (``trk/tau_rip``,
+    in a log of a run with ripple lines). That torque cancels a torque ripple of the motor,
+    fixed in the joint angle, and the controller's own model carries it apart from the
+    rigid-body model (maker-arm-rs ``TrackingParams.ripple``). So every reader of this
+    function (the fit, the residual rule and the residual model's targets) sees the torque
+    that the rigid-body model and the friction must explain."""
     path = Path(path)
     with h5py.File(path, "r") as f:
         t = f["t"][:]
@@ -339,6 +346,7 @@ def free_motion_ticks(
         clamped = np.asarray(f["clamped"][:], dtype=bool)
         trk_t = f["trk/tick_t"][:]
         gate = f["trk/gate"][:]
+        ripple = f["trk/tau_rip"][:].astype(np.float64) if "trk/tau_rip" in f else None
         segments = f["segments"][:]
         attrs = {k: _decode(f.attrs[k]) for k in ("lab_revision", "sdk_revision") if k in f.attrs}
         extra = {k: f[k][:] for k in columns}
@@ -352,6 +360,9 @@ def free_motion_ticks(
         trk_t, gate = trk_t[order], gate[order]
         idx = np.minimum(np.searchsorted(trk_t, t), trk_t.shape[0] - 1)
         free = (trk_t[idx] == t) & (gate[idx] == 1.0) & ~clamped
+        if ripple is not None:
+            joined = trk_t[idx] == t
+            tau[joined] -= ripple[order][idx][joined]
     for seg in segments:
         if _decode(seg["kind"]) == "prompt":
             free &= ~((t >= seg["start_t"]) & (t <= seg["end_t"]))

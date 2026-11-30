@@ -6,6 +6,7 @@ import json
 import math
 import sys
 
+import h5py
 import maker_arm_rs
 import numpy as np
 import pytest
@@ -610,3 +611,23 @@ def test_a_segment_prefix_keeps_only_the_named_traj_segments(tmp_path):
     assert 0 < exc["samples"] < whole["samples"] and 0 < static["samples"] < whole["samples"]
     assert exc["samples"] + static["samples"] <= whole["samples"]
     assert fit.load_free_motion(path, hold_steps=None, segment_prefix="none_")["samples"] == 0
+
+
+def test_the_ripple_feed_forward_is_not_part_of_the_torque_the_fit_reads(tmp_path):
+    """A run with ripple lines logs ``trk/tau_rip``: the loader takes it off the motor torque,
+    joined on the tick time, so a tick without a tracking row keeps its torque."""
+    n = 60
+    t = np.arange(n) * 0.005
+    q = np.tile(np.asarray(excitation.EXCITE_CENTER), (n, 1))
+    tau = np.full((n, 6), 1.0)
+    plain = write_session_log(tmp_path / "plain.h5", t, q, np.zeros((n, 6)), tau)
+    assert fit.free_motion_ticks(plain)["tau"] == pytest.approx(1.0)
+    path = write_session_log(tmp_path / "rip.h5", t, q, np.zeros((n, 6)), tau)
+    rip = 0.25 * np.sin(140.0 * t)[:, None] * np.ones((1, 6))
+    with h5py.File(path, "a") as f:
+        f["trk"].create_dataset("tau_rip", data=rip)
+        f["trk/tick_t"][5] = t[5] + 1e-4  # no tracking row at this tick's time
+    ticks = fit.free_motion_ticks(path)
+    keep = np.arange(n) != 5
+    assert ticks["tau"][keep] == pytest.approx(1.0 - rip[keep])
+    assert ticks["tau"][5] == pytest.approx(1.0) and not ticks["free"][5]
