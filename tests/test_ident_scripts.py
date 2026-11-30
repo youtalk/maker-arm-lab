@@ -491,8 +491,9 @@ def test_the_held_out_rule_needs_both_groups_to_pass(ident_logs, tmp_path, monke
     urdf = dm.dynamics(dm.urdf_bodies())
     probe = ([0.1] * 6, [0.0] * 6, [0.0] * 6)
 
-    def static_worse(logs, dynamics, hold_steps=fit.HOLD_STEPS, segment_prefix=None):
-        rms = real(logs, dynamics, hold_steps=hold_steps, segment_prefix=segment_prefix)
+    def static_worse(logs, dynamics, hold_steps=fit.HOLD_STEPS, segment_prefix=None, **kw):
+        assert kw["at_rest"] == (segment_prefix == "static_")  # only the static group is at rest
+        rms = real(logs, dynamics, hold_steps=hold_steps, segment_prefix=segment_prefix, **kw)
         is_urdf = np.allclose(dynamics.inverse(*probe), urdf.inverse(*probe))
         if segment_prefix == "static_" and not is_urdf:
             rms[3] = 1e3  # the identified model loses on one joint of the static poses only

@@ -21,7 +21,11 @@ no margin (``MARGIN`` 0: strictly lower). A joint on which the two models predic
 torque to within ``TIE_NM`` on every sample of a group (``ident.fit.prediction_spread``)
 cannot be told apart there and is reported under ``tied``, not judged: at the static poses the
 joints with little gravity load (j1, and the wrist's j5 and j6) see the two models agree to a
-few mN m, so a strict rule would read the torque noise there. A group with no judged joint or
+few mN m, so a strict rule would read the torque noise there. The static group reads both
+models at rest (``AT_REST``, ``docs/ms5-foundations.md`` section 7.9): zero velocity and zero
+acceleration, so each predicts its gravity torque. The reported velocity of a held motor is
+never zero, and a friction law on it predicts a torque that flips sign; the first verdict on
+the real arm failed on that alone. A group with no judged joint or
 no free-motion sample fails (no judged joint: ``pass`` false; no sample: ``heldout``). ``--hold_steps`` (``ident.fit.HOLD_STEPS``: how the motor's PD law runs
 through a held command) has no default: its real-arm value is unverified until session 3, and
 it moves the identified viscous term by about ``kp T / 2``. The token and the model use the
@@ -49,6 +53,9 @@ sys.path.insert(0, str(ROOT / "source"))
 
 HELDOUT_GROUPS = {"trajectories": "exc_", "static": "static_"}
 """The held-out groups of ``plan_heldout.json`` and the ``traj`` label prefix of each."""
+AT_REST = ("static",)
+"""The groups whose models are read at rest (zero velocity and acceleration: the gravity
+torque), ``docs/ms5-foundations.md`` section 7.9."""
 MARGIN = 0.0
 """N m: how far below the URDF model's RMS the identified model's must be. Pre-registered as
 none: strictly lower on every joint."""
@@ -141,7 +148,7 @@ def run(args) -> dict:
                     f"hold_steps {hold_steps}: no free-motion sample in the held-out {name} "
                     f"(traj segments {prefix}*) of {[str(h) for h in heldout]}",
                 )
-            kw = {"hold_steps": hold_steps, "segment_prefix": prefix}
+            kw = {"hold_steps": hold_steps, "segment_prefix": prefix, "at_rest": name in AT_REST}
             rms_ident = fit.residual_rms(heldout, dynamics, **kw)
             rms_urdf = fit.residual_rms(heldout, urdf_model, **kw)
             spread = fit.prediction_spread(heldout, dynamics, urdf_model, **kw)
@@ -186,7 +193,9 @@ def run(args) -> dict:
         **{k: chosen[k] for k in ("hold_steps", "groups", "pass")},
         "rule": "held-out residual RMS of the identified model below the URDF model's on every "
         "joint, on the held-out trajectories and on the static poses apart, both to pass "
-        "(MS5 revision section 8.3, amended 2026-10-16 before session 1)",
+        "(MS5 revision section 8.3, amended 2026-10-16 before session 1); the static poses "
+        "read both models at rest (docs/ms5-foundations.md section 7.9, 2026-11-29)",
+        "at_rest": list(AT_REST),
         "margin": MARGIN,
         "logs": [str(p) for p in logs],
         "heldout": [str(h) for h in heldout],
