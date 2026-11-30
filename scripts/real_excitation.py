@@ -1,6 +1,6 @@
 """Design the identification excitations for a session (MS5 control plan task 7): ``count``
 Fourier trajectories about a center pose (``ident.excitation``), each checked as the session
-will check it, and the two session plans that run them.
+will check it, and the session plans that run them.
 
     .venv/bin/python scripts/real_excitation.py --rig ~/data/maker-arm-ms5/rig.json \\
         --seed S --count 10 --out_dir ~/data/maker-arm-ms5/plans/exc_S
@@ -15,11 +15,25 @@ MS5 revision section 8.3) and the static poses. Each plan is its own session and
 log: ``real_ident.py --logs`` takes the fit plan's logs and ``--heldout`` the held-out
 plan's, whole files. The profile is the rig's reduced one (``real.rig.reduced_profile``).
 Every file must pass ``real.session.check_traj``, the excitations must keep every moving link
-origin of the bench plant's arm at least ``MIN_CLEARANCE_M`` above the rig's desk, and the
-fit excitations' stacked regressor must have a condition number (``ident.fit
+origin of the bench plant's arm at least ``MIN_CLEARANCE_M`` above the rig's desk and
+outside every ``--avoid X Y Z R`` sphere (a camera or a pole above the desk: the desk check
+does not see it), and the fit excitations' stacked regressor must have a condition number (``ident.fit
 .excitation_condition``) of at most ``COND_MAX``; the token names the columns that number
 leaves out (``dropped_columns``, with the residual of each). Nothing is written unless every
 check passes, and no file is ever overwritten.
+
+For a run through the serve daemon (``scripts/real_daemon_run.py``) the profile is the
+daemon's own file, and the trajectories stay under the ROS joint limits:
+
+    .venv/bin/python scripts/real_excitation.py --profile .../daemon/real_profile_caps05.json \\
+        --desk_z 0.0 --v_max 1.8 --a_max 3.6 --run_s 150 --center 0 -0.95 1.2 -0.7 -0.1 0 \\
+        --seed S --out_dir ~/data/maker-arm-ms5/control/plans/exc_S
+
+``--profile`` replaces the rig (and ``--desk_z`` its desk height), and every file must also
+pass ``real.daemon_run.check_ros_limits``. ``--run_s`` cuts each plan into runs whose
+estimated time under torque is at most that long (a motor heats about 3 C per minute):
+``plan_fit_0.json``, ``plan_fit_1.json``, .. and ``plan_heldout_0.json``, .. . The fit reads
+the logs of all of them.
 
 It prints exactly one ``EXCITE_OK {cond, ...}`` or ``EXCITE_FAIL {reason, detail}`` line on
 every exit path and exits through ``os._exit``.
@@ -46,6 +60,8 @@ STATIC_S = 3.0
 """The held-out plan also holds this many poses for this long, for 8.3's static part."""
 PLAN_FIT = "plan_fit.json"
 PLAN_HELDOUT = "plan_heldout.json"
+APPROACH_S = 8.0  # INITIAL: MS5 daemon amendment
+"""``--run_s`` counts this long for the walk to each file's first row."""
 
 
 class Failure(Exception):
@@ -62,7 +78,16 @@ class TokenArgumentParser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = TokenArgumentParser(description=__doc__)
-    parser.add_argument("--rig", required=True, help="rig JSON (real.rig.RigConfig)")
+    parser.add_argument("--rig", help="rig JSON (real.rig.RigConfig)")
+    parser.add_argument("--profile", help="the daemon's profile file (JSON), in place of --rig")
+    parser.add_argument("--desk_z", type=float, default=0.0, help="with --profile: the desk, m")
+    parser.add_argument("--v_max", type=float, default=None, help="a speed ceiling, rad/s")
+    parser.add_argument("--a_max", type=float, default=None, help="an acceleration ceiling")
+    parser.add_argument("--run_s", type=float, default=None, help="cut the plans: s per run")
+    parser.add_argument(
+        "--avoid", type=float, nargs=4, action="append", default=[], metavar=("X", "Y", "Z", "R"),
+        help="a point in the base frame (a camera, a pole) and the distance to keep from it, m",
+    )  # fmt: skip
     parser.add_argument("--seed", required=True, type=int)
     parser.add_argument("--count", type=int, default=10)
     parser.add_argument("--out_dir", required=True)
@@ -81,23 +106,46 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def min_clearance(trajs, desk_z: float, stride: int = 5) -> float:
-    """The lowest height above ``desk_z`` of any moving link origin (link_004 to
-    grasp_center) of the bench plant's arm over ``trajs``."""
+def link_origins(trajs, stride: int = 5):
+    """(N, links, 3): every moving link origin (link_004 to grasp_center) of the bench
+    plant's arm over ``trajs``, in the base frame."""
     import mujoco
+    import numpy as np
 
     from maker_arm_lab.mj import bench
 
     plant = bench.build_plant()
     data = mujoco.MjData(plant.model)
     first = plant.model.body("link_004").id
-    low = float("inf")
+    out = []
     for traj in trajs:
         for q in traj["q"][::stride]:
             data.qpos[plant.qpos] = q
             mujoco.mj_kinematics(plant.model, data)
-            low = min(low, float(data.xpos[first:, 2].min()))
-    return low - desk_z
+            out.append(data.xpos[first:].copy())
+    return np.asarray(out)
+
+
+def cut_runs(files: list[tuple[str, float]], run_s: float | None) -> list[list[str]]:
+    """``files`` (name, seconds) in order, cut into runs. A run's time is its two holds plus,
+    per file, the file and ``APPROACH_S``; it holds at least one file. ``run_s`` None gives
+    one run."""
+    runs, names, used = [], [], 2 * HOLD_S
+    for name, seconds in files:
+        cost = seconds + APPROACH_S
+        if names and run_s is not None and used + cost > run_s:
+            runs.append(names)
+            names, used = [], 2 * HOLD_S
+        names.append(name)
+        used += cost
+    return [*runs, names]
+
+
+def plan_names(base: str, runs: list[list[str]]) -> list[str]:
+    """``plan_fit.json`` for one run, ``plan_fit_0.json``, .. for several."""
+    if len(runs) == 1:
+        return [base]
+    return [base.replace(".json", f"_{k}.json") for k in range(len(runs))]
 
 
 def static_poses(rng, trajs, count: int, seconds: float, dt: float) -> list[dict]:
@@ -118,7 +166,7 @@ def run(args) -> dict:
 
     from maker_arm_lab.core import dynamics_model as dm
     from maker_arm_lab.ident import excitation, fit
-    from maker_arm_lab.real import session
+    from maker_arm_lab.real import daemon_run, session
     from maker_arm_lab.real.rig import RigConfig, reduced_profile
 
     if args.center is None:
@@ -127,28 +175,50 @@ def run(args) -> dict:
         args.amplitude = excitation.EXCITE_AMPLITUDE_RAD
     if args.count < HELDOUT + 1:
         raise Failure("usage", f"--count must be at least {HELDOUT + 1}, got {args.count}")
+    if (args.rig is None) == (args.profile is None):
+        raise Failure("usage", "give exactly one of --rig and --profile")
     out = Path(args.out_dir).expanduser()
     names = [f"exc_{k:02d}.npz" for k in range(args.count)]
     statics = [f"static_{k:02d}.npz" for k in range(STATIC_POSES)]
     fit_names, held_names = names[:-HELDOUT], names[-HELDOUT:]
-    files = [*names, *statics, PLAN_FIT, PLAN_HELDOUT]
+    fit_runs = cut_runs([(n, args.duration_s) for n in fit_names], args.run_s)
+    held_runs = cut_runs(
+        [*((n, args.duration_s) for n in held_names), *((n, STATIC_S) for n in statics)],
+        args.run_s,
+    )
+    plans = dict(
+        zip(
+            [*plan_names(PLAN_FIT, fit_runs), *plan_names(PLAN_HELDOUT, held_runs)],
+            [*fit_runs, *held_runs],
+        )
+    )
+    files = [*names, *statics, *plans]
     taken = [n for n in files if (out / n).exists()]
     if taken:
         raise Failure("exists", f"{out} already holds {taken}; nothing is ever overwritten")
-    rig_path = Path(args.rig).expanduser()
-    try:
-        rig = RigConfig.from_json(rig_path)
-        profile = reduced_profile(rig)
-    except (OSError, ValueError, TypeError) as err:
-        raise Failure("rig", f"{rig_path}: {err}") from err
+    if args.profile is not None:
+        try:
+            profile = json.loads(Path(args.profile).expanduser().read_text())
+        except (OSError, ValueError) as err:
+            raise Failure("profile", f"{args.profile}: {err}") from err
+        desk_z = args.desk_z
+    else:
+        rig_path = Path(args.rig).expanduser()
+        try:
+            rig = RigConfig.from_json(rig_path)
+            profile = reduced_profile(rig)
+        except (OSError, ValueError, TypeError) as err:
+            raise Failure("rig", f"{rig_path}: {err}") from err
+        desk_z = float(rig.desk_z)
     rng = np.random.default_rng(args.seed)
     try:
         trajs = excitation.design_excitation(
             rng, profile, args.center, count=args.count,
             wf_hz=args.wf_hz, harmonics=args.harmonics, v_scale=args.v_scale,
             duration_s=args.duration_s, amplitude_rad=args.amplitude,
+            v_max=args.v_max, a_max=args.a_max,
         )  # fmt: skip
-    except ValueError as err:
+    except (ValueError, KeyError, TypeError) as err:
         raise Failure("design", str(err)) from err
     holds = [
         {k: np.asarray(v, dtype=np.float64) for k, v in h.items()}
@@ -157,13 +227,24 @@ def run(args) -> dict:
     for name, traj in zip([*names, *statics], [*trajs, *holds]):
         try:
             session.check_traj(traj, profile)
+            if args.profile is not None:
+                daemon_run.check_ros_limits(traj, name)
         except ValueError as err:
             raise Failure("traj", f"{name}: {err}") from err
-    clearance = min_clearance(trajs, float(rig.desk_z))
+    origins = link_origins(trajs)
+    clearance = float(origins[..., 2].min()) - desk_z
     if clearance < MIN_CLEARANCE_M:
         raise Failure(
             "desk", f"a link comes {clearance:.3f} m from the desk, under {MIN_CLEARANCE_M} m"
         )
+    avoid = []
+    for x, y, z, radius in args.avoid:
+        near = float(np.linalg.norm(origins - np.array([x, y, z]), axis=-1).min())
+        if near < radius:
+            raise Failure(
+                "avoid", f"a link comes {near:.3f} m from ({x}, {y}, {z}), under {radius} m"
+            )
+        avoid.append(near)
     cond, rank, dropped = fit.excitation_condition(trajs[:-HELDOUT], dm.urdf_bodies())
     weak = [[fit.COLUMN_NAMES[i], r] for i, r in dropped]
     if not cond <= COND_MAX:
@@ -180,16 +261,18 @@ def run(args) -> dict:
         "harmonics": args.harmonics,
         "v_scale": args.v_scale,
         "duration_s": args.duration_s,
+        "profile": args.profile,
+        "v_max": args.v_max,
+        "a_max": args.a_max,
+        "run_s": args.run_s,
+        "avoid": args.avoid,
+        "avoid_m": avoid,
         "cond": cond,
         "base_columns": rank,
         "dropped_columns": weak,
         "min_clearance_m": clearance,
         "fit": fit_names,
         "heldout": [*held_names, *statics],
-    }
-    plans = {
-        PLAN_FIT: fit_names,
-        PLAN_HELDOUT: [*held_names, *statics],
     }
     for plan_name, segs in plans.items():
         plan = {
@@ -207,6 +290,7 @@ def run(args) -> dict:
         "fit": fit_names,
         "heldout": [*held_names, *statics],
         "min_clearance_m": clearance,
+        "avoid_m": avoid,
         "out_dir": str(out),
     }
 
