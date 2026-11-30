@@ -32,6 +32,15 @@ upper bound of the largest distance between two tip positions).
 - ``free_residual_rms``: RMS of the observer's ``r`` over the free rows of the whole log
   (N m): tracked, ``gate == 1``, not clamped and outside every prompt, as ``ident.fit``
   reads free motion.
+- ``slow_pulse``: on a slow sweep (a ``traj`` segment whose label starts with ``slow_``:
+  one joint at a constant speed, both ways), the size of the tracking error ``q_r - q`` at
+  the torque ripple lines of the swept joint's motor (rad; NaN on the other joints). The
+  ripple is fixed in the joint angle (``RIPPLE_CPR``), so the read is in the angle, not in
+  time: per leg (one direction of the sweep, the rows at the cruise speed) a least-squares
+  fit of a cubic in the measured angle plus a sine and a cosine per line, then the root sum
+  square of the line amplitudes, and the RMS of that over the legs. A band in time (the
+  3 to 8 Hz of the first design) would move with the sweep speed. Pooled as the largest
+  over the sweeps.
 - ``yield_mm``: the largest tip shift of FK(q_r) against FK(q_d), ``q_d = q_r - offset``
   (the admittance offset), over a segment (mm). ``read`` reads it on every segment and pools
   it twice: ``yield_free_mm`` over the transports, stops and holds (free motion, which must
@@ -99,6 +108,20 @@ CONTROL_HZ = 200.0
 MOTION_KINDS = ("traj", "approach")
 """The segments that move the arm: a stop window ends where the next one starts."""
 TIP_METRICS = ("tracking_rms", "stop_sway", "hold_jitter", "hold_drift")
+RIPPLE_CPR = (140.0, 108.5, 108.5, 140.0, 140.0, 140.0)
+"""The first torque ripple line of each joint's motor, in cycles per joint turn: 14 per rotor
+turn (the pole pairs) times the gear ratio, 10 on the RS00 (j1, j4, j5, j6) and 7.75 on the
+RS02 (j2, j3). Read on this arm on 2026-11-29 from the motor torque of slow sweeps
+(``docs/ms5-foundations.md``). A different motor or gear needs a new read."""
+RIPPLE_HARMONICS = (1.0, 2.0, 24.0 / 14.0, 48.0 / 14.0)
+"""The lines a ``slow_pulse`` read sums, as multiples of the first: 14, 28, 24 and 48 per
+rotor turn, the lines of maker-arm-rs ``TrackingParams.ripple`` on this arm."""
+SLOW_PREFIX = "slow_"
+SLOW_CRUISE = 0.05
+"""A row is at the cruise speed when its reference speed is within this fraction of it."""
+SLOW_MIN_ROWS = 50
+SLOW_MIN_PERIODS = 3.0
+"""A leg needs this many rows and this many periods of the first line."""
 
 
 @dataclass(frozen=True)
@@ -129,6 +152,8 @@ class MotionLog:
     clock_pairs: np.ndarray
     attrs: dict | None = None
     path: Path | None = None
+    tau: np.ndarray | None = None
+    """(N, 6) the motors' torque, N m (``real.ripple`` reads it)."""
 
 
 def _decode(value) -> str:
@@ -156,6 +181,7 @@ def load_log(path) -> MotionLog:
         tick = np.asarray(f["tick"][:], dtype=np.int64)
         attrs = {k: _attr_value(v) for k, v in f.attrs.items()}
         q = np.asarray(f["q"][:, :ARM_DOF], dtype=np.float64)
+        tau = np.asarray(f["tau"][:, :ARM_DOF], dtype=np.float64) if "tau" in f else None
         clamped = np.asarray(f["clamped"][:], dtype=bool)
         trk = f["trk"]
         tick_t = np.asarray(trk["tick_t"][:], dtype=np.float64) if "tick_t" in trk else None
@@ -197,6 +223,7 @@ def load_log(path) -> MotionLog:
         clock_pairs=pairs,
         attrs=attrs,
         path=path,
+        tau=tau,
     )
 
 
@@ -362,6 +389,71 @@ def free_residual_rms(log) -> np.ndarray:
     if not free.any():
         return _nan6()
     return np.sqrt(np.mean(log.r[free] ** 2, axis=0))
+
+
+def sweep_legs(log, seg: Segment) -> tuple[int, float, list[np.ndarray]]:
+    """The joint that ``seg`` sweeps (the one whose reference moves most), its cruise speed
+    (the median reference speed, rad/s) and the legs: per direction of the sweep, the loop
+    rows (indices into ``log``) that are tracked and at the cruise speed. A leg ends at a
+    reversal. ``(-1, nan, [])`` for a segment with too few rows or a reference at rest."""
+    log = _as_log(log)
+    rows = np.flatnonzero(_window(log, seg.start_t, seg.end_t) & log.tracked)
+    if rows.size < SLOW_MIN_ROWS:
+        return -1, math.nan, []
+    q_r = log.q_r[rows]
+    j = int(np.argmax(_p2p(q_r)))
+    v = np.gradient(q_r[:, j], log.t[rows])
+    speed = float(np.median(np.abs(v)))
+    if not speed > 0.0:
+        return -1, math.nan, []
+    cruise = np.flatnonzero(np.abs(np.abs(v) - speed) < SLOW_CRUISE * speed)
+    if cruise.size == 0:
+        return j, speed, []
+    cuts = np.flatnonzero(np.diff(np.sign(v[cruise])) != 0) + 1
+    return j, speed, [rows[leg] for leg in np.split(cruise, cuts)]
+
+
+def ripple_design(x: np.ndarray, lines: Sequence[float]) -> np.ndarray:
+    """(n, 4 + 2 L): a cubic in the angle ``x`` (scaled to its span), then a sine and a
+    cosine of ``n x`` per line ``n`` (cycles per joint turn). The cubic takes what changes
+    slowly with the angle (gravity, the lag), the pairs take the ripple."""
+    xs = (x - x.mean()) / (0.5 * float(np.ptp(x)))
+    return np.concatenate(
+        [np.stack([xs**k for k in range(4)], axis=1)]
+        + [np.stack([np.sin(n * x), np.cos(n * x)], axis=1) for n in lines],
+        axis=1,
+    )
+
+
+def ripple_lines(joint: int) -> np.ndarray:
+    """The ripple lines of ``joint``'s motor, cycles per joint turn."""
+    return RIPPLE_CPR[joint] * np.asarray(RIPPLE_HARMONICS)
+
+
+def long_enough(x: np.ndarray, joint: int) -> bool:
+    """A leg over the angles ``x`` has the rows and the span a line fit needs."""
+    span = SLOW_MIN_PERIODS * 2.0 * math.pi / RIPPLE_CPR[joint]
+    return x.size >= SLOW_MIN_ROWS and float(np.ptp(x)) >= span
+
+
+def slow_pulse(log, seg: Segment) -> np.ndarray:
+    """(6,) the tracking error at the ripple lines of the joint that ``seg`` sweeps, rad (the
+    module docstring); NaN on the other joints, and on every joint when no leg is long
+    enough."""
+    log = _as_log(log)
+    out = _nan6()
+    j, _, legs = sweep_legs(log, seg)
+    powers = []
+    for leg in legs:
+        x = log.q[leg, j]
+        if not long_enough(x, j):
+            continue
+        a = ripple_design(x, ripple_lines(j))
+        coef, *_ = np.linalg.lstsq(a, log.q_r[leg, j] - x, rcond=None)
+        powers.append(float(np.sum(coef[4:] ** 2)))
+    if powers:
+        out[j] = math.sqrt(sum(powers) / len(powers))
+    return out
 
 
 def yield_offset(log, seg: Segment) -> np.ndarray:
@@ -565,14 +657,15 @@ def flex_share(
 
 # --- the whole read ---------------------------------------------------------------------
 
-SCHEMA = "maker-arm-lab/motion-read/3"
-"""/3 (2026-10-16) adds ``hold_drift``."""
+SCHEMA = "maker-arm-lab/motion-read/4"
+"""/3 (2026-10-16) adds ``hold_drift``, /4 (2026-11-29) ``slow_pulse``."""
 UNITS = {
     "tracking_rms": {"joints": "rad", "tip": "mm"},
     "stop_sway": {"joints": "rad", "tip": "mm"},
     "hold_jitter": {"joints": "rad", "tip": "mm"},
     "hold_drift": {"joints": "rad", "tip": "mm"},
     "free_residual_rms": {"joints": "N m", "tip": None},
+    "slow_pulse": {"joints": "rad", "tip": None},
     "yield_free_mm": {"joints": "rad", "tip": "mm"},
     "yield_push_mm": {"joints": "rad", "tip": "mm"},
     "drag_free": {"joints": "N m", "tip": None},
@@ -588,6 +681,7 @@ POOLING = {
     "hold_jitter": "mean over the holds",
     "hold_drift": "max over the holds",
     "free_residual_rms": "rms over the free rows of the log",
+    "slow_pulse": "max over the slow sweeps",
     "yield_free_mm": "max over the transports, stops and holds",
     "yield_push_mm": "max over the prompts",
     "drag_free": "max over the transports, stops and holds",
@@ -601,6 +695,7 @@ POOLED_FROM = {
     "stop_sway": ("stop_sway", ("stop",)),
     "hold_jitter": ("hold_jitter", ("hold",)),
     "hold_drift": ("hold_drift", ("hold",)),
+    "slow_pulse": ("slow_pulse", ("traj",)),
     "yield_free_mm": ("yield_mm", ("traj", "stop", "hold")),
     "yield_push_mm": ("yield_mm", ("prompt",)),
     "drag_free": ("drag_resistance", ("traj", "stop", "hold")),
@@ -633,6 +728,8 @@ def _value(joints=None, tip=None) -> dict:
 def _pool(name: str, stack: np.ndarray, weights: np.ndarray):
     if name == "tracking_rms":
         return np.sqrt(np.nansum(weights[:, None] * stack**2, axis=0) / weights.sum())
+    if name == "slow_pulse":  # a joint no sweep moved is NaN in every row
+        return np.fmax.reduce(stack, axis=0)
     if name in ("hold_drift", "yield_free_mm", "yield_push_mm", "drag_free", "drag_push"):
         return np.nanmax(stack, axis=0)
     return np.nanmean(stack, axis=0)
@@ -694,6 +791,8 @@ def read(
             reads["tracking_rms"] = _value(
                 tracking_rms(log, seg), tip_value("tracking_rms", log, seg, ik)
             )
+            if seg.label.startswith(SLOW_PREFIX):
+                reads["slow_pulse"] = _value(slow_pulse(log, seg))
         elif seg.kind == "stop":
             if stats["max_gap_s"] > MAX_GAP_S:
                 entry["gap_excluded"] = True
@@ -726,12 +825,60 @@ def read(
         reads["drag_resistance"] = _value(drag_resistance(log, seg))
         detail.append(entry)
 
+    pairs = None
+    if tag_lines is not None:
+        pairs = hold_pairs(tag_lines, log, latency_ms)
+    return {
+        "schema": SCHEMA,
+        "units": UNITS,
+        "pooling": POOLING,
+        "limits": {
+            "max_gap_s": MAX_GAP_S,
+            "flex_tag_var_floor_mm2": FLEX_TAG_VAR_FLOOR_MM2,
+            "stop_window_s": STOP_WINDOW_S,
+            "settle_s": SETTLE_S,
+            "drift_window_s": DRIFT_WINDOW_S,
+        },
+        "metrics": _pool_metrics(detail, [log]),
+        "segments": detail,
+        "tip_side": {"available": tag_pos is not None, "reason": reason, "tag_world": tag_world},
+        "tag_frames": None if tag_pos is None else int(tag_pos.shape[0]),
+        "log_meta": dict(log.attrs or {}),
+        "pairs_list": pairs,
+    }
+
+
+def read_many(logs: Sequence, ik) -> dict:
+    """The motor side of several logs read as one set (``docs/ms5-foundations.md`` section
+    7.7: a fixed set runs as more than one run): ``read`` of each log, then every metric
+    pooled over the segments of all of them, as ``read`` pools the segments of one log. Each
+    segment entry carries ``log``, the index of its log. ``log_meta`` is a list, one per log.
+    The tip side needs one tag log per session, so this read has none."""
+    logs = [_as_log(log) for log in logs]
+    if not logs:
+        raise ValueError("no log to read")
+    bodies = [read(log, ik) for log in logs]
+    detail = [{**entry, "log": i} for i, body in enumerate(bodies) for entry in body["segments"]]
+    return {
+        **bodies[0],
+        "metrics": _pool_metrics(detail, logs),
+        "segments": detail,
+        "log_meta": [body["log_meta"] for body in bodies],
+    }
+
+
+def _pool_metrics(detail: list[dict], logs: Sequence[MotionLog]) -> dict:
+    """Every metric of ``UNITS`` pooled over the segment entries ``detail`` (``POOLING``);
+    ``free_residual_rms`` over the free rows of ``logs``."""
     metrics: dict[str, dict] = {}
     for name in UNITS:
         out = {"joints": None, "tip": None, "count": 0, "excluded": 0}
         if name == "free_residual_rms":
-            out["joints"] = _vec(free_residual_rms(log))
-            out["count"] = int(free_mask(log).sum())
+            free = [log.r[free_mask(log)] for log in logs]
+            rows = np.concatenate(free) if free else np.zeros((0, ARM_DOF))
+            if rows.shape[0]:
+                out["joints"] = _vec(np.sqrt(np.mean(rows**2, axis=0)))
+            out["count"] = int(rows.shape[0])
         elif name == "flex_share":
             used = [d for d in detail if d["kind"] == "stop" and "flex" in d]
             ok = [
@@ -767,25 +914,4 @@ def read(
                 out[part] = _vec(agg) if part == "joints" else _num(agg[0])
                 out["count"] = max(out["count"], len(vals))
         metrics[name] = out
-
-    pairs = None
-    if tag_lines is not None:
-        pairs = hold_pairs(tag_lines, log, latency_ms)
-    return {
-        "schema": SCHEMA,
-        "units": UNITS,
-        "pooling": POOLING,
-        "limits": {
-            "max_gap_s": MAX_GAP_S,
-            "flex_tag_var_floor_mm2": FLEX_TAG_VAR_FLOOR_MM2,
-            "stop_window_s": STOP_WINDOW_S,
-            "settle_s": SETTLE_S,
-            "drift_window_s": DRIFT_WINDOW_S,
-        },
-        "metrics": metrics,
-        "segments": detail,
-        "tip_side": {"available": tag_pos is not None, "reason": reason, "tag_world": tag_world},
-        "tag_frames": None if tag_pos is None else int(tag_pos.shape[0]),
-        "log_meta": dict(log.attrs or {}),
-        "pairs_list": pairs,
-    }
+    return metrics
