@@ -304,8 +304,51 @@ changes:
 - If the trained model does not beat the zero model on its validation rows, arm 3 does not
   run.
 
+### 7.9 The static group reads the models at rest (amended 2026-11-29, after the first verdict)
+
+The first identification verdict on this path failed (Results). The held-out trajectories
+passed on every joint. The held-out static poses failed on j1, j5 and j6. The owner chose
+this change and a new held-out run.
+
+- Cause: the rule of section 3 read both models at the measured velocity. At a held pose
+  the reported velocity is never zero, because it has a step of 0.016 or 0.0215 rad/s. On
+  such a velocity a friction law predicts a torque that flips sign. The URDF model has no
+  friction, so it predicts none.
+- Change: the static group reads each model at rest, with zero velocity and zero
+  acceleration. So at a static pose a model predicts its gravity torque. The tracking
+  controller does the same: its friction feed-forward reads the reference velocity, which is
+  zero at a held pose.
+- The trajectory group, the margin of 0, `TIE_NM` and the fit do not change. The fit logs
+  stay those of 2026-11-29 (`exc_00` to `exc_07` of the seed 20261016). `hold_steps` stays
+  `none`.
+- The second verdict is read on a held-out run that nobody has read: `exc_08`, `exc_09` and
+  `static_00` to `static_02` of the seed 20261130, with the same center, amplitude and
+  ceilings. The held-out run of the first verdict is not read again for a verdict.
+- This change came after a failed verdict. The Results section keeps the first verdict.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
 session 1, except the target column of section 5, which is written once, before session 6.
-Section 7 is fixed from the first official read on the daemon path.
+Section 7 is fixed from the first official read on the daemon path. Section 7.9 is the one
+addition after that read.
+
+### Identification, first verdict (2026-11-29): the rule failed
+
+The runs went through the daemon at caps 0.5 with the URDF model. Two fit runs gave `exc_00`
+to `exc_07` (51608 fit samples, condition number 64.6), and one run gave the held-out set.
+`hold_steps` is `none`, from the check of section 7.4. Between `kp` 30 and `kp` 21 the
+fitted viscous term of j1 moved by 0.015 N m s/rad under `none`. Under the hold models 0 to
+5 it moved by 0.11 to 0.12.
+
+Residual torque RMS on the held-out run, the identified model against the URDF model, N m:
+
+| Group | j1 | j2 | j3 | j4 | j5 | j6 | Verdict |
+|---|---|---|---|---|---|---|---|
+| Trajectories, identified | 0.0975 | 0.5184 | 0.4011 | 0.3180 | 0.0835 | 0.1646 | pass |
+| Trajectories, URDF | 0.1338 | 0.9089 | 0.9283 | 0.3378 | 0.1268 | 0.2079 | |
+| Static poses, identified | 0.1101 | 0.5580 | 0.4273 | 0.2102 | 0.0960 | 0.2145 | fail |
+| Static poses, URDF | 0.0940 | 0.8958 | 0.9094 | 0.2396 | 0.0925 | 0.2117 | |
+
+No joint was tied. The rule needs both groups, so it failed. Section 7.9 gives the cause and
+the change.
