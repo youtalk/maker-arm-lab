@@ -112,6 +112,26 @@ def test_the_excitation_script_writes_a_fit_plan_and_a_held_out_plan(tmp_path):
             assert np.array_equal(a["q"], b["q"])
 
 
+def test_the_excitation_script_holds_as_many_static_poses_as_asked(tmp_path):
+    """Three poses cannot average a joint's stiction (j4 on the arm, 2026-11-29): the torque
+    at rest scatters by the stiction band about any model."""
+    args = ["--rig", _rig(tmp_path), "--seed", 5, "--count", 10, "--center", *REAL_CENTER]
+    _run(EXCITE, [*args, "--out_dir", tmp_path / "three"])
+    code, tokens, err = _run(EXCITE, [*args, "--static_poses", 5, "--out_dir", tmp_path / "five"])
+    assert code == 0 and tokens[0].startswith("EXCITE_OK"), err
+    statics = [f"static_{k:02d}.npz" for k in range(5)]
+    assert _payload(tokens[0])["heldout"] == ["exc_08.npz", "exc_09.npz", *statics]
+    plan = json.loads((tmp_path / "five" / "plan_heldout.json").read_text())
+    assert [seg["traj"] for seg in plan["segments"] if "traj" in seg][2:] == statics
+    assert plan["excitation"]["static_poses"] == 5
+    poses = [np.load(tmp_path / "five" / name)["q"][0] for name in statics]
+    assert len({tuple(q) for q in poses}) == 5
+    for k in range(3):  # the first poses are those of the default count
+        assert np.array_equal(poses[k], np.load(tmp_path / "three" / statics[k])["q"][0])
+    code, tokens, _ = _run(EXCITE, [*args, "--static_poses", 0, "--out_dir", tmp_path / "none"])
+    assert code == 1 and _payload(tokens[0])["reason"] == "usage"
+
+
 def test_the_excitation_script_designs_for_a_run_through_the_daemon(tmp_path):
     """``--profile`` is the daemon's file: the files stay under the ROS joint limits and the
     plans are cut into runs."""

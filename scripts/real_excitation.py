@@ -6,8 +6,10 @@ will check it, and the session plans that run them.
         --seed S --count 10 --out_dir ~/data/maker-arm-ms5/plans/exc_S
 
 It writes ``exc_00.npz`` .. ``exc_NN.npz`` (``t``, ``q``, ``grip`` for ``real_session.py``,
-and ``dq``, ``ddq``, ``a``, ``b``, ``q0``, ``wf_hz``), ``static_00.npz`` .. ``static_02.npz``
-(a pose of the held-out excitations held ``STATIC_S`` at rest) and two session plans, each a
+and ``dq``, ``ddq``, ``a``, ``b``, ``q0``, ``wf_hz``), ``static_00.npz`` .. (``--static_poses``
+of them, each a pose of the held-out excitations held ``STATIC_S`` at rest: the torque at rest
+scatters by the joint's stiction about any model, so three poses cannot judge a joint whose
+stiction is as large as the models' difference) and two session plans, each a
 hold, its files, a hold (the session's minimum-jerk approach walks the arm between them at
 rest): ``plan_fit.json`` runs every excitation but the last two, ``plan_heldout.json`` runs
 the last two (``exc_08`` and ``exc_09`` for ``--count 10``, the pre-registered held-out set,
@@ -57,7 +59,8 @@ HELDOUT = 2
 """The last two excitations of a seed are the held-out set (MS5 revision section 8.3)."""
 STATIC_POSES = 3
 STATIC_S = 3.0
-"""The held-out plan also holds this many poses for this long, for 8.3's static part."""
+"""The held-out plan also holds this many poses (``--static_poses``) for this long, for 8.3's
+static part."""
 PLAN_FIT = "plan_fit.json"
 PLAN_HELDOUT = "plan_heldout.json"
 APPROACH_S = 8.0  # INITIAL: MS5 daemon amendment
@@ -90,6 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     )  # fmt: skip
     parser.add_argument("--seed", required=True, type=int)
     parser.add_argument("--count", type=int, default=10)
+    parser.add_argument("--static_poses", type=int, default=STATIC_POSES, help="held poses")
     parser.add_argument("--out_dir", required=True)
     parser.add_argument(
         "--center", type=float, nargs=6, default=None,
@@ -175,11 +179,13 @@ def run(args) -> dict:
         args.amplitude = excitation.EXCITE_AMPLITUDE_RAD
     if args.count < HELDOUT + 1:
         raise Failure("usage", f"--count must be at least {HELDOUT + 1}, got {args.count}")
+    if args.static_poses < 1:
+        raise Failure("usage", f"--static_poses must be at least 1, got {args.static_poses}")
     if (args.rig is None) == (args.profile is None):
         raise Failure("usage", "give exactly one of --rig and --profile")
     out = Path(args.out_dir).expanduser()
     names = [f"exc_{k:02d}.npz" for k in range(args.count)]
-    statics = [f"static_{k:02d}.npz" for k in range(STATIC_POSES)]
+    statics = [f"static_{k:02d}.npz" for k in range(args.static_poses)]
     fit_names, held_names = names[:-HELDOUT], names[-HELDOUT:]
     fit_runs = cut_runs([(n, args.duration_s) for n in fit_names], args.run_s)
     held_runs = cut_runs(
@@ -222,7 +228,7 @@ def run(args) -> dict:
         raise Failure("design", str(err)) from err
     holds = [
         {k: np.asarray(v, dtype=np.float64) for k, v in h.items()}
-        for h in static_poses(rng, trajs[-HELDOUT:], STATIC_POSES, STATIC_S, session.DT)
+        for h in static_poses(rng, trajs[-HELDOUT:], args.static_poses, STATIC_S, session.DT)
     ]
     for name, traj in zip([*names, *statics], [*trajs, *holds]):
         try:
@@ -255,6 +261,7 @@ def run(args) -> dict:
     meta = {
         "seed": args.seed,
         "count": args.count,
+        "static_poses": args.static_poses,
         "center": list(args.center),
         "amplitude_rad": args.amplitude,
         "wf_hz": args.wf_hz,
