@@ -368,8 +368,8 @@ static group reads both models at rest. Residual torque RMS, N m:
 The static group failed on j4, so the rule failed again. The work stops at stage 1. No
 identified model is adopted, and no arm of section 7.8 runs.
 
-What the data shows, outside the rule: the torque at a held pose holds the motor's torque
-ripple at that angle (up to 0.33 N m on j4), and no model has it. The ripple lines of an
+The data shows one more thing, outside the rule. The torque at a held pose holds the motor's
+torque ripple at that angle, up to 0.33 N m on j4. No model has it. The ripple lines of an
 earlier fit predict the sign of the static residual on j2, j4 and j6 at the held-out poses.
 Three poses cannot judge a joint whose ripple is that large. Less the ripple, the
 identified j4 still reads about 0.2 N m under the measured torque at five of six poses.
