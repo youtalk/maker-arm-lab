@@ -470,3 +470,29 @@ arm of section 7.8 runs.
 Outside the rule: with the lines on, the static residual of j4 fell from 0.498 to 0.113 N m,
 so the ripple was the larger part of it. The fit holds every armature at zero and the
 viscous term of j4 at zero, and its prior did not settle. The model of j4 is the weak part.
+
+### Identification, fourth verdict (2026-11-30): the rule passed
+
+This is the attempt of section 7.11, in one motor power-up on 2026-11-30. A new ripple-map
+run gave the lines (first-line amplitudes of 0.02 to 0.34 N m, the sum on j4 0.488 N m). The
+two fit runs and the three held-out runs carried them (49633 fit samples, condition number
+93.7). The fit and every read take the acceleration of the reference. No log of 2026-11-29
+was read. Residual torque RMS, N m:
+
+| Group | j1 | j2 | j3 | j4 | j5 | j6 | Verdict |
+|---|---|---|---|---|---|---|---|
+| Trajectories, identified | 0.0709 | 0.1772 | 0.2020 | 0.1689 | 0.0896 | 0.0900 | pass |
+| Trajectories, URDF | 0.1200 | 0.8031 | 0.9234 | 0.2428 | 0.1326 | 0.1317 | |
+| Static poses, identified | tied | 0.1618 | 0.2417 | 0.1646 | 0.1073 | 0.1122 | pass |
+| Static poses, URDF | tied | 0.7465 | 0.9430 | 0.1737 | 0.1168 | 0.1213 | |
+
+Both groups passed on every judged joint, so the rule passed. The identified model of this
+read is the model of arm 1 of section 7.8.
+
+One held-out run was refused at its start. The daemon read 47 C on J3 after the walk to
+home, over the start limit of 45 C. No segment ran, the power stayed on, and the run started
+again after the motor cooled.
+
+Outside the rule: the static margins on j4, j5 and j6 are 0.009 N m each. The fit still
+grows the ridge on five bodies, by 10 to 100. It holds every armature at zero, and its prior
+did not settle.
