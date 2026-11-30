@@ -350,11 +350,42 @@ it before any of its numbers exists.
 - If the daemon refuses the fitted lines, or the rule fails, the attempt ends. No further
   attempt runs that evening.
 
+### 7.11 Identification with the acceleration of the reference (amended 2026-11-29, after the third verdict)
+
+The third verdict failed on j4 of the trajectories (Results). A study of the logs of the
+three verdicts found the cause. The study is a diagnostic. It is not a verdict.
+
+- The fit took the acceleration from the velocity feedback. On the excitation ticks that
+  acceleration has an RMS of 0.92 to 1.89 rad/s^2. The acceleration of the reference has an
+  RMS of 0.41 to 0.55 rad/s^2. Thus 82 to 95 % of the measured acceleration is noise.
+- With that noise the inertia columns of the fit explain nothing. The bodies come out
+  unphysical, and the fit grows the ridge on the wrist bodies by 100 to 1000. Their first
+  moments then stay near the URDF values. That left a mean residual of -0.20 N m on j4.
+- A synthetic log with 0.06 rad/s of velocity noise shows the same failure with no arm.
+
+The change is one line of the method. `ident.fit.free_motion_ticks` takes the acceleration
+from the second central difference of `trk/q_r`, the reference that the controller tracks.
+The fit and both held-out reads take that acceleration, for the identified model and for
+the URDF model alike. Nothing else in the fit changes.
+
+This section fixes a fourth attempt before any of its numbers exists.
+
+- The attempt runs on a later day than 2026-11-29, in one motor power-up. It follows the
+  procedure of section 7.10: the ripple-map run, the lines, then the identification runs
+  with the lines on.
+- The fit runs record `exc_00` to `exc_07` of the seed 20261016 again. The held-out run is
+  `exc_08`, `exc_09` and `static_00` to `static_02` of the seed 20261202.
+- No log of 2026-11-29 is read for this verdict. Those logs chose the change.
+- The rule is that of section 7.9: both groups, margin 0, `TIE_NM` 0.01, the static group at
+  rest. `hold_steps` stays `none`.
+- If the daemon refuses the fitted lines, or the rule fails, the attempt ends. No further
+  attempt runs that day.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
 session 1, except the target column of section 5, which is written once, before session 6.
-Section 7 is fixed from the first official read on the daemon path. Sections 7.9 and 7.10 are the
+Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.11 are the
 additions after that read.
 
 ### Identification, first verdict (2026-11-29): the rule failed
