@@ -447,6 +447,56 @@ def test_the_fit_recovers_an_arm_that_differs_from_the_urdf(truth, tmp_path):
         assert np.abs(t_fit - t_true).max() < 0.02 * max(np.abs(t_true).max(), 0.1), q
 
 
+def test_the_fit_survives_the_arms_velocity_noise(tmp_path):
+    """2026-11-29 on the arm: the velocity feedback carried 0.04 to 0.09 rad/s of noise, so its
+    difference was 82 to 95 % noise against the 0.5 rad/s^2 of a slow excitation. The inertia
+    columns then explained nothing, the bodies read unphysical, the ridge grew by 100 on the
+    wrist and the fit lost j4's gravity torque to the URDF. The acceleration comes from the
+    reference the controller tracks (``trk/q_r``), which carries no noise."""
+    truth = _payload_bodies()
+    model = maker_arm_rs.Dynamics(
+        tuple(dm.MOUNT_RPY),
+        dm.chain_links(dm.ARM_JOINT_NAMES),
+        truth,
+        [list(f) for f in TRUE_FRICTION],
+        dm.GRAVITY,
+        TRUE_ARMATURE,
+    )
+    trajs = excitation.design_excitation(
+        np.random.default_rng(11), SIM, excitation.EXCITE_CENTER, count=3, amplitude_rad=0.3
+    )
+    logs = []
+    for k, tr in enumerate(trajs):
+        rng = np.random.default_rng(k)
+        tau = np.array(
+            [
+                np.add(model.inverse(list(q), list(dq), list(ddq)), model.friction(list(dq)))
+                for q, dq, ddq in zip(tr["q"], tr["dq"], tr["ddq"])
+            ]
+        )
+        tau += rng.normal(0.0, 0.1, tau.shape)
+        dq = tr["dq"] + rng.normal(0.0, 0.06, tr["dq"].shape)
+        logs.append(write_session_log(tmp_path / f"e{k}.h5", tr["t"], tr["q"], dq, tau))
+    res = fit.fit(logs, dm.urdf_bodies(), hold_steps=None)
+    assert res.report["ridge_growths"] == [0] * 6
+    ident, urdf = res.dynamics(), dm.dynamics(dm.urdf_bodies())
+    rng = np.random.default_rng(0)
+    center, zero = np.asarray(excitation.EXCITE_CENTER), [0.0] * 6
+    g_fit, g_urdf = [], []
+    for q in (center + rng.uniform(-0.3, 0.3, (40, 6))).tolist():
+        g_true = np.asarray(model.gravity(q))
+        g_fit.append(np.asarray(ident.gravity(q)) - g_true)
+        g_urdf.append(np.asarray(urdf.gravity(q)) - g_true)
+        ddq = rng.uniform(-1.0, 1.0, 6).tolist()
+        i_true = np.asarray(model.inverse(q, zero, ddq)) - g_true
+        i_fit = np.asarray(ident.inverse(q, zero, ddq)) - np.asarray(ident.gravity(q))
+        assert np.abs(i_fit - i_true).max() < 0.02, (q, i_fit - i_true)
+    rms_fit, rms_urdf = (np.sqrt(np.mean(np.square(e), axis=0)) for e in (g_fit, g_urdf))
+    assert np.abs(g_fit).max() < 0.02, rms_fit
+    # joint 1 turns about the vertical: it carries no gravity torque in either model
+    assert (rms_fit[1:] < rms_urdf[1:]).all(), (rms_fit, rms_urdf)
+
+
 def test_the_prior_passes_are_a_fixed_count_and_settle_by_it(tmp_path, monkeypatch):
     """Review round 2: an iteration toward a fixed point never reached its tolerance and its
     answer moved with the cap. The fit makes PRIOR_PASSES passes and says how far one more
