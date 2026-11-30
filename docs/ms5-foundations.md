@@ -352,3 +352,26 @@ Residual torque RMS on the held-out run, the identified model against the URDF m
 
 No joint was tied. The rule needs both groups, so it failed. Section 7.9 gives the cause and
 the change.
+
+### Identification, second verdict (2026-11-29): the rule failed
+
+The fit is the same. The held-out run is the new one of section 7.9 (seed 20261130). The
+static group reads both models at rest. Residual torque RMS, N m:
+
+| Group | j1 | j2 | j3 | j4 | j5 | j6 | Verdict |
+|---|---|---|---|---|---|---|---|
+| Trajectories, identified | 0.1223 | 0.5085 | 0.4771 | 0.3328 | 0.1011 | 0.1462 | pass |
+| Trajectories, URDF | 0.1593 | 0.8282 | 0.9655 | 0.3347 | 0.1458 | 0.1931 | |
+| Static poses, identified | tied | 0.2264 | 0.3055 | 0.4984 | 0.1117 | 0.0992 | fail |
+| Static poses, URDF | tied | 0.7591 | 0.9172 | 0.4212 | 0.1266 | 0.1050 | |
+
+The static group failed on j4, so the rule failed again. The work stops at stage 1. No
+identified model is adopted, and no arm of section 7.8 runs.
+
+What the data shows, outside the rule: the torque at a held pose holds the motor's torque
+ripple at that angle (up to 0.33 N m on j4), and no model has it. The ripple lines of an
+earlier fit predict the sign of the static residual on j2, j4 and j6 at the held-out poses.
+Three poses cannot judge a joint whose ripple is that large. Less the ripple, the
+identified j4 still reads about 0.2 N m under the measured torque at five of six poses.
+Section 7.4 chose to identify with no ripple lines. That choice left the ripple in the fit
+data and in the static read.
