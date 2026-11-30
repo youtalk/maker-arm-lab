@@ -174,7 +174,138 @@ observer parameters and the trained residual; its `residual_active_share` must b
 the read timed a residual that skipped every tick. A layer that breaks the bar is not
 adopted, whatever its jitter gain.
 
+## 7. The daemon path (amended 2026-11-29, before the first official read on the arm)
+
+Source: the residual suppression design (claude-memory,
+`specs/2026-11-29-residual-suppression-real-arm-design.md`, with its revision 1). The arm of
+sections 1 to 6 never ran a model-based session: the joint frame gate of section 1 still
+refuses it. The vendor firmware now runs the arm through `maker-arm-cli serve` under ROS 2.
+This section moves the model-based work of sections 2 to 6 to that path. Where it differs
+from a section above, this section wins. Every other rule stays as written.
+
+Pilot runs came before this amendment, on 2026-11-29 (ledger
+`~/data/maker-arm-ms5/control/README.md`). No number of theirs is an official read. They
+gave four facts that this section uses:
+
+- The low-speed pulse is a torque ripple of the motors that is fixed in the joint angle.
+- The loop on `can0` runs at 178 to 196 Hz.
+- The velocity feedback is coarse.
+- J3 heats about 3 C per minute of torque.
+
+### 7.1 The path, the log and the host
+
+- The real arm runs under `real.launch.py` with the serve daemon. The lab does not open
+  `can0`. The joint frame gate of section 1 stays: `scripts/real_session.py --controller
+  tracking` is still refused on the real arm.
+- `scripts/real_daemon_run.py` plays a session plan through `arm_controller` and writes the
+  segment marks. The daemon writes every tick (`serve --telemetry`).
+  `scripts/real_daemon_log.py` joins the two into the session log that the other scripts
+  read.
+- The host is the desktop. The timing bar of section 6 is read on the desktop, with the same
+  100 us.
+- Every arm runs the profile `real_profile_caps05.json` (caps 0.5) and the default
+  `motion_ff`. This work does not promote to nominal caps.
+
+### 7.2 The run protocol
+
+- A person stays at the e-stop. Power-up: AC on with the e-stop pressed, wait about 30 s,
+  then release it.
+- Every launch sets `auto_park` false and `idle_home_s` 0.
+- One run is one daemon life and at most 4 minutes of torque (`INITIAL`).
+- Before a run starts, every motor must be under 45 C (`INITIAL`). If the plan is under 3
+  minutes, the limit is 50 C. At 60 C (`INITIAL`) the run script cancels the goal.
+- A run ends with a walk to a park pose near the folded rest, then `go_home`, then the
+  release. A temperature stop walks to the park pose too. After any other cut the arm holds
+  where it is, and the operator decides.
+- A cut segment is not read. It is run again in a later run.
+- Each ledger line gets its time from `date`.
+
+### 7.3 Bring-up (changes section 2)
+
+- The telemetry rule is read on every run, not on one 10-minute capture: no fault and no
+  dropped tick (`faults` and `dropped` are zero).
+- `late_ticks` is reported with no bar. One tick is seven serial round trips on the bus.
+  So the loop runs under its nominal 200 Hz, and many steps pass 7.5 ms. Every lab
+  computation uses the measured tick times. `max_interval_s` is reported next to it.
+
+### 7.4 Identification (changes section 3)
+
+- The excitations are designed against the daemon's profile file, with ceilings of 1.8 rad/s
+  and 3.6 rad/s^2 (the ROS joint limits are 2.0 and 4.0). The seed stays 20261016.
+- Center `(0, -1.1, 1.4, -0.7, 0, 0)` rad and amplitude 0.3 rad (`INITIAL`). With them the
+  condition number is 68.5. The lowest link origin is 0.068 m above the desk. No link origin
+  comes closer than 0.306 m to the overhead camera. The design refuses a set that comes
+  within 0.25 m of the camera (`--avoid`). The owner checks the swept volume on the rig
+  before the first run.
+- Each plan is cut into runs of at most 150 s of plan time (`INITIAL`). The fit reads the
+  logs of all the fit runs.
+- The identification runs carry no ripple lines. In a log of a run with ripple lines, the
+  fit reads the motor torque less the ripple feed-forward (`trk/tau_rip`).
+- Before the fit, a one-joint sweep at two `kp` values chooses `hold_steps`
+  (`ident/fit.py`). The value goes into the ledger before the fit.
+
+### 7.5 The deadband (changes section 4)
+
+- The observer gain `k_o` is 10 and the yield corner is 0.5 Hz (`INITIAL`, the owner's
+  choice of 2026-11-29). With the default `k_o` of 50, the velocity step of the feedback
+  gives a deadband of about 2.9 N m on j2. A 5 N push cannot pass it.
+- `K_DEADBAND` stays 4, read on the identified model's free-motion residual at that `k_o`.
+- Both bars of section 4 stay.
+
+### 7.6 The jitter table (changes section 5)
+
+- The table gets one row: motor side, `slow_pulse`, in rad. It is read on a slow sweep of
+  one joint. It is the size of the tracking error at the torque ripple lines of that
+  joint's motor. The lines are 14, 28, 24 and 48 cycles per rotor turn, times the gear
+  ratio. The read is in the joint angle, so it does not move with the sweep speed. Its
+  target is met on the worst swept joint and the worst speed.
+- The gripper tag does not exist yet. Until it does, the tip rows (`tip_sway`, `flex_share`,
+  the tip path error) are not read. Their targets are not written and not judged.
+- The baseline column stays the URDF model, run through the daemon.
+
+### 7.7 The fixed trajectory set
+
+- Run A: one 60 s hold, transports of J1, J2 and J3 with a stop after each, and the push
+  prompts of section 4.
+- Run B: a 10 s hold, then slow sweeps of every joint about the SRDF `work` pose, 0.2 rad
+  each way, at 0.05, 0.15 and 0.25 rad/s (`INITIAL`). Their labels start with `slow_`.
+- `scripts/real_fixed_set.py` writes both plans.
+- A read pools the logs of both runs. An arm that ran the set more than once pools all its
+  runs. The reads of two arms must hold the same labels, each as often per run of the set.
+
+### 7.8 The A/B rule (changes section 6)
+
+The arms are four. Each differs from the one before in one layer:
+
+1. Arm 1: the identified model with the deadband of 7.5.
+2. Arm 1r: arm 1 plus the ripple lines (maker-arm-rs `TrackingParams.ripple`).
+3. Arm 2: arm 1r plus the observer compensation.
+4. Arm 3: arm 2 plus the learned residual (MLP).
+
+The adoption rule of section 6 applies to each layer against the arm before it, with these
+changes:
+
+- "No worse tip sway" becomes no worse `stop_sway` and no worse `slow_pulse`.
+- "No worse" has a tolerance, because a worst-joint value moves from run to run. The earlier
+  arm runs the set twice before the later arm runs. If a metric of the later arm rises by at
+  most the spread between those two repeats, it is no worse.
+- Each A/B interleaves its two arms: earlier, earlier, later, earlier, later. The reads of
+  one arm are pooled.
+- The ripple coefficients come from the 0.05 rad/s sweeps of a run B of arm 1. The fit reads
+  the part of the motor torque that repeats with the angle. Only legs at 0.06 rad/s or
+  slower enter the fit. `ripple_lead` is 0.008 s (`INITIAL`). An arm with ripple lines is
+  never judged on the run that gave its coefficients.
+- A motor power-up can move a line (j1 moved by 37 % and 20 degrees in the pilot). So after
+  each power-up a new run B of arm 1 is fitted before an arm with ripple lines runs.
+- Exposure: the "one joint at low caps" step is replaced, because no layer can run on one
+  joint alone. The layer's own clamp bounds its torque: 0.5 N m for the ripple lines,
+  `tau_th` for the observer compensation and `out_max` for the MLP. The first run of each
+  layer is run B, and it is read before run A runs. The bench step stays first.
+- If the trained model does not beat the zero model on its validation rows, arm 3 does not
+  run.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
 session 1, except the target column of section 5, which is written once, before session 6.
+Section 7 is fixed from the first official read on the daemon path.
