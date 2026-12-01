@@ -255,6 +255,16 @@ gave four facts that this section uses:
   bottle of water. Its weight is 4.9 to 5.2 N, straight down. No scale reads the push,
   because the owner has no scale that reads 0.5 kg. The prompt of run A keeps its text, and
   the operator types the weight in N.
+- The deadband gets a second term (amended 2026-11-30, after the first read of arm 1 failed
+  the free-motion bar, Results). `tau_th` per joint is the larger of two values. The first
+  is `K_DEADBAND` times the RMS, as before. The second is `PEAK_MARGIN` times the largest
+  `|r|` of that joint in free motion. That value is `drag_free` of the motion read: the
+  transports, stops and holds of the same runs. `PEAK_MARGIN` is 1.5 (`INITIAL`).
+- The reason: the residual is not noise alone. It holds a friction error that changes sign
+  with the direction of the motion, 0.2 to 0.35 N m on j3 and j4. It also holds the torque
+  ripple of j4. In the slow sweeps its peaks pass 4 times the RMS.
+- The two values come from the runs of the first read, the identified model with no
+  deadband. The new arm 1 runs the fixed set twice. Both bars are read on those new runs.
 - Both bars of section 4 stay.
 
 ### 7.6 The jitter table (changes section 5)
@@ -501,3 +511,31 @@ again after the motor cooled.
 Outside the rule: the static margins on j4, j5 and j6 are 0.009 N m each. The fit still
 grows the ridge on five bodies, by 10 to 100. It holds every armature at zero, and its prior
 did not settle.
+
+### The deadband, first read (2026-11-30): the free-motion bar failed
+
+Rule: sections 4 and 7.5 with `K_DEADBAND` 4. A fix of the command path came before these
+runs. Until then each trajectory goal started at the measured position, so the command
+stepped by the static error. The baseline and every run below came after that fix.
+
+The identified model ran the fixed set once with no deadband (70898 free rows). Per joint,
+N m:
+
+| Value | j1 | j2 | j3 | j4 | j5 | j6 |
+|---|---|---|---|---|---|---|
+| RMS of `r` in free motion | 0.039 | 0.206 | 0.191 | 0.123 | 0.056 | 0.166 |
+| Deadband, 4 times the RMS | 0.158 | 0.825 | 0.765 | 0.491 | 0.226 | 0.665 |
+| Largest `r` in free motion | 0.196 | 0.942 | 0.711 | 0.595 | 0.179 | 0.364 |
+
+Arm 1 with that deadband ran the fixed set once:
+
+- The push bar passed. A load of 5.1 N on the gripper gave a `yield_mm` of 31.5 mm. The bar
+  is at least 2 mm.
+- The free-motion bar failed. The largest `yield_mm` was 1.107 mm. The bar is at most
+  0.5 mm. Three slow sweeps passed it: j3 at 0.05 rad/s (1.107 mm), j4 at 0.05 rad/s
+  (0.708 mm) and j3 at 0.15 rad/s (0.524 mm). The hold and the transports yielded 0.000 mm.
+- The second repeat did not run. The bar reads the largest yield over the segments, so a
+  second repeat cannot pass it.
+
+Section 7.5 now gives the deadband a second term. With `PEAK_MARGIN` 1.5 the deadband is
+0.294, 1.413, 1.067, 0.893, 0.269 and 0.665 N m. The new arm 1 is judged on new runs.
