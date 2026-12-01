@@ -293,6 +293,39 @@ gave four facts that this section uses:
   the tip path error) are not read. Their targets are not written and not judged.
 - The baseline column stays the URDF model, run through the daemon.
 
+The baseline and the targets (amended 2026-11-30). This table came after the baseline read
+and the two repeats of arm 1. It came before any number of an arm with a layer. The owner
+approved the target column. Each value is the worst joint.
+
+| Side | Metric | Unit | Baseline | Target |
+|---|---|---|---|---|
+| Motor | `tracking_rms` | rad | 0.0151 (j6) | none |
+| Motor | `stop_sway` | rad | 0.00099 (j2) | 0.0010 |
+| Motor | `hold_jitter` | rad | 0.00016 (j3) | 0.0003 |
+| Motor | `free_residual_rms` | N m | 0.521 (j2) | 0.26 |
+| Motor | `slow_pulse` | rad | 0.0134 (j4) | 0.0045 |
+| Contact | `yield_mm` | mm | 0 (no deadband) | the two bars of section 4 |
+| Contact | `drag_resistance` | N m | not read | none |
+
+- `slow_pulse` is the aim of this work. Its target is one third of the baseline. A pilot
+  with ripple lines came before this table, and its worst sweep read about 2.7 mrad. So
+  the target was written with that number known.
+- `stop_sway` must stay at or under the baseline.
+- `hold_jitter` is at the step of the encoder. The two repeats of arm 1 read 0.00021 and
+  0.00015 rad. A target at the baseline can fail on that change alone, so the target is
+  0.0003 rad.
+- `free_residual_rms` must keep the gain of the identified model. The target is half of the
+  baseline. Arm 1 reads 0.212 N m.
+- `tracking_rms` gets no target. Its worst joint is j6, and the value is a static offset.
+  While the other joints move, j6 stays where its friction stopped it: 14.4 mrad off in
+  the baseline run, and 15.7 and 0.2 mrad off in the two repeats of arm 1. No layer decides
+  that value. The no-worse rule of section 7.8 still reads `tracking_rms`, pooled at the
+  tip.
+- `drag_resistance` gets no target. The daemon path has no hand-guided run.
+- The repeat spread of arm 1 is the tolerance of section 7.8. For `tracking_rms` it is
+  0.024 mm (2.291 and 2.316 mm at the tip). For `stop_sway` it is 0.002 mm (0.520 and
+  0.518 mm). For `slow_pulse` it is 0.00012 rad (0.01270 and 0.01282 rad).
+
 ### 7.7 The fixed trajectory set
 
 - Run A: one 60 s hold, transports of J1, J2 and J3 with a stop after each, and the push
