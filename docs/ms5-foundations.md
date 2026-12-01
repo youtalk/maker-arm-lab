@@ -636,8 +636,8 @@ This arm is arm 1 of section 7.8.
 
 Rule: sections 6 and 7.8 with the targets of section 7.6. The lines came from the last run B
 of arm 1. Arm 1 ran the fixed set three times and arm 1r twice, in the order 1, 1, 1r, 1,
-1r, in one motor power-up. Every run passed the contact check, with 0 dropped ticks and 0
-faults.
+1r, in one motor power-up. Every run has 0 dropped ticks and 0 faults, and the cushion of
+the second deadband read was gone.
 
 | Check | Arm 1 | Arm 1r | Limit | Result |
 |---|---|---|---|---|
