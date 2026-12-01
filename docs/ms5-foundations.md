@@ -219,6 +219,21 @@ gave four facts that this section uses:
   where it is, and the operator decides.
 - A cut segment is not read. It is run again in a later run.
 - Each ledger line gets its time from `date`.
+- The contact check (amended 2026-11-30, after the second read of the deadband, Results).
+  Before each run, the operator makes sure that the path of the hand is clear and that
+  nothing hangs on the gripper. The bottle and its string go on the gripper only during the
+  push prompt.
+- Each log of a run on the identified model gets the contact check before any other number
+  of it is read. A window is one transport with the stop and the hold after it. The check
+  reads each window where the commanded grasp center goes under 0.165 m above the base
+  plane. The shortfall of a window is the lowest measured height less the lowest commanded
+  height. The commanded pose is `q_r` less the admittance offset, so a yield is not a
+  shortfall.
+- If a shortfall is 5 mm or more (`INITIAL`), the run had a contact. It is not read, and it
+  runs again. In the runs up to this amendment, the shortfall is 2.2 to 4.0 mm with no
+  contact and 9.4 to 15.3 mm with a contact.
+- The check does not apply to the URDF model. That model sags 7.3 mm by itself at the
+  lowest pose of run A.
 
 ### 7.3 Bring-up (changes section 2)
 
@@ -539,3 +554,38 @@ Arm 1 with that deadband ran the fixed set once:
 
 Section 7.5 now gives the deadband a second term. With `PEAK_MARGIN` 1.5 the deadband is
 0.294, 1.413, 1.067, 0.893, 0.269 and 0.665 N m. The new arm 1 is judged on new runs.
+
+Found later: the two j3 values came from a contact (the second read, below). The j4 value
+did not, so this verdict stays.
+
+### The deadband, second read (2026-11-30): a contact in the runs, no verdict yet
+
+Rule: section 7.5 with the second term. The deadband is 0.294, 1.413, 1.067, 0.893, 0.269
+and 0.665 N m.
+
+The first run A was not read. At the pose with J2 out, the hand stopped 15 mm over its
+commanded height, twice. The motors of j2 and j3 held 1.1 N m less than at the same pose in
+the runs before. So something carried a part of the arm from below. The operator cleared
+the space, and run A ran again.
+
+Arm 1 then ran the fixed set twice. The pooled read of the four runs:
+
+- The push bar passed. A load of 5.1 N gave a `yield_mm` of 15.0 mm and of 18.6 mm.
+- The free-motion value was 0.669 mm. The bar is at most 0.5 mm. The first repeat yielded
+  0.011 mm. All of the excess is in the second run B, in the three sweeps of j3 (0.669,
+  0.423 and 0.248 mm).
+
+The logs then showed the same contact in both runs B. At the low end of the j3 sweep the
+commanded hand height is 0.147 m. With no deadband, before any bottle hung on the arm, the
+hand went down to 0.150 m. In the two runs B it stopped at 0.156 m and at 0.161 m. Over
+those rows the motor of j3 held 3.8 and 3.4 N m. With no deadband it held 4.2 N m. The pose
+error of j3 reached 21 and 30 mrad, against 8 mrad.
+
+Run B of the first read shows the same stop, at 0.157 m. So its two j3 values, 1.107 and
+0.524 mm, came from the contact.
+
+The contact check of section 7.2 was written after these numbers were read. By that check,
+both runs A have no contact (3.7 and 4.0 mm) and both runs B have a contact (9.4 and
+13.3 mm). The two runs B are not read. They run again. The verdict of the new arm 1 is the
+pooled read of the two runs A and the two new runs B. If that read is over 0.5 mm with no
+contact, the free-motion bar failed.
