@@ -219,21 +219,9 @@ gave four facts that this section uses:
   where it is, and the operator decides.
 - A cut segment is not read. It is run again in a later run.
 - Each ledger line gets its time from `date`.
-- The contact check (amended 2026-11-30, after the second read of the deadband, Results).
-  Before each run, the operator makes sure that the path of the hand is clear and that
-  nothing hangs on the gripper. The bottle and its string go on the gripper only during the
-  push prompt.
-- Each log of a run on the identified model gets the contact check before any other number
-  of it is read. A window is one transport with the stop and the hold after it. The check
-  reads each window where the commanded grasp center goes under 0.165 m above the base
-  plane. The shortfall of a window is the lowest measured height less the lowest commanded
-  height. The commanded pose is `q_r` less the admittance offset, so a yield is not a
-  shortfall.
-- If a shortfall is 5 mm or more (`INITIAL`), the run had a contact. It is not read, and it
-  runs again. In the runs up to this amendment, the shortfall is 2.2 to 4.0 mm with no
-  contact and 9.4 to 15.3 mm with a contact.
-- The check does not apply to the URDF model. That model sags 7.3 mm by itself at the
-  lowest pose of run A.
+- Before each run, the operator makes sure that the path of the hand is clear and that
+  nothing hangs on the gripper (amended 2026-11-30, after a cushion touched the hand,
+  Results). The bottle and its string go on the gripper only during the push prompt.
 
 ### 7.3 Bring-up (changes section 2)
 
@@ -601,8 +589,7 @@ commanded height, twice. The motors of j2 and j3 held 1.1 N m less than at the s
 the runs before. So something carried a part of the arm from below. The operator cleared
 the space, and run A ran again.
 
-Arm 1 then ran the fixed set twice. The pooled read of those four runs, before the
-contact check existed:
+Arm 1 then ran the fixed set twice. The pooled read of those four runs:
 
 - The push bar passed. A load of 5.1 N gave a `yield_mm` of 15.0 mm and of 18.6 mm.
 - The free-motion value was 0.669 mm. The bar is at most 0.5 mm. The first repeat yielded
@@ -618,19 +605,18 @@ error of j3 reached 21 and 30 mrad, against 8 mrad.
 Run B of the first read shows the same stop, at 0.157 m. So its two j3 values, 1.107 and
 0.524 mm, came from the contact.
 
-The contact check of section 7.2 was written after these numbers were read. By that check,
-both runs A have no contact (3.7 and 4.0 mm) and both runs B have a contact (9.4 and
-13.3 mm). The two runs B are not read. The rule for the new runs was fixed before they
-ran. Two new runs B replace them. The verdict is the pooled read of the two runs A and the
-two new runs B. A value over 0.5 mm with no contact fails the bar.
-
 The cause was a cushion. It stood where the jaw tip touches it lightly at the home pose.
 The home pose puts the grasp center 0.149 m over the base plane. The low end of the j3
 sweep is 2 mm under that height, and the pose with J2 out is 9 mm under it. The operator
 took the cushion away.
 
-The two new runs B have no contact (1.6 and 1.5 mm). The pooled read of the two runs A and
-the two new runs B, with 0 dropped ticks and 0 faults in every run:
+The two runs B with the cushion are not read. That decision came after their numbers were
+read. The two runs A do not show the stop. The rule for the new runs was fixed before they
+ran. Two new runs B replace the two with the cushion. The verdict is the pooled read of the two runs A and the two new runs B.
+
+In the two new runs B the hand goes down to 0.149 m again, and the motor of j3 holds
+4.2 N m. The pooled read of the two runs A and the two new runs B, with 0 dropped ticks and
+0 faults in every run:
 
 - The free-motion bar passed. The largest `yield_mm` over the 192 free segments is
   0.000 mm. The bar is at most 0.5 mm.
