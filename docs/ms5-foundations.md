@@ -558,7 +558,7 @@ Section 7.5 now gives the deadband a second term. With `PEAK_MARGIN` 1.5 the dea
 Found later: the two j3 values came from a contact (the second read, below). The j4 value
 did not, so this verdict stays.
 
-### The deadband, second read (2026-11-30): a contact in the runs, no verdict yet
+### The deadband, second read (2026-11-30): both bars passed, after a contact was removed
 
 Rule: section 7.5 with the second term. The deadband is 0.294, 1.413, 1.067, 0.893, 0.269
 and 0.665 N m.
@@ -568,7 +568,8 @@ commanded height, twice. The motors of j2 and j3 held 1.1 N m less than at the s
 the runs before. So something carried a part of the arm from below. The operator cleared
 the space, and run A ran again.
 
-Arm 1 then ran the fixed set twice. The pooled read of the four runs:
+Arm 1 then ran the fixed set twice. The pooled read of those four runs, before the
+contact check existed:
 
 - The push bar passed. A load of 5.1 N gave a `yield_mm` of 15.0 mm and of 18.6 mm.
 - The free-motion value was 0.669 mm. The bar is at most 0.5 mm. The first repeat yielded
@@ -586,6 +587,28 @@ Run B of the first read shows the same stop, at 0.157 m. So its two j3 values, 1
 
 The contact check of section 7.2 was written after these numbers were read. By that check,
 both runs A have no contact (3.7 and 4.0 mm) and both runs B have a contact (9.4 and
-13.3 mm). The two runs B are not read. They run again. The verdict of the new arm 1 is the
-pooled read of the two runs A and the two new runs B. If that read is over 0.5 mm with no
-contact, the free-motion bar failed.
+13.3 mm). The two runs B are not read. The rule for the new runs was fixed before they
+ran. Two new runs B replace them. The verdict is the pooled read of the two runs A and the
+two new runs B. A value over 0.5 mm with no contact fails the bar.
+
+The cause was a cushion. It stood where the jaw tip touches it lightly at the home pose.
+The home pose puts the grasp center 0.149 m over the base plane. The low end of the j3
+sweep is 2 mm under that height, and the pose with J2 out is 9 mm under it. The operator
+took the cushion away.
+
+The two new runs B have no contact (1.6 and 1.5 mm). The pooled read of the two runs A and
+the two new runs B, with 0 dropped ticks and 0 faults in every run:
+
+- The free-motion bar passed. The largest `yield_mm` over the 192 free segments is
+  0.000 mm. The bar is at most 0.5 mm.
+- The push bar passed. A load of 5.1 N gave a `yield_mm` of 15.0 mm and of 18.6 mm. The bar
+  is at least 2 mm.
+
+Per joint, N m:
+
+| Value | j1 | j2 | j3 | j4 | j5 | j6 |
+|---|---|---|---|---|---|---|
+| Deadband | 0.294 | 1.413 | 1.067 | 0.893 | 0.269 | 0.665 |
+| Largest `r` in free motion | 0.236 | 0.969 | 0.732 | 0.603 | 0.222 | 0.372 |
+
+This arm is arm 1 of section 7.8.
