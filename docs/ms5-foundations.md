@@ -450,11 +450,75 @@ verdict.
 - The rule and its reader do not change. The static group is the RMS over every static
   sample, with both models at rest.
 
+### 7.12 The ripple lines fade at rest (amended 2026-12-01, after the A/B of the ripple layer)
+
+The A/B of the ripple layer failed on `tracking_rms` and on `hold_jitter` (Results). A study
+of its logs and of the held-out logs of section 7.11 found the cause. The study is a
+diagnostic. It is not a verdict.
+
+- The lines do not push alone at rest. They cancel a real ripple there. The held-out runs
+  of the fourth identification attempt hold 30 holds at rest with the lines on. Lines that
+  push alone give a spring torque at rest of minus the line torque, a slope of -1. On j4
+  the fitted slope between the two torques is +0.52, and on j6 it is +0.36.
+- With its ripple cancelled, j4 stops where its static friction holds it. Near the end of
+  the walk to the work pose it stops while its reference still moves at 0.03 rad/s. It then
+  rests 18.2 mrad short. The spring holds 0.27 N m there (15 N m/rad). That is the size of
+  the stiction of j4 (section 7.11).
+- With no lines the ripple shakes the joint loose. j4 then moves in steps to the end of the
+  walk and rests 4.7 mrad short.
+- The creep agrees. While the other joints sweep, j4 creeps toward its reference. The sum
+  of its spring torque and its line torque points the other way (+0.08 N m). So the
+  friction holds the spring torque alone, and a real ripple takes the line torque.
+- The lines help j6 at rest. With no lines j6 rests where its ripple holds it, 0 to 16 mrad
+  off by run. With the lines its `tracking_rms` fell from 13.0 to 3.3 mrad.
+
+The change is in maker-arm-rs. The lines of a joint now fade while its reference stands
+still.
+
+- Two tracking parameters are new: `ripple_rest_v` (rad/s) and `ripple_rest_s` (s). Each
+  joint has a weight on its lines. The weight follows `min(1, |reference speed| /
+  ripple_rest_v)` through a first-order lag of `ripple_rest_s`. The observer's model gets
+  the same weighted torque.
+- With `ripple_rest_v` at 0 the lines stay on at rest. That is arm 1r, bit for bit.
+- So the lines act while the reference of the joint moves. At rest the joint is that of
+  arm 1. The lines then give up the gain on j6 at rest.
+
+A bench chose the two values. It is the plant of `mj/bench.py` at the gains of caps 0.5. Each
+joint has a ripple equal to its fitted lines, and a static friction of twice its identified
+Coulomb friction. The bench is a diagnostic. It is not a verdict.
+
+- `ripple_rest_v` is 0.03 rad/s and `ripple_rest_s` is 0.1 s (`INITIAL`). The slowest sweep
+  of the fixed set runs at 0.05 rad/s, so the lines are whole there.
+- On the bench j4 rests 1.7 mrad short after the walk with no lines, 10.0 mrad with the
+  lines and 5.8 mrad with the fading lines. With a ripple of 0.7 and 1.3 times the lines
+  the three values are 4.3, 17.4 and 5.1 mrad, and 0.3, 7.6 and 3.3 mrad.
+- The pulse of the slow sweep of j4 is 7.8 mrad with no lines and 1.3 mrad with the lines,
+  fading or not.
+- With `ripple_rest_v` at 0.01 rad/s the ripple comes back after the reference stops, and
+  a joint then jumps by 1 to 2 mrad. At 0.03 rad/s the jump comes before the stop.
+- The observer compensation in place of the fade removes the offset on the bench, but j4
+  then hunts at rest, by 2 to 4 mrad. That is a note for arm 2. It decides nothing here.
+
+This section fixes a second A/B of the ripple layer before any of its numbers exists.
+
+- Arm 1f is arm 1 plus the ripple lines with `ripple_rest_v` 0.03 and `ripple_rest_s` 0.1.
+  It takes the place of arm 1r in section 7.8. Arm 2 is then arm 1f plus the observer
+  compensation.
+- The rule does not change. Sections 6 and 7.8 apply with the targets of section 7.6 and
+  the bars of section 7.5. No target and no bar moves.
+- The A/B is whole and new: arm 1, arm 1, arm 1f, arm 1, arm 1f, in one motor power-up.
+  The lines come from the last run B of arm 1 before the first run of arm 1f. The tolerance
+  of "no worse" is the spread between the first two sets of arm 1 of this A/B.
+- No log of 2026-11-30 is read for this verdict. Those logs chose the change.
+- Exposure follows section 7.8. The bench step is the bench above and one run B on the
+  simulated arm. The first run of arm 1f on the arm is run B, and it is read before run A.
+- If arm 1f fails, the ripple layer is not adopted. No further attempt on it runs that day.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
 session 1, except the target column of section 5, which is written once, before session 6.
-Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.11 are the
+Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.12 are the
 additions after that read.
 
 ### Identification, first verdict (2026-11-29): the rule failed
@@ -659,4 +723,8 @@ is 18 mrad off, and it creeps to 9 mrad while the other joints sweep. With no li
 to 5 mrad off. In the 60 s hold the motor of j4 holds 1.28 N m with the lines and 1.14 N m
 with no lines. So at rest the line feed-forward adds a torque that the joint does not need
 there. That offset is the higher `tracking_rms`, and its creep is the `hold_jitter` of j4.
+
+Correction (2026-12-01): the cause in the paragraph above is wrong. A later study found that
+the lines cancel a real ripple at rest. With its ripple cancelled, j4 stops in its static
+friction, short of its reference (section 7.12). The verdict does not change.
 
