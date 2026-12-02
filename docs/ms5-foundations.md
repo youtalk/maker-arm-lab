@@ -514,11 +514,69 @@ This section fixes a second A/B of the ripple layer before any of its numbers ex
   simulated arm. The first run of arm 1f on the arm is run B, and it is read before run A.
 - If arm 1f fails, the ripple layer is not adopted. No further attempt on it runs that day.
 
+### 7.13 The observer compensation fades at rest (amended 2026-12-02, before any run of arm 2)
+
+A bench read the observer compensation before arm 2 ran. It is the bench of section 7.12
+with the lines of arm 1f and the feedback steps of the real motors. Its plant ripple is
+0.7, 1.0 and 1.3 times the lines. The bench is a diagnostic. It is not a verdict.
+
+- With the compensation as it was, a joint hunts at rest. At every `dob_f` from 0.3 to
+  10 Hz the hold jitter of the worst joint is 1.1 to 1.8 mrad. At 0.1 Hz it is 0.31 to
+  0.46 mrad. The target is 0.3 mrad.
+- The cause is the static friction. At rest the compensation adds torque until the joint
+  breaks loose. The joint then passes its reference, and the cycle starts again. No corner
+  of the low-pass removes that.
+- No arm ran with that compensation.
+
+The change is in maker-arm-rs. The compensation of a joint now fades while its reference
+stands still.
+
+- Two tracking parameters are new: `dob_rest_v` (rad/s) and `dob_rest_s` (s). The weight
+  of a joint's compensation follows the rule of the lines in section 7.12. The observer
+  does not change.
+- With `dob_rest_v` at 0 the compensation stays on at rest, as before.
+- So the compensation acts while the reference of the joint moves. At rest arm 2 is arm
+  1f. The layer then gives nothing to the rest offset, to `hold_jitter` or to a push at
+  rest.
+
+The same bench chose the values.
+
+- `dob_rest_v` is 0.03 rad/s and `dob_rest_s` is 0.1 s, the values of the lines. `dob_f`
+  is 10 Hz (`INITIAL`).
+- With these values the hold jitter of the worst joint is 0.00 to 0.19 mrad in all 36 runs
+  (sweeps of j2, j4, j5 and j6, `dob_f` 5, 10 and 20 Hz, the three ripple sizes).
+- The gain is in motion. The pulse of the j4 sweep is 1.57, 0.87 and 2.21 mrad at the
+  three ripple sizes. Arm 1f reads 3.63, 1.29 and 3.38 mrad there. The compensation takes
+  the part of the ripple that the lines miss.
+
+This section fixes the A/B of the observer compensation before any of its numbers exists.
+
+- Arm 2 is arm 1f plus the observer compensation with `dob_f` 10 Hz, `dob_rest_v` 0.03
+  and `dob_rest_s` 0.1.
+- The rule does not change. Sections 6 and 7.8 apply with the targets of section 7.6 and
+  the bars of section 7.5. No target and no bar moves.
+- The order is arm 1f, arm 1f, arm 2, arm 1f, arm 2, in one motor power-up. The first two
+  sets of arm 1f are the two sets of the second A/B of the ripple layer (Results,
+  2026-12-02). The three sets that follow run in the same power-up, with the lines of that
+  A/B. The owner chose this short form.
+- The short form has a weak point. The first two sets were read before this section, and
+  they ran hours before the other three. No number of them chose this change: the bench
+  did.
+- The tolerance of "no worse" is the spread between those first two sets of arm 1f.
+- No other log of 2026-12-02 or earlier is read for this verdict.
+- If a motor power-up comes before the three sets end, the short form ends too. The A/B is
+  then whole and new: a run B of arm 1 for the lines, then five sets, and no log from
+  before that power-up.
+- Exposure follows section 7.8. The bench step is the bench above and one run B on the
+  simulated arm. The first run of arm 2 on the arm is run B, and it is read before run A.
+- If arm 2 fails, the observer compensation is not adopted, and arm 3 is arm 1f plus the
+  learned residual. No further attempt on the compensation runs that day.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
 session 1, except the target column of section 5, which is written once, before session 6.
-Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.12 are the
+Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.13 are the
 additions after that read.
 
 ### Identification, first verdict (2026-11-29): the rule failed
