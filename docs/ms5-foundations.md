@@ -728,3 +728,47 @@ Correction (2026-12-01): the cause in the paragraph above is wrong. A later stud
 the lines cancel a real ripple at rest. With its ripple cancelled, j4 stops in its static
 friction, short of its reference (section 7.12). The verdict does not change.
 
+### The second A/B of the ripple layer (2026-12-02): adopted
+
+Rule: sections 6, 7.8 and 7.12 with the targets of section 7.6. Arm 1f is arm 1 plus ripple
+lines that fade at rest (`ripple_rest_v` 0.03 rad/s, `ripple_rest_s` 0.1 s). The lines came
+from the last run B of arm 1 before the first run of arm 1f. Arm 1 ran the fixed set three
+times and arm 1f twice, in the order 1, 1, 1f, 1, 1f, in one motor power-up. Every run has
+0 dropped ticks and 0 faults. No log of 2026-11-30 entered the read.
+
+| Check | Arm 1 | Arm 1f | Limit | Result |
+|---|---|---|---|---|
+| Target `slow_pulse`, rad | 0.01263 | 0.00429 | at most 0.0045 | met |
+| Target `stop_sway`, rad | 0.00080 | 0.00070 | at most 0.0010 | met |
+| Target `hold_jitter`, rad | 0.00013 | 0.00017 | at most 0.0003 | met |
+| Target `free_residual_rms`, N m | 0.195 | 0.194 | at most 0.26 | met |
+| No worse `tracking_rms`, mm at the tip | 2.491 | 1.833 | at most 2.529 | met |
+| No worse `stop_sway`, mm at the tip | 0.507 | 0.436 | at most 0.517 | met |
+| No worse `slow_pulse`, rad | 0.01263 | 0.00429 | at most 0.01381 | met |
+| Free-motion `yield_mm`, mm | 0.000 | 0.000 | at most 0.5 | met |
+| Push `yield_mm`, mm | 16.5 | 16.1 | at least 2 | met |
+
+The ripple layer with lines that fade at rest is adopted. Arm 2 is arm 1f plus the observer
+compensation.
+
+The pulse fell on every joint. On j4, the worst joint, it fell from 12.6 to 4.3 mrad. The
+margin to the target is 0.2 mrad. After the walk to the work pose j4 rests 5 mrad short, as
+with no lines. The stall of arm 1r (18 mrad) is gone, and the tip tracks better than with
+no lines.
+
+The exposure read of the first run B of arm 1f found one creep. In its 10 s hold j5 crept
+from 6.1 to 3.4 mrad short of its reference, with its lines at zero. That hold read
+1.14 mrad of `hold_jitter`. Over all 28 holds of arm 1f the value of j5 is 0.17 mrad.
+
+The record of the runs has four points that the plan did not have:
+
+- The first set of arm 1 ran its run B before its run A. The operator's terminal for the
+  prompts was not open yet.
+- The first five runs ran from 08:44 to 09:41 and the last five from 12:40 to 14:11. The
+  arm lay released between them. The sixth run started with J3 at 31 C. The other runs
+  started at 39 to 44 C.
+- One run A of arm 1 held its torque for 377 s, because the answer to the free-motion
+  prompt came late. Nobody touched the arm in that time: the residual stayed under 0.52 of
+  the deadband on every joint.
+- A run A of 2026-12-01 was stopped after 80 s, because nobody stood at the emergency
+  stop. It is in no read.
