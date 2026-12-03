@@ -667,11 +667,98 @@ This section fixes the A/B of the term before any of its numbers exists.
   simulated arm. The first run of arm 4 on the arm is run B, and it is read before run A.
 - If arm 4 fails, the term is not adopted. No further attempt on it runs that day.
 
+### 7.15 The A/B rule, revised (amended 2026-12-02, after the first run of arm 4)
+
+Two A/Bs ended on one sweep of j4 that read over the `slow_pulse` target: 4.66 mrad for
+arm 2 and 4.59 mrad for arm 4, against 4.5 mrad. The owner asked for a review of the rule.
+A repeat study read every metric for each set of the fixed trajectory set, on the ten sets
+that earlier reads hold. A set is one run A and one run B. The study is a diagnostic. It
+is not a verdict.
+
+What the study found:
+
+- `slow_pulse` moves between two sets of one arm. Arm 1f reads 4.29 and 3.00 mrad, a
+  range of 36 % of its mean. The margin of arm 1f to the target is 0.2 mrad.
+- Section 7.8 pools `slow_pulse` as the maximum over all runs of an arm. A maximum grows
+  with the number of runs. So an arm with no effect on the pulse can miss that target by
+  chance alone.
+- The pulse drifts in one motor power-up. The lines of 2026-12-02 came from a run at
+  09:21. At 0.05 rad/s j6 then reads 0.83 mrad at 09:42, 2.39 at 14:12, 2.28 at 15:42 and
+  2.94 at 16:46. Those runs are of arm 1f, arm 1f, arm 2 and arm 4. So runs that are hours
+  apart do not compare on the pulse. The short form of sections 7.13 and 7.14 is weak
+  there.
+- The tolerance of section 7.8 is the gap between two sets. For the tip tracking of arm
+  1f that gap is 0.005 mm. Three sets of arm 1 differ by 0.067 mm. Two values do not give
+  the size of the noise.
+- No metric reads how a joint tracks in slow motion. `tracking_rms` at the tip pools every
+  row, and the rest offsets of j2 to j4 decide it. The tracking error of the swept joint
+  in its own slow sweep repeats well: 3.88 and 3.77 mrad in the two run B logs of arm 1f.
+  It reads 2.31 mrad in the run of arm 2 and 3.15 mrad in the run of arm 4.
+- Except for the MLP, a layer needs no gain to be adopted.
+
+The largest range that one arm showed between its own sets, as a share of its mean:
+
+| Metric, for one set | Largest range | Arm |
+|---|---|---|
+| `tracking_rms` at the tip | 3 % | arm 1, 2026-12-02 |
+| `stop_sway` at the tip | 10 % | arm 1f |
+| `slow_pulse` | 36 % | arm 1f |
+| `slow_tracking` (new, below) | 13 % | arm 1, 2026-12-02 |
+| `free_residual_rms`, RMS over the joints | 7 % | arm 1, 2026-11-30 |
+
+This section replaces the adoption rule of sections 6 and 7.8 for every A/B from now. The
+metrics of one set, the targets of section 7.6 and the bars of section 7.5 do not change.
+
+- The unit is the set. A metric of a set is read as before. `slow_pulse` of a set is its
+  largest sweep.
+- One metric is new: `slow_tracking`, in rad. It is the RMS, over the slow sweeps of a
+  set, of the tracking error of the swept joint over its sweep. It has no target.
+- An A/B has five sets in the order reference arm, layer, reference arm, layer, reference
+  arm. That order balances a drift over the session. All sets run in one motor power-up
+  and one session, with no pause over 60 minutes between two runs (`INITIAL`). The lines
+  come from a run B of arm 1 at the start of that session. No set from before the session
+  enters. So there is no short form.
+- The value of an arm is the mean over its sets.
+- Targets: the value of the layer meets every target of section 7.6.
+- Tolerance: for each metric it is the larger of two numbers. The first is the range over
+  the three sets of the reference arm. The second is the share of the table above times
+  the value of the reference arm.
+- If the value of the layer is above the value of the reference arm by more than the
+  tolerance, the layer is worse on that metric. If it is below by more than the tolerance,
+  the layer is better.
+- Each layer has one aim, named before it runs. The ripple lines aim at `slow_pulse`. The
+  observer compensation and the low-speed friction term aim at `slow_tracking`. The
+  learned residual aims at `free_residual_rms`, as the RMS over the six joints.
+- For adoption, all of these must hold. The layer is better on its aim. It is not worse
+  on `tracking_rms` at the tip, `stop_sway` at the tip, `slow_pulse` and `slow_tracking`.
+  It meets the targets. Both bars of section 7.5 hold in every run.
+- Exposure does not change. The first run of a layer on the arm is run B, and it is read
+  before the next run. That read ends an A/B only for a bound or a bar: a layer outside its
+  clamp, a fault, or a yield in free motion. No value of one run ends an A/B.
+
+What this section does not change:
+
+- The verdicts in Results stand. Each is the verdict of the rule of its day.
+- A layer that was not adopted can run again as a new attempt under this rule, in a new
+  session. No run from before this section enters such a verdict.
+- The five record runs of section 7.14 do not run. Under the rule of section 7.8 they
+  change nothing, and under this rule they do not count.
+
+The weak points of this rule:
+
+- The shares of the table come from ten sets, with two or three sets for each arm.
+- `slow_tracking` and the aims came after the first runs of arm 2 and arm 4 were read. So
+  those two runs do not count as evidence for those layers.
+- Five sets find only an effect that is larger than the tolerance. The rate of wrong
+  verdicts of this rule is not known.
+- In the one run B of arm 4 the `stop_sway` at the tip is 0.445 mm. The two run B logs of
+  arm 1f read 0.373 and 0.360 mm. A new attempt on the friction term can fail on that.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
 session 1, except the target column of section 5, which is written once, before session 6.
-Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.14 are the
+Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.15 are the
 additions after that read.
 
 ### Identification, first verdict (2026-11-29): the rule failed
@@ -969,6 +1056,12 @@ j1, j3 and j4 rose there. On j6 it rose at every speed. A likely cause is the la
 compensation: its torque comes late and adds to the ripple. That cause is not tested. The
 bench swept at 0.05 rad/s only, and that is a gap of the bench.
 
+Correction (2026-12-02): the sentence "On j6 it rose at every speed" compares the run of
+arm 2 with the first run B of arm 1f alone. The second run B of arm 1f reads 2.39, 1.96 and
+1.69 mrad on j6. The run of arm 2 reads 2.28, 2.97 and 2.32 mrad. The pulse of j6 rose
+through that day in every arm (section 7.15). So that run does not show that the
+compensation raises the pulse of j6. The verdict does not change.
+
 ### The learned residual (2026-12-02): not run
 
 Arm 3 did not run. No residual model went to the daemon, and no run of the arm carried
@@ -983,3 +1076,50 @@ correction of the model.
 
 What the identified model misses in motion is a friction at low speed, 0.05 to 0.13 N m at
 0.05 rad/s. The next layer puts it into the friction law (section 7.14, arm 4).
+
+### The A/B of the low-speed friction term (2026-12-02): not adopted, ended after the first run
+
+Rule: sections 6, 7.8 and 7.14 with the targets of section 7.6. Arm 4 is arm 1f with a
+dynamics file that carries the low-speed term. The fit read `b1f_1_b` and `b1f_2_b`. Its
+`static` is 0.159, 0.233, 0.257, 0.230, 0.140 and 0.155 N m (j1 to j6). Its `stribeck_v`
+is 0.13 to 0.16 rad/s. By the exposure rule the first run of arm 4 was run B, and it was
+read before run A. The run has 0 dropped ticks and 0 faults.
+
+The layer stayed inside its bound. The term added at most 0.065, 0.114, 0.140, 0.068,
+0.053 and 0.055 N m. Its bounds are 0.095, 0.160, 0.190, 0.100, 0.075 and 0.080 N m. The
+residual stayed under 0.84 of the deadband. The reference did not yield in free
+motion.
+
+But under the rule of section 7.8 the run cannot meet the `slow_pulse` target. The read
+takes the largest value over the slow sweeps, and j4 reads 4.59 mrad at 0.05 rad/s against
+4.5 mrad:
+
+| Joint | Arm 1f, first run B | Arm 1f, second run B | Arm 4 |
+|---|---|---|---|
+| j1 | 0.52, 0.31, 0.21 | 0.57, 0.46, 0.24 | 0.55, 0.38, 0.28 |
+| j2 | 0.53, 0.77, 0.15 | 0.70, 0.81, 0.17 | 0.54, 0.51, 0.11 |
+| j3 | 0.71, 0.53, 0.38 | 0.77, 0.74, 0.32 | 0.84, 0.19, 0.29 |
+| j4 | 4.29, 4.14, 1.58 | 3.00, 2.51, 1.20 | 4.59, 4.37, 2.01 |
+| j5 | 1.57, 0.70, 0.58 | 1.34, 0.61, 0.53 | 1.51, 1.10, 0.63 |
+| j6 | 0.83, 0.93, 1.20 | 2.39, 1.96, 1.69 | 2.94, 2.31, 1.75 |
+
+The values are in mrad at 0.05, 0.15 and 0.25 rad/s. The term is not adopted. The owner
+first chose the five other runs for the record. The review of the rule then ended them
+(section 7.15), and they did not run.
+
+The value of j4 is close to what arm 1f shows by itself, 3.00 to 4.29 mrad. So this run
+does not show that the term raises the pulse. The other values of the run, next to the
+two run B logs of arm 1f:
+
+| Metric | Arm 1f, first | Arm 1f, second | Arm 4 |
+|---|---|---|---|
+| `tracking_rms`, mm at the tip | 1.812 | 1.806 | 1.863 |
+| `stop_sway`, mm at the tip | 0.373 | 0.360 | 0.445 |
+| Tracking error of the swept joint, RMS over the slow sweeps, mrad | 3.88 | 3.77 | 3.15 |
+
+The term does what the bench of section 7.14 said. Take the tracking error of the swept
+joint in the 0.05 rad/s sweeps, as an RMS for j1 to j6. In the first run B of arm 1f it is
+2.3, 2.3, 3.7, 7.4, 4.1 and 3.8 mrad. In the run of arm 4 it is 1.0, 1.5, 1.8, 6.0, 2.1
+and 2.5 mrad.
+The tip does not track better, and the sway after a stop is higher. A new attempt under the rule of section
+7.15 is a new A/B in a new session.
