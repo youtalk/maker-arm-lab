@@ -631,3 +631,32 @@ Per joint, N m:
 | Largest `r` in free motion | 0.236 | 0.969 | 0.732 | 0.603 | 0.222 | 0.372 |
 
 This arm is arm 1 of section 7.8.
+
+### The A/B of the ripple layer (2026-11-30): not adopted
+
+Rule: sections 6 and 7.8 with the targets of section 7.6. The lines came from the last run B
+of arm 1. Arm 1 ran the fixed set three times and arm 1r twice, in the order 1, 1, 1r, 1,
+1r, in one motor power-up. Every run has 0 dropped ticks and 0 faults, and the cushion of
+the second deadband read was gone.
+
+| Check | Arm 1 | Arm 1r | Limit | Result |
+|---|---|---|---|---|
+| Target `slow_pulse`, rad | 0.01282 | 0.00324 | at most 0.0045 | met |
+| Target `stop_sway`, rad | 0.00082 | 0.00062 | at most 0.0010 | met |
+| Target `hold_jitter`, rad | 0.00016 | 0.00030 | at most 0.0003 | failed |
+| Target `free_residual_rms`, N m | 0.212 | 0.203 | at most 0.26 | met |
+| No worse `tracking_rms`, mm at the tip | 2.293 | 2.763 | at most 2.318 | failed |
+| No worse `stop_sway`, mm at the tip | 0.515 | 0.398 | at most 0.517 | met |
+| No worse `slow_pulse`, rad | 0.01282 | 0.00324 | at most 0.01293 | met |
+| Free-motion `yield_mm`, mm | 0.000 | 0.000 | at most 0.5 | met |
+| Push `yield_mm`, mm | 18.9 | 16.2 | at least 2 | met |
+
+The ripple layer is not adopted. The `hold_jitter` value of arm 1r is 0.0003002 rad.
+
+The pulse fell on every joint. On j4, the worst joint, it fell from 12.8 to 3.2 mrad. But
+j4 rests further from its reference with the lines on. After the walk to the work pose it
+is 18 mrad off, and it creeps to 9 mrad while the other joints sweep. With no lines it is 4
+to 5 mrad off. In the 60 s hold the motor of j4 holds 1.28 N m with the lines and 1.14 N m
+with no lines. So at rest the line feed-forward adds a torque that the joint does not need
+there. That offset is the higher `tracking_rms`, and its creep is the `hold_jitter` of j4.
+
