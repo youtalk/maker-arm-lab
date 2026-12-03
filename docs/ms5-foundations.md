@@ -907,9 +907,10 @@ What differs between the two paths:
 - The marks. On the ROS path a `traj` mark starts 50 ms before the motion. It ends with the
   goal's result, 2 to 108 ms after the last row is due (224 marks of the session of section
   7.16). On the direct path the mark starts at the first row and ends 10 ms after the last row
-  is sent. `stop_sway` reads the 0.5 s after that end, and a window that starts earlier reads a
-  larger sway. The end of the direct path is inside the spread of the ROS path and not before
-  its earliest. So it gives the direct path no advantage.
+  is sent. `stop_sway` reads the 0.5 s after that end, so the timing of a mark moves it. Read
+  again in the timing of the direct path, the three reference sets of 2026-12-02 give a
+  `stop_sway` that is 4 to 6 % larger: 0.459 to 0.479, 0.463 to 0.483 and 0.444 to 0.470 mm. The
+  tip tracking changes by 0.1 % or less.
 
 What does not differ: the daemon and its files, the plans of the fixed set, the temperature
 limits, the park pose, and the jaw. On the ROS path `go_home` closes the jaw, and the daemon
@@ -932,11 +933,20 @@ person stays at the emergency stop for the whole session.
 
 The read is `maker-arm-cli read` and `maker-arm-cli judge --short` (section 7.17). The flag
 `--short` is new. With it the command takes two reference sets and one layer set, in the order
-reference, layer, reference. Every other step of the command stays. The two ROS sets are the
-reference, and the direct set takes the place of the layer. The value of the ROS path is the
-mean of its two sets. The value of the direct path is its one set. The tolerance of a metric is
-the larger of two numbers, as in section 7.15. The first is the range over the two ROS sets. The
-second is the share of the table of section 7.15 times the value of the ROS path.
+reference, layer, reference. Every other step of the command stays. Before the read, each `traj`
+mark of a ROS run moves to the timing of the direct path: it starts 50 ms later, and it ends 10
+ms after the last row is due. No other mark changes. So both paths are read in the same windows.
+The two ROS sets are the reference, and the direct set takes the place of the layer. The value
+of the ROS path is the mean of its two sets. The value of the direct path is its one set. The
+tolerance of a metric is the larger of two numbers, as in section 7.15. The first is the range
+over the two ROS sets. The second is the share of the table of section 7.15 times the value of
+the ROS path.
+
+The share of the tip tracking is 6 % in this check, not 3 % (`--share tracking_rms=0.06`). The
+reason is a test on the three reference sets of 2026-12-02, one arm on one path. Under the 3 %
+share the middle set reads worse than the two outer sets: 1.805 against 1.726 mm, with a
+tolerance of 0.052 mm. Those three sets span 5.9 % of their mean. With 6 % the same test reads
+the same. The other three guards read the same in that test, and their shares stay.
 
 The path has no aim: it must be the same, not better. So the aim check of `judge` is not read.
 The direct path is accepted on these conditions:
@@ -954,8 +964,9 @@ session ends.
 The weak points of the short form:
 
 - Section 7.15 allows no short form for an A/B of a layer, because two values do not give the
-  size of the noise. This check is not an A/B of a layer. The share of section 7.15 is the floor
-  of its tolerance, and that share came from ten sets.
+  size of the noise. This check is not an A/B of a layer. The shares of section 7.15 are the
+  floor of its tolerance. They came from ten sets, and the share of the tip tracking was too
+  small for the session of 2026-12-02.
 - One direct set has no mean. Between two sets of one arm, `slow_pulse` moved by 36 % and
   `stop_sway` by 10 %. So a wrong verdict is more likely than with five sets, in each direction.
 - A small difference between the paths can pass. From the day of the change, the reference arm
