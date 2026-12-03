@@ -37,7 +37,9 @@ The layer is adopted when every check passes:
 - ``target``: per target, the mean over the layer's sets of the target value is at most the
   target. The target value of a set is its largest joint value.
 - ``free_yield`` and ``push_yield``: in every set of the layer, ``yield_free_mm`` is at most
-  ``yield_free_max_mm`` and ``yield_push_mm`` is at least ``yield_push_min_mm``.
+  ``yield_free_max_mm`` and ``yield_push_mm`` is at least ``yield_push_min_mm``. With
+  ``--no_push`` the session did not push (section 7.16: the script answered the prompts), so
+  ``push_yield`` is left out and the output holds ``"push": "not read"``.
 
 A missing value fails its check with the reason ``missing``. A layer that is not adopted is
 a result and still ends in ``LAYER_READ_OK``.
@@ -98,6 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--layer", required=True, nargs=2, help="two sets with the layer")
     parser.add_argument("--aim", required=True, choices=AIMS, help="the aim of the layer")
     parser.add_argument("--session", nargs="+", default=[], help="other sets of the session")
+    parser.add_argument("--no_push", action="store_true", help="the session did not push")
     parser.add_argument("--targets", required=True, help="the targets and bars (JSON)")
     parser.add_argument("--out", required=True, help="the verdict JSON to create")
     return parser
@@ -243,7 +246,7 @@ def _check(check: str, metric: str, value, ref, ok) -> dict:
     }
 
 
-def judge(reference: list[dict], layer: list[dict], aim: str, targets: dict, bars: dict):
+def judge(reference, layer, aim: str, targets: dict, bars: dict, push: bool = True):
     """``(sets, metrics, checks)`` of the rule of section 7.15."""
     sets = {"reference": [compared(r) for r in reference], "layer": [compared(r) for r in layer]}
     metrics, checks = {}, []
@@ -274,15 +277,16 @@ def judge(reference: list[dict], layer: list[dict], aim: str, targets: dict, bar
             _check("target", metric, value, target, value is not None and value <= target)
         )
     free = [_tip(r, "yield_free_mm") for r in layer]
-    push = [_tip(r, "yield_push_mm") for r in layer]
+    pushes = [_tip(r, "yield_push_mm") for r in layer]
     worst_free = None if None in free else max(free)
-    worst_push = None if None in push else min(push)
+    worst_push = None if None in pushes else min(pushes)
     limit = bars["yield_free_max_mm"]
     checks.append(_check("free_yield", "yield_free_mm", worst_free, limit,
                          worst_free is not None and worst_free <= limit))  # fmt: skip
-    limit = bars["yield_push_min_mm"]
-    checks.append(_check("push_yield", "yield_push_mm", worst_push, limit,
-                         worst_push is not None and worst_push >= limit))  # fmt: skip
+    if push:
+        limit = bars["yield_push_min_mm"]
+        checks.append(_check("push_yield", "yield_push_mm", worst_push, limit,
+                             worst_push is not None and worst_push >= limit))  # fmt: skip
     return sets, metrics, checks
 
 
@@ -299,7 +303,7 @@ def run(args) -> dict:
         + [("layer", r) for r in layer]
         + [("other", r) for r in others]
     )
-    sets, metrics, checks = judge(reference, layer, args.aim, targets, bars)
+    sets, metrics, checks = judge(reference, layer, args.aim, targets, bars, not args.no_push)
     adopted = all(c["pass"] for c in checks)
     body = {
         "schema": OUT_SCHEMA,
@@ -313,6 +317,7 @@ def run(args) -> dict:
         "targets": targets,
         "bars": bars,
         "session": where,
+        "push": "not read" if args.no_push else "read",
         "sets": sets,
         "metrics": metrics,
         "checks": checks,

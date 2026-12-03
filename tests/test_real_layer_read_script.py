@@ -51,7 +51,9 @@ def a_set(slot, *, tracking=1.8, stop=0.4, pulse=0.004, slow=0.004, residual=0.1
     }  # fmt: skip
 
 
-def read(tmp_path, capsys, reference, layer, aim="slow_tracking", targets=TARGETS, others=()):
+def read(
+    tmp_path, capsys, reference, layer, aim="slow_tracking", targets=TARGETS, others=(), more=()
+):
     files = []
     for k, data in enumerate([*reference, *layer, *others]):
         files.append(tmp_path / f"set{k}.json")
@@ -59,7 +61,7 @@ def read(tmp_path, capsys, reference, layer, aim="slow_tracking", targets=TARGET
     (tmp_path / "targets.json").write_text(json.dumps(targets))
     out = tmp_path / "verdict.json"
     out.unlink(missing_ok=True)
-    more = ["--session", *map(str, files[5:])] if others else []
+    more = [*more, *(["--session", *map(str, files[5:])] if others else [])]
     code = script.main(["--reference", *map(str, files[:3]), "--layer", *map(str, files[3:5]),
                         "--aim", aim, "--targets", str(tmp_path / "targets.json"),
                         "--out", str(out), *more])  # fmt: skip
@@ -130,6 +132,14 @@ def test_the_bars_hold_in_every_set_and_a_missing_value_fails(tmp_path, capsys):
     _, token, body = read(tmp_path, capsys, reference(), lay)
     assert failed(token) == ["guard:tracking_rms"]
     assert [c["reason"] for c in body["checks"] if not c["pass"]] == ["missing"]
+
+
+def test_a_session_with_no_push_leaves_the_push_bar_out(tmp_path, capsys):
+    lay = layer(slow=0.003, push=0.0)
+    assert failed(read(tmp_path, capsys, reference(), lay)[1]) == ["push_yield:yield_push_mm"]
+    _, _, body = read(tmp_path, capsys, reference(), lay, more=["--no_push"])
+    assert body["adopted"] is True and body["push"] == "not read"
+    assert "push_yield" not in {c["check"] for c in body["checks"]}
 
 
 def test_the_residual_aim_reads_the_rms_over_the_joints(tmp_path, capsys):
