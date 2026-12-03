@@ -54,12 +54,14 @@ The output JSON (``--out``, schema ``maker-arm-lab/motion-read/4``; /3 adds ``ho
 - ``overhead_pose``: ``{"pos", "quat"}`` the read used (``rig_overhead``), else null.
 - ``pairs``: null without a tag log, else ``{"holds", "pairs", "out"}``.
 - ``log_meta``: the session log's attrs (JSON attrs decoded): what the session ran with.
+- ``unix_offset_s``: unix time less the log's ``t`` (``real.motion.unix_offset``), null for a
+  log that does not carry the unix clock. A segment time plus it is a wall time.
 - ``log``, ``tag_log``, ``rig``, ``latency_ms``, ``tag_frames``, ``joint_names``.
 
 Several ``--log`` files read as one set (``docs/ms5-foundations.md`` section 7.7: the fixed
 set runs as more than one run): every metric pools the segments of all of them
 (``real.motion.read_many``), each segment entry carries ``log`` (the index of its log), and
-``log`` and ``log_meta`` are lists. That read is the motor side only: a tag log belongs to
+``log``, ``log_meta`` and ``unix_offset_s`` are lists. That read is the motor side only: a tag log belongs to
 one session, so ``--tag_log`` and ``--pairs_out`` need a single ``--log``.
 
 It prints exactly one ``MOTION_READ_OK {out, metrics: {name: {joints, tip}}, tip_side}`` or

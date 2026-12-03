@@ -12,8 +12,9 @@ and two of the arm with the layer. ``--targets`` is the file of ``scripts/real_a
 
 The session must be the registered one, or the read refuses (``session``): every set holds
 the same trajectory labels, the sets ran in the order reference, layer, reference, layer,
-reference, and no pause between two runs is over ``MAX_PAUSE_S``. The times are the segment
-times of the reads, so the logs must carry the unix clock. ``--session`` names the motion
+reference, and no pause between two runs is over ``MAX_PAUSE_S``. A segment time is on the
+clock of its run, so the wall time of a run is its segment times plus ``unix_offset_s`` of
+its log. A read without that offset is refused. ``--session`` names the motion
 reads of the other sets of the same session (the sets of a second layer that shares the
 reference sets, section 7.16). They enter the label and the pause checks and nothing else.
 
@@ -192,12 +193,19 @@ def _mean(values: list) -> float | None:
 
 
 def runs_of(read: dict) -> list[tuple[float, float]]:
-    """(start, end) of each run of a set, from its segment times."""
+    """(start, end) of each run of a set as unix times: its segment times plus the unix
+    offset of its log. Empty when a log has no offset."""
+    offsets = read.get("unix_offset_s")
+    offsets = offsets if isinstance(offsets, list) else [offsets]
     spans: dict[int, list[float]] = {}
     for seg in read["segments"]:
+        log = int(seg.get("log", 0))
+        if log >= len(offsets) or not _finite(offsets[log]):
+            return []
         if _finite(seg.get("start_t")) and _finite(seg.get("end_t")):
-            span = spans.setdefault(int(seg.get("log", 0)), [math.inf, -math.inf])
-            span[0], span[1] = min(span[0], seg["start_t"]), max(span[1], seg["end_t"])
+            span = spans.setdefault(log, [math.inf, -math.inf])
+            span[0] = min(span[0], seg["start_t"] + offsets[log])
+            span[1] = max(span[1], seg["end_t"] + offsets[log])
     return [(a, b) for a, b in spans.values()]
 
 
@@ -213,11 +221,9 @@ def session(sets: list[tuple[str, dict]]) -> dict:
         raise Failure("session", "the sets do not hold the same trajectory labels")
     timed = []
     for arm, read in sets:
-        meta = read.get("log_meta")
-        clocks = {m.get("clock") for m in (meta if isinstance(meta, list) else [meta or {}])}
         runs = runs_of(read)
-        if clocks != {"unix"} or not runs:
-            raise Failure("session", "a set has no unix segment times: the order is not known")
+        if not runs:
+            raise Failure("session", "a set has no unix offset: the order is not known")
         timed.append((min(a for a, _ in runs), arm, runs))
     timed.sort(key=lambda item: item[0])
     order = [arm for _, arm, _ in timed if arm != "other"]

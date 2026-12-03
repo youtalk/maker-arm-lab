@@ -844,15 +844,27 @@ def read(
         "tip_side": {"available": tag_pos is not None, "reason": reason, "tag_world": tag_world},
         "tag_frames": None if tag_pos is None else int(tag_pos.shape[0]),
         "log_meta": dict(log.attrs or {}),
+        "unix_offset_s": unix_offset(log),
         "pairs_list": pairs,
     }
+
+
+def unix_offset(log) -> float | None:
+    """Unix time less the SDK ``t`` of ``log``, s: the smallest over its clock pairs, as
+    ``real.daemon_log`` puts the segments on the SDK clock. None for a log whose ``clock``
+    attr is not ``unix`` (a lab session pairs the monotonic clock) or with no pair."""
+    log = _as_log(log)
+    if (log.attrs or {}).get("clock") != "unix" or not log.clock_pairs.size:
+        return None
+    return float(np.min(log.clock_pairs[:, 0] * 1e-9 - log.clock_pairs[:, 1]))
 
 
 def read_many(logs: Sequence, ik) -> dict:
     """The motor side of several logs read as one set (``docs/ms5-foundations.md`` section
     7.7: a fixed set runs as more than one run): ``read`` of each log, then every metric
     pooled over the segments of all of them, as ``read`` pools the segments of one log. Each
-    segment entry carries ``log``, the index of its log. ``log_meta`` is a list, one per log.
+    segment entry carries ``log``, the index of its log. ``log_meta`` and ``unix_offset_s``
+    are lists, one per log.
     The tip side needs one tag log per session, so this read has none."""
     logs = [_as_log(log) for log in logs]
     if not logs:
@@ -864,6 +876,7 @@ def read_many(logs: Sequence, ik) -> dict:
         "metrics": _pool_metrics(detail, logs),
         "segments": detail,
         "log_meta": [body["log_meta"] for body in bodies],
+        "unix_offset_s": [body["unix_offset_s"] for body in bodies],
     }
 
 

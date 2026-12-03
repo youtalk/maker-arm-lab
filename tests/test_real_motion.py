@@ -557,3 +557,9 @@ def test_several_logs_pool_as_one_set(tmp_path, ik):
     assert m["free_residual_rms"]["count"] == n1 + n2
     assert [d["log"] for d in both["segments"]] == [0, 0, 1, 1]
     assert len(both["log_meta"]) == 2 and both["tip_side"]["available"] is False
+    # These logs pair the monotonic clock; a daemon log pairs unix time with t.
+    assert both["unix_offset_s"] == [None, None] and motion.unix_offset(a) is None
+    daemon = motion.load_log(a)
+    daemon.attrs["clock"] = "unix"
+    daemon.clock_pairs = np.array([[1.7e18 + 5.02e9, 5.0], [1.7e18 + 6.0e9, 6.0]])
+    assert motion.unix_offset(daemon) == pytest.approx(1.7e9, abs=1e-6)

@@ -27,8 +27,9 @@ def _metric(joints=None, tip=None):
 def a_set(slot, *, tracking=1.8, stop=0.4, pulse=0.004, slow=0.004, residual=0.12, free=0.0,
           push=16.0, labels=("slow_j4_v005.npz", "tr_j1_out_0.npz"), clock="unix"):  # fmt: skip
     """The motion read of one set that starts ``slot`` sets into the session: run A, then
-    run B with one slow sweep of j4 whose swept joint tracks within ``slow`` rad."""
-    t0 = 1000.0 + slot * SLOT
+    run B with one slow sweep of j4 whose swept joint tracks within ``slow`` rad. Every run
+    has its own clock from 0 s, as a session log has, and a unix offset."""
+    t0 = 1.7e9 + slot * SLOT
     sweep = {"slow_pulse": _metric([None, None, None, pulse, None, None]),
              "tracking_rms": _metric([0.0, 0.0, 0.0, slow, 0.0, 0.0], 1.0)}  # fmt: skip
     return {
@@ -42,12 +43,12 @@ def a_set(slot, *, tracking=1.8, stop=0.4, pulse=0.004, slow=0.004, residual=0.1
             "yield_push_mm": _metric([0.0] * 6, push),
         },
         "segments": [
-            {"kind": "traj", "label": labels[1], "log": 0, "start_t": t0, "end_t": t0 + 200.0,
+            {"kind": "traj", "label": labels[1], "log": 0, "start_t": 14.0, "end_t": 214.0,
              "reads": {"tracking_rms": _metric([0.001] * 6, 1.0)}},
-            {"kind": "traj", "label": labels[0], "log": 1, "start_t": t0 + 900.0,
-             "end_t": t0 + 1100.0, "reads": sweep},
+            {"kind": "traj", "label": labels[0], "log": 1, "start_t": 14.0, "end_t": 214.0,
+             "reads": sweep},
         ],
-        "log_meta": [{"clock": clock}, {"clock": clock}],
+        "unix_offset_s": [t0 - 14.0, t0 + 886.0] if clock == "unix" else [None, None],
     }  # fmt: skip
 
 
