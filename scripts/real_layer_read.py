@@ -2,7 +2,7 @@
 section 7.15), from the motion reads of five sets of the fixed trajectory set.
 
     python3 scripts/real_layer_read.py --reference r1.json r2.json r3.json \\
-        --layer l1.json l2.json --aim slow_tracking \\
+        --layer l1.json l2.json --aim slow_tracking [--session other1.json other2.json] \\
         --targets ~/data/maker-arm-ms5/control/targets.json --out .../layer_friction.json
 
 A set is one run A and one run B. Each input is the ``scripts/real_motion_read.py`` output of
@@ -13,7 +13,9 @@ and two of the arm with the layer. ``--targets`` is the file of ``scripts/real_a
 The session must be the registered one, or the read refuses (``session``): every set holds
 the same trajectory labels, the sets ran in the order reference, layer, reference, layer,
 reference, and no pause between two runs is over ``MAX_PAUSE_S``. The times are the segment
-times of the reads, so the logs must carry the unix clock.
+times of the reads, so the logs must carry the unix clock. ``--session`` names the motion
+reads of the other sets of the same session (the sets of a second layer that shares the
+reference sets, section 7.16). They enter the label and the pause checks and nothing else.
 
 The compared value of a metric for one set:
 
@@ -41,8 +43,8 @@ A missing value fails its check with the reason ``missing``. A layer that is not
 a result and still ends in ``LAYER_READ_OK``.
 
 The output JSON (``--out``, never overwritten, schema ``maker-arm-lab/layer-read/1``):
-``inputs``, ``aim``, ``targets``, ``bars``, ``session`` (``order``, the sets by start time,
-and ``largest_pause_s``), ``sets`` (arm -> per set its compared values), ``metrics`` (metric
+``inputs``, ``aim``, ``targets``, ``bars``, ``session`` (``order``, the reference and layer
+sets by start time, and ``largest_pause_s``), ``sets`` (arm -> per set its compared values), ``metrics`` (metric
 -> ``reference``, ``layer``, ``range``, ``tolerance``, ``outcome``), ``checks`` (``{"check",
 "metric", "value", "ref", "pass", "reason"}``) and ``adopted``.
 
@@ -95,6 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reference", required=True, nargs=3, help="three reference sets")
     parser.add_argument("--layer", required=True, nargs=2, help="two sets with the layer")
     parser.add_argument("--aim", required=True, choices=AIMS, help="the aim of the layer")
+    parser.add_argument("--session", nargs="+", default=[], help="other sets of the session")
     parser.add_argument("--targets", required=True, help="the targets and bars (JSON)")
     parser.add_argument("--out", required=True, help="the verdict JSON to create")
     return parser
@@ -200,9 +203,9 @@ def labels_of(read: dict) -> list[str]:
 
 
 def session(sets: list[tuple[str, dict]]) -> dict:
-    """The order of the sets by start time and the largest pause between two runs. Failure
-    when the sets differ in their labels, have no unix times, are out of the registered
-    order or pause too long."""
+    """The order of the reference and layer sets by start time and the largest pause between
+    two runs of the session (``other`` sets included). Failure when the sets differ in their
+    labels, have no unix times, are out of the registered order or pause too long."""
     if len({tuple(labels_of(read)) for _, read in sets}) != 1:
         raise Failure("session", "the sets do not hold the same trajectory labels")
     timed = []
@@ -214,7 +217,7 @@ def session(sets: list[tuple[str, dict]]) -> dict:
             raise Failure("session", "a set has no unix segment times: the order is not known")
         timed.append((min(a for a, _ in runs), arm, runs))
     timed.sort(key=lambda item: item[0])
-    order = [arm for _, arm, _ in timed]
+    order = [arm for _, arm, _ in timed if arm != "other"]
     if tuple(order) != ORDER:
         raise Failure("session", f"the sets ran in the order {order}, not {list(ORDER)}")
     runs = sorted(run for _, _, set_runs in timed for run in set_runs)
@@ -290,12 +293,22 @@ def run(args) -> dict:
     targets, bars = load_targets(Path(args.targets).expanduser())
     reference = [load_read(Path(p).expanduser(), "reference") for p in args.reference]
     layer = [load_read(Path(p).expanduser(), "layer") for p in args.layer]
-    where = session([("reference", r) for r in reference] + [("layer", r) for r in layer])
+    others = [load_read(Path(p).expanduser(), "session") for p in args.session]
+    where = session(
+        [("reference", r) for r in reference]
+        + [("layer", r) for r in layer]
+        + [("other", r) for r in others]
+    )
     sets, metrics, checks = judge(reference, layer, args.aim, targets, bars)
     adopted = all(c["pass"] for c in checks)
     body = {
         "schema": OUT_SCHEMA,
-        "inputs": {"reference": args.reference, "layer": args.layer, "targets": args.targets},
+        "inputs": {
+            "reference": args.reference,
+            "layer": args.layer,
+            "session": args.session,
+            "targets": args.targets,
+        },
         "aim": args.aim,
         "targets": targets,
         "bars": bars,

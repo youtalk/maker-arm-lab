@@ -51,17 +51,18 @@ def a_set(slot, *, tracking=1.8, stop=0.4, pulse=0.004, slow=0.004, residual=0.1
     }  # fmt: skip
 
 
-def read(tmp_path, capsys, reference, layer, aim="slow_tracking", targets=TARGETS):
+def read(tmp_path, capsys, reference, layer, aim="slow_tracking", targets=TARGETS, others=()):
     files = []
-    for k, data in enumerate([*reference, *layer]):
+    for k, data in enumerate([*reference, *layer, *others]):
         files.append(tmp_path / f"set{k}.json")
         files[-1].write_text(json.dumps(data))
     (tmp_path / "targets.json").write_text(json.dumps(targets))
     out = tmp_path / "verdict.json"
     out.unlink(missing_ok=True)
-    code = script.main(["--reference", *map(str, files[:3]), "--layer", *map(str, files[3:]),
+    more = ["--session", *map(str, files[5:])] if others else []
+    code = script.main(["--reference", *map(str, files[:3]), "--layer", *map(str, files[3:5]),
                         "--aim", aim, "--targets", str(tmp_path / "targets.json"),
-                        "--out", str(out)])  # fmt: skip
+                        "--out", str(out), *more])  # fmt: skip
     token = capsys.readouterr().out.strip()
     body = json.loads(out.read_text()) if out.exists() else None
     return code, token, body
@@ -146,6 +147,19 @@ def test_a_session_out_of_order_or_with_a_long_pause_is_refused(tmp_path, capsys
         "labels" in read(tmp_path, capsys, reference(), layer(labels=("slow_j4_v005.npz", "x")))[1]
     )
     assert "unix" in read(tmp_path, capsys, reference(), layer(clock="sdk"))[1]
+
+
+def test_the_sets_of_a_second_layer_count_for_the_pause_only(tmp_path, capsys):
+    """Seven sets, reference, layer, other, reference, layer, other, reference: without the
+    other sets the session has a pause of over an hour."""
+    ref = [a_set(0), a_set(6), a_set(12)]
+    lay = [a_set(2, slow=0.003), a_set(8, slow=0.003)]
+    others = [a_set(4, slow=0.001), a_set(10, slow=0.001)]
+    assert "pause" in read(tmp_path, capsys, ref, lay)[1]
+    code, _, body = read(tmp_path, capsys, ref, lay, others=others)
+    assert code == 0 and body["adopted"] is True
+    assert body["session"]["order"] == list(script.ORDER)
+    assert body["metrics"]["slow_tracking"]["layer"] == pytest.approx(0.003)
 
 
 def test_the_script_never_overwrites_and_keeps_its_token_on_a_usage_error(tmp_path, capsys):
