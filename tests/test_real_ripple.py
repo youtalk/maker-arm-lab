@@ -22,10 +22,10 @@ TRUTH = {1: [(108.5, 0.20, -0.05), (186.0, 0.0, 0.03)], 3: [(140.0, -0.25, 0.10)
 """joint index -> (cycles per joint turn, sin, cos), N m."""
 
 
-def write_log(path, sweeps, noise=0.0, seed=0):
+def write_log(path, sweeps, noise=0.0, seed=0, friction=lambda joint, speed: 0.3):
     """A session log of slow sweeps (joint index, speed): the reference is the sweep of the
     fixed set, the arm follows it, and the motor torque is a slope in the angle, a friction
-    along the motion and the joint's ``TRUTH`` lines."""
+    along the motion (``friction(joint, speed)``, N m) and the joint's ``TRUTH`` lines."""
     rng = np.random.default_rng(seed)
     t0, cols, segs = 0.0, {"t": [], "q": [], "tau": []}, []
     for joint, speed in sweeps:
@@ -35,7 +35,7 @@ def write_log(path, sweeps, noise=0.0, seed=0):
         q[:, joint] += offsets
         tau = rng.normal(0.0, noise, q.shape)
         x = q[:, joint]
-        tau[:, joint] += 1.5 * x + 0.3 * np.sign(np.gradient(x))
+        tau[:, joint] += 1.5 * x + friction(joint, speed) * np.sign(np.gradient(x))
         tau[:, joint] += sum(
             s * np.sin(n * x) + c * np.cos(n * x) for n, s, c in TRUTH.get(joint, [])
         )
