@@ -902,7 +902,8 @@ What differs between the two paths:
   every 10 ms. On the daemon's simulated arm the two references agree within 0.6 mrad on plan B.
 - The way from the rest. `go_home` moves the arm to the SRDF `home` in 5 s.
   `maker-arm-cli run --home` walks there by a minimum-jerk move at 0.16 rad/s. That walk is in
-  no judged segment.
+  no judged segment. The pose of `--home` is 0, -0.156, 0.149, 0, 0, 0. It is 0.15 mrad from the
+  SRDF `home`, which lies on the edge of the limit margin of `run`.
 - The marks. On the ROS path a `traj` mark starts 50 ms before the motion. It ends with the
   goal's result, 2 to 108 ms after the last row is due (224 marks of the session of section
   7.16). On the direct path the mark starts at the first row and ends 10 ms after the last row
@@ -911,8 +912,9 @@ What differs between the two paths:
   its earliest. So it gives the direct path no advantage.
 
 What does not differ: the daemon and its files, the plans of the fixed set, the temperature
-limits, the park pose, and the jaw. `maker-arm-cli run` gets `--jaw 0`: the closed jaw of every
-run so far.
+limits, the park pose, and the jaw. On the ROS path `go_home` closes the jaw, and the daemon
+then gets the jaw value 0.0040112 m in every command of the run. `maker-arm-cli run` gets
+`--jaw 0.0040112`.
 
 The first run. Before the session, one short plan runs through the direct path: a 1 s hold, the
 trajectory `settle.npz` and the park walk. It is read only for these facts: no fault, no refused
