@@ -219,6 +219,9 @@ gave four facts that this section uses:
   where it is, and the operator decides.
 - A cut segment is not read. It is run again in a later run.
 - Each ledger line gets its time from `date`.
+- Before each run, the operator makes sure that the path of the hand is clear and that
+  nothing hangs on the gripper (amended 2026-11-30, after a cushion touched the hand,
+  Results). The bottle and its string go on the gripper only during the push prompt.
 
 ### 7.3 Bring-up (changes section 2)
 
@@ -250,6 +253,21 @@ gave four facts that this section uses:
   choice of 2026-11-29). With the default `k_o` of 50, the velocity step of the feedback
   gives a deadband of about 2.9 N m on j2. A 5 N push cannot pass it.
 - `K_DEADBAND` stays 4, read on the identified model's free-motion residual at that `k_o`.
+- The 5 N push of section 4 is a known load (amended 2026-11-30, before the first run of
+  arm 1). The operator hangs a mass of 0.50 to 0.53 kg on the gripper for 5 s: a 500 mL
+  bottle of water. Its weight is 4.9 to 5.2 N, straight down. No scale reads the push,
+  because the owner has no scale that reads 0.5 kg. The prompt of run A keeps its text, and
+  the operator types the weight in N.
+- The deadband gets a second term (amended 2026-11-30, after the first read of arm 1 failed
+  the free-motion bar, Results). `tau_th` per joint is the larger of two values. The first
+  is `K_DEADBAND` times the RMS, as before. The second is `PEAK_MARGIN` times the largest
+  `|r|` of that joint in free motion. That value is `drag_free` of the motion read: the
+  transports, stops and holds of the same runs. `PEAK_MARGIN` is 1.5 (`INITIAL`).
+- The reason: the residual is not noise alone. It holds a friction error that changes sign
+  with the direction of the motion, 0.2 to 0.35 N m on j3 and j4. It also holds the torque
+  ripple of j4. In the slow sweeps its peaks pass 4 times the RMS.
+- The two values come from the runs of the first read, the identified model with no
+  deadband. The new arm 1 runs the fixed set twice. Both bars are read on those new runs.
 - Both bars of section 4 stay.
 
 ### 7.6 The jitter table (changes section 5)
@@ -496,3 +514,87 @@ again after the motor cooled.
 Outside the rule: the static margins on j4, j5 and j6 are 0.009 N m each. The fit still
 grows the ridge on five bodies, by 10 to 100. It holds every armature at zero, and its prior
 did not settle.
+
+### The deadband, first read (2026-11-30): the free-motion bar failed
+
+Rule: sections 4 and 7.5 with `K_DEADBAND` 4. A fix of the command path came before these
+runs. Until then each trajectory goal started at the measured position, so the command
+stepped by the static error. The baseline and every run below came after that fix.
+
+The identified model ran the fixed set once with no deadband (70898 free rows). Per joint,
+N m:
+
+| Value | j1 | j2 | j3 | j4 | j5 | j6 |
+|---|---|---|---|---|---|---|
+| RMS of `r` in free motion | 0.039 | 0.206 | 0.191 | 0.123 | 0.056 | 0.166 |
+| Deadband, 4 times the RMS | 0.158 | 0.825 | 0.765 | 0.491 | 0.226 | 0.665 |
+| Largest `r` in free motion | 0.196 | 0.942 | 0.711 | 0.595 | 0.179 | 0.364 |
+
+Arm 1 with that deadband ran the fixed set once:
+
+- The push bar passed. A load of 5.1 N on the gripper gave a `yield_mm` of 31.5 mm. The bar
+  is at least 2 mm.
+- The free-motion bar failed. The largest `yield_mm` was 1.107 mm. The bar is at most
+  0.5 mm. Three slow sweeps passed it: j3 at 0.05 rad/s (1.107 mm), j4 at 0.05 rad/s
+  (0.708 mm) and j3 at 0.15 rad/s (0.524 mm). The hold and the transports yielded 0.000 mm.
+- The second repeat did not run. The bar reads the largest yield over the segments, so a
+  second repeat cannot pass it.
+
+Section 7.5 now gives the deadband a second term. With `PEAK_MARGIN` 1.5 the deadband is
+0.294, 1.413, 1.067, 0.893, 0.269 and 0.665 N m. The new arm 1 is judged on new runs.
+
+Found later: the two j3 values came from a contact (the second read, below). The j4 value
+did not, so this verdict stays.
+
+### The deadband, second read (2026-11-30): both bars passed, after a contact was removed
+
+Rule: section 7.5 with the second term. The deadband is 0.294, 1.413, 1.067, 0.893, 0.269
+and 0.665 N m.
+
+The first run A was not read. At the pose with J2 out, the hand stopped 15 mm over its
+commanded height, twice. The motors of j2 and j3 held 1.1 N m less than at the same pose in
+the runs before. So something carried a part of the arm from below. The operator cleared
+the space, and run A ran again.
+
+Arm 1 then ran the fixed set twice. The pooled read of those four runs:
+
+- The push bar passed. A load of 5.1 N gave a `yield_mm` of 15.0 mm and of 18.6 mm.
+- The free-motion value was 0.669 mm. The bar is at most 0.5 mm. The first repeat yielded
+  0.011 mm. All of the excess is in the second run B, in the three sweeps of j3 (0.669,
+  0.423 and 0.248 mm).
+
+The logs then showed the same contact in both runs B. At the low end of the j3 sweep the
+commanded hand height is 0.147 m. With no deadband, before any bottle hung on the arm, the
+hand went down to 0.150 m. In the two runs B it stopped at 0.156 m and at 0.161 m. Over
+those rows the motor of j3 held 3.8 and 3.4 N m. With no deadband it held 4.2 N m. The pose
+error of j3 reached 21 and 30 mrad, against 8 mrad.
+
+Run B of the first read shows the same stop, at 0.157 m. So its two j3 values, 1.107 and
+0.524 mm, came from the contact.
+
+The cause was a cushion. It stood where the jaw tip touches it lightly at the home pose.
+The home pose puts the grasp center 0.149 m over the base plane. The low end of the j3
+sweep is 2 mm under that height, and the pose with J2 out is 9 mm under it. The operator
+took the cushion away.
+
+The two runs B with the cushion are not read. That decision came after their numbers were
+read. The two runs A do not show the stop. The rule for the new runs was fixed before they
+ran. Two new runs B replace the two with the cushion. The verdict is the pooled read of the two runs A and the two new runs B.
+
+In the two new runs B the hand goes down to 0.149 m again, and the motor of j3 holds
+4.2 N m. The pooled read of the two runs A and the two new runs B, with 0 dropped ticks and
+0 faults in every run:
+
+- The free-motion bar passed. The largest `yield_mm` over the 192 free segments is
+  0.000 mm. The bar is at most 0.5 mm.
+- The push bar passed. A load of 5.1 N gave a `yield_mm` of 15.0 mm and of 18.6 mm. The bar
+  is at least 2 mm.
+
+Per joint, N m:
+
+| Value | j1 | j2 | j3 | j4 | j5 | j6 |
+|---|---|---|---|---|---|---|
+| Deadband | 0.294 | 1.413 | 1.067 | 0.893 | 0.269 | 0.665 |
+| Largest `r` in free motion | 0.236 | 0.969 | 0.732 | 0.603 | 0.222 | 0.372 |
+
+This arm is arm 1 of section 7.8.
