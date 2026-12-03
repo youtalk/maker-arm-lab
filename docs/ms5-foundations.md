@@ -830,3 +830,46 @@ The record of the runs has four points that the plan did not have:
   the deadband on every joint.
 - A run A of 2026-12-01 was stopped after 80 s, because nobody stood at the emergency
   stop. It is in no read.
+
+### The A/B of the observer compensation (2026-12-02): not adopted, ended after the first run
+
+Rule: sections 6, 7.8 and 7.13 with the targets of section 7.6. Arm 2 is arm 1f plus the
+observer compensation that fades at rest (`dob_f` 10 Hz, `dob_rest_v` 0.03 rad/s,
+`dob_rest_s` 0.1 s). By the exposure rule its first run on the arm was run B, and it was
+read before run A. The run has 0 dropped ticks and 0 faults.
+
+The layer stayed inside its bound. In motion the compensation torque was at most 0.27 to
+0.50 of the deadband. At rest it was zero. The reference did not yield in free motion.
+
+But the run cannot meet the `slow_pulse` target. The read takes the largest value over the
+slow sweeps, and one sweep of that run is already over the target:
+
+| Joint | Arm 1f, mrad at 0.05, 0.15, 0.25 rad/s | Arm 2, mrad at 0.05, 0.15, 0.25 rad/s |
+|---|---|---|
+| j1 | 0.52, 0.31, 0.21 | 0.76, 1.32, 0.30 |
+| j2 | 0.53, 0.77, 0.15 | 0.77, 0.84, 0.08 |
+| j3 | 0.71, 0.53, 0.38 | 0.45, 0.95, 0.36 |
+| j4 | 4.29, 4.14, 1.58 | 1.85, 4.66, 1.98 |
+| j5 | 1.57, 0.70, 0.58 | 0.54, 0.61, 0.53 |
+| j6 | 0.83, 0.93, 1.20 | 2.28, 2.97, 2.32 |
+
+The values of arm 1f are those of its first run B. The target is 4.5 mrad, and j4 reads
+4.66 mrad at 0.15 rad/s. No later run can lower a maximum. So the owner ended the A/B
+after that run, and the five other runs did not run. The observer compensation is not
+adopted. Arm 3 is arm 1f plus the learned residual.
+
+The other values of that run, next to the first run B of arm 1f:
+
+| Metric | Arm 1f | Arm 2 |
+|---|---|---|
+| `tracking_rms`, mm at the tip | 1.812 | 1.403 |
+| `stop_sway`, mm at the tip | 0.373 | 0.379 |
+| `hold_jitter` in the 10 s hold, rad | 0.00114 | 0.00019 |
+| `free_residual_rms`, N m | 0.181 | 0.182 |
+
+The compensation helps where the bench of section 7.13 looked. At 0.05 rad/s the pulse of
+j4 and of j5 fell to less than half, and the tip tracks better. It hurts where the bench
+did not look. At 0.15 rad/s the first line of an RS00 motor is at 3.3 Hz, and the pulse of
+j1, j3 and j4 rose there. On j6 it rose at every speed. A likely cause is the lag of the
+compensation: its torque comes late and adds to the ripple. That cause is not tested. The
+bench swept at 0.05 rad/s only, and that is a gap of the bench.
