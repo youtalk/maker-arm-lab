@@ -754,11 +754,69 @@ The weak points of this rule:
 - In the one run B of arm 4 the `stop_sway` at the tip is 0.445 mm. The two run B logs of
   arm 1f read 0.373 and 0.360 mm. A new attempt on the friction term can fail on that.
 
+### 7.16 A new attempt on the friction term and on the observer compensation (amended 2026-12-02, before any run under section 7.15)
+
+The owner chose a new attempt on both layers that the rule of section 7.8 did not adopt.
+This section fixes that attempt before any of its numbers exists.
+
+A bench read both layers first, at the three speeds of run B. It is the bench of section
+7.14. The plant friction is the law of the friction term. The plant ripple is 0.7, 1.0 and
+1.3 times the lines. The bench is a diagnostic. It is not a verdict.
+
+| `slow_tracking` on the bench, mrad | Ripple 0.7 | Ripple 1.0 | Ripple 1.3 |
+|---|---|---|---|
+| Arm 1f | 4.19 | 3.41 | 4.24 |
+| Arm 1f with the friction term | 2.73 | 1.68 | 2.75 |
+| Arm 1f with the compensation | 1.85 | 1.54 | 2.21 |
+| Arm 1f with both | 2.15 | 1.83 | 2.49 |
+
+- With a ripple that is 30 % off the lines, the bench gives the pattern of the arm. The
+  pulse of j4 is 5.2 to 5.5 mrad at 0.05 and at 0.15 rad/s. With the compensation it is 2.3
+  to 3.1 mrad at 0.05 rad/s and 5.2 to 5.9 mrad at 0.15 rad/s. So the compensation cuts
+  the pulse at the lowest speed and raises it by up to 12 % at 0.15 rad/s. At 0.25 rad/s
+  it raises it by up to 33 %.
+- The two layers do not add. Each alone takes most of the gain in `slow_tracking`. Both
+  together are 13 to 19 % worse than the compensation alone.
+- So a second layer on top of the first is likely to miss its aim. The two layers are two
+  ways to the same gain. Each is judged against arm 1f.
+
+The attempt is one session with three arms.
+
+- The reference arm is arm 1f: the identified model, the deadband of section 7.5 and the
+  lines of the session with `ripple_rest_v` 0.03 and `ripple_rest_s` 0.1. The lines come
+  from a run B of arm 1 at the start of the session.
+- Arm 4 is the reference arm with the dynamics file of section 7.14,
+  `reads/dynamics_arm4.json` (sha256 `83b451c556d0d2ba`). The term is not fitted again.
+- Arm 2 is the reference arm with the observer compensation of section 7.13: `dob_f`
+  10 Hz, `dob_rest_v` 0.03 and `dob_rest_s` 0.1.
+- The session has seven sets, in this order: reference arm, arm 4, arm 2, reference arm,
+  arm 4, arm 2, reference arm. With the run for the lines that is 15 runs.
+- Each layer is judged by the rule of section 7.15 against the three sets of the reference
+  arm. The aim of both layers is `slow_tracking`. The two verdicts share the reference
+  sets. That is the one change against section 7.15.
+- The pause rule of section 7.15 counts every run of the session. The session runs in one
+  motor power-up.
+- Exposure follows section 7.15. The bench step is the bench above, and each layer ran
+  run B on the simulated arm. The first run of each layer in the session is its run B.
+- A cut run is run again at once, and its log is not read. If a motor power-up, a fault
+  hold or a pause over 60 minutes comes, the session ends and nothing of it is judged.
+- If both layers are adopted, the layer with the lower `slow_tracking` joins the stack.
+  The other layer can then run on top of it, as a new attempt on another day. If one
+  layer is adopted, it joins the stack. If none is, arm 1f stays.
+- A layer that fails is not adopted. No further attempt on it runs that day.
+
+The weak points of this attempt:
+
+- The two verdicts are not independent, because they share the reference sets.
+- In the order of the sets, arm 4 runs half a set before the middle of the session and arm
+  2 half a set after it. A drift over the session moves the two layers apart by that much.
+- The session is long: 15 runs with the waits for the motors to cool.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
 session 1, except the target column of section 5, which is written once, before session 6.
-Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.15 are the
+Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.16 are the
 additions after that read.
 
 ### Identification, first verdict (2026-11-29): the rule failed
