@@ -812,6 +812,24 @@ The weak points of this attempt:
   2 half a set after it. A drift over the session moves the two layers apart by that much.
 - The session is long: 15 runs with the waits for the motors to cool.
 
+An addition came on 2026-12-02, before the first run of the session. The owner asked for a
+session that needs no input.
+
+- The session script answers the prompts of run A. At the free-motion prompt nobody touches
+  the arm, and the script answers after 10 s. At the push prompt nobody pushes, and the
+  script answers `no push` after 6 s.
+- So this session does not read the push bar of section 7.5. It reads the free-motion bar
+  in every run, as before.
+- The reason: the push acts on an arm at rest, and both layers give no torque at rest. The
+  friction term reads the reference velocity, which is zero there. The compensation fades
+  at rest (section 7.13). The first run of arm 2 read 0.000 N m of it in the holds.
+- A layer that this session adopts joins the stack with the push bar open. Its push test
+  is one run A with the bottle, on a later day. If that push yields under 2 mm, the layer
+  leaves the stack.
+- A person stays at the emergency stop through the whole session. The session does not ask
+  before each run. The owner pauses it with a file named `PAUSE` in the control directory:
+  no run starts while that file is there.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
