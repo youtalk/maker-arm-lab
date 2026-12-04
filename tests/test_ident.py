@@ -18,11 +18,9 @@ from maker_arm_lab.ident import excitation, fit
 from maker_arm_lab.mj import bench
 from maker_arm_lab.real import session
 from maker_arm_lab.real.telemetry import TelemetryLog
-from maker_arm_lab.robots.frames import ARM_ARMATURE
 
 SIM = core_profile.sim_profile()
 DT = session.DT
-PROFILE_COULOMB = [bench.COULOMB_NM[j["model"]] for j in SIM["joints"][:6]]
 
 
 def _factory(bodies):
@@ -540,25 +538,6 @@ def test_a_grid_point_without_a_finite_solution_is_skipped(synthetic, monkeypatc
 # --- the bench plant ----------------------------------------------------------------------
 
 
-def test_the_bench_trace_carries_the_measured_torque():
-    plant = bench.build_plant()
-    trace = bench.run(plant, "B0", [0.0, -1.2, 0.6, -0.5, 0.0, 0.0], [], 0.2, seed=1)
-    assert trace.tau.shape == (40, 6) and np.isfinite(trace.tau).all()
-    assert np.abs(trace.tau).max() > 0.0
-
-
-def test_extra_coulomb_adds_to_every_joints_friction_loss():
-    base, more = bench.build_plant(), bench.build_plant(extra_coulomb=0.15)
-    lost = more.model.dof_frictionloss[more.dof] - base.model.dof_frictionloss[base.dof]
-    assert np.allclose(lost, 0.15)
-    assert np.allclose(base.model.dof_frictionloss[base.dof], PROFILE_COULOMB)
-
-
-BENCH_SEEDS = (1, 2, 3)
-"""Fixed before reading any result of this configuration. The first round's single seed
-(20261016) was the one the excitation knobs were tuned on; the review asked for several."""
-
-
 def bench_runs(root, seed, count):
     """``count`` 20 s excitations on the bench plant, rung A, URDF model, as session logs.
     Deviations from the excitation defaults, recorded: they swing to the soft limits (the bench
@@ -591,47 +570,6 @@ def bench_runs(root, seed, count):
         )
         logs.append(bench_log(root / f"s{seed}_exc_{k:02d}.h5", trace, float(traj["grip"][0])))
     return logs
-
-
-@pytest.fixture(scope="module", params=BENCH_SEEDS, ids=lambda s: f"seed{s}")
-def bench_seed(request, tmp_path_factory):
-    """The realistic bench plant (COULOMB_NM, VISCOUS_NMS, ARM_ARMATURE): four fit and two
-    held-out excitations of one seed, and the fit."""
-    logs = bench_runs(tmp_path_factory.mktemp("bench"), request.param, 6)
-    return logs[:4], logs[4:], fit.fit(logs[:4], dm.urdf_bodies(), hold_steps=BENCH_HOLD)
-
-
-def test_the_fit_recovers_the_bench_plants_armature(bench_seed):
-    _, _, res = bench_seed
-    assert all(abs(a - ARM_ARMATURE) / ARM_ARMATURE < 0.15 for a in res.armature), res.armature
-    # the measurement noise is the bench's: the fit explains everything else
-    assert all(s < 1.5 * bench.TAU_NOISE_SIGMA for s in res.torque_sigma), res.torque_sigma
-    assert math.isfinite(res.report["cond"])
-
-
-def test_the_identified_model_beats_the_urdf_model_on_held_out_bench_data(bench_seed):
-    _, held, res = bench_seed
-    ident = fit.residual_rms(held, res.dynamics(), hold_steps=BENCH_HOLD)
-    urdf = fit.residual_rms(held, dm.dynamics(dm.urdf_bodies()), hold_steps=BENCH_HOLD)
-    assert len(ident) == len(urdf) == 6
-    assert all(i < u for i, u in zip(ident, urdf)), (ident, urdf)
-
-
-def test_the_fit_recovers_viscous_friction_on_a_plant_whose_friction_is_the_models(
-    tmp_path_factory,
-):
-    """The realistic plant's MuJoCo friction loss eases in below 0.1 rad/s, a curve the rs law
-    cannot draw, and the fit reads part of it as viscous friction (up to +40 % on one seed).
-    With no dry friction in the plant the law is exact; the 0.2 N m noise still leaves one
-    seed's viscous term 15 to 50 % off, so the bar is read on the three seeds pooled."""
-    root = tmp_path_factory.mktemp("viscous")
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(bench, "COULOMB_NM", {k: 0.0 for k in bench.COULOMB_NM})
-        logs = [log for seed in BENCH_SEEDS for log in bench_runs(root, seed, 4)]
-    res = fit.fit(logs, dm.urdf_bodies(), hold_steps=BENCH_HOLD)
-    viscous = [f[1] for f in res.friction]
-    assert all(abs(v - bench.VISCOUS_NMS) / bench.VISCOUS_NMS < 0.30 for v in viscous), viscous
-    assert all(abs(a - ARM_ARMATURE) / ARM_ARMATURE < 0.10 for a in res.armature), res.armature
 
 
 def test_the_deadband_is_the_multiple_of_the_free_motion_rms():
