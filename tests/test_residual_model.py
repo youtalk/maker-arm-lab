@@ -1,5 +1,6 @@
-"""MS5 control plan task 10: the residual torque model, its dataset from session logs, its
-training and its export to the ``maker_arm_rs`` residual format."""
+"""MS5 control plan task 10: the residual torque model, its dataset from the samples files of
+``maker-arm-cli samples``, its training and its export to the ``maker_arm_rs`` residual
+format."""
 
 import ast
 import hashlib
@@ -13,12 +14,11 @@ import numpy as np
 import pytest
 import torch
 
+from daemon_runs import EXCITE_CENTER, design_excitation, samples, write_run
 from helpers import ROOT
 from maker_arm_lab.core import dynamics_model as dm
 from maker_arm_lab.core import profile as core_profile
-from maker_arm_lab.ident import excitation, fit
 from maker_arm_lab.models import residual
-from test_ident import write_session_log
 
 SIM = core_profile.sim_profile()
 SCRIPT = ROOT / "scripts" / "real_residual_train.py"
@@ -31,10 +31,10 @@ def _model():
 
 
 def _traj(seed=3, seconds=5.0):
-    (tr,) = excitation.design_excitation(
+    (tr,) = design_excitation(
         np.random.default_rng(seed),
         SIM,
-        excitation.EXCITE_CENTER,
+        EXCITE_CENTER,
         count=1,
         wf_hz=0.2,
         duration_s=seconds,
@@ -48,8 +48,9 @@ def _temps(n, seed=0):
     return 35.0 + np.cumsum(rng.normal(0.0, 0.01, (n, 6)), axis=0)
 
 
-def _log(path, model, tr, *, extra=None, temp=None, keep=None, **kw):
-    """tau = the model's inverse dynamics and friction along ``tr`` plus ``extra(dq, temp)``;
+def _log(path, model, tr, *, extra=None, temp=None, keep=None, hold_steps=None, **kw):
+    """The samples file (``PATH.samples.jsonl``, at ``hold_steps``) of the daemon run ``PATH``:
+    tau = the model's inverse dynamics and friction along ``tr`` plus ``extra(dq, temp)``;
     ``keep`` a mask of the ticks to log (a dropped tick is a gap)."""
     n = len(tr["t"])
     temp = _temps(n) if temp is None else temp
@@ -65,7 +66,8 @@ def _log(path, model, tr, *, extra=None, temp=None, keep=None, **kw):
     if keep is not None:
         cols = [c[keep] for c in cols]
     t, q, dq, tau, temp = cols
-    return write_session_log(path, t, q, dq, tau, temp=temp, **kw)
+    run = write_run(path.parent, path.name, t, q, dq, tau, temp=temp, **kw)
+    return samples([run], hold_steps, path.parent / f"{path.name}.samples.jsonl")
 
 
 # --- the package boundary -----------------------------------------------------------------
@@ -89,7 +91,7 @@ def test_the_models_package_imports_only_what_the_plan_allows():
                     top in allowed
                     or top in sys.stdlib_module_names
                     or top == "__future__"
-                    or name.startswith(("maker_arm_lab.core", "maker_arm_lab.ident"))
+                    or name.startswith("maker_arm_lab.core")
                 )
                 assert ok, (path.name, name)
 
@@ -101,9 +103,9 @@ def test_the_target_is_zero_on_a_log_of_the_model_and_the_input_is_the_history(t
     model, tr = _model(), _traj()
     n = len(tr["t"])
     temp = _temps(n)
-    log = _log(tmp_path / "a.h5", model, tr, temp=temp)
+    log = _log(tmp_path / "a", model, tr, temp=temp)
     info = {}
-    X, Y = residual.build_dataset([log], model, 4, hold_steps=None, info=info)
+    X, Y = residual.build_dataset([log], model, 4, info=info)
     assert X.shape == (len(Y), 12 * 4 + 6) and Y.shape[1] == 6 and len(Y) > 0.9 * n
     # the smoothed ddq estimate, nothing else
     assert np.sqrt(np.mean(Y**2)) < 2e-3 and np.max(np.abs(Y)) < 2e-2
@@ -116,12 +118,15 @@ def test_the_target_is_zero_on_a_log_of_the_model_and_the_input_is_the_history(t
 
 def test_the_target_is_the_fits_rows_less_the_model_under_the_hold_model(tmp_path):
     model, tr = _model(), _traj()
-    log = _log(tmp_path / "a.h5", model, tr, kp=[20.0] * 6, kd=[1.0] * 6)
+    log = _log(tmp_path / "a", model, tr, kp=[20.0] * 6, kd=[1.0] * 6, hold_steps=0)
     info = {}
-    _, Y = residual.build_dataset([log], model, 10, hold_steps=0, info=info)
-    d = fit.load_free_motion(log, hold_steps=0)
+    _, Y = residual.build_dataset([log], model, 10, info=info)
+    hold_steps, (r,) = residual.read_samples(log)
+    use = r["use"]
+    d = {k: r[f"hold_{k}"][use] for k in ("q", "dq", "ddq", "tau")}
+    assert hold_steps == 0 and info["hold_steps"] == 0
     assert info["no_history"] > 0 and info["straddled"] == 0
-    assert len(Y) == d["samples"] - info["no_history"]
+    assert len(Y) == use.sum() - info["no_history"]
     want = d["tau"][-len(Y) :] - np.array(
         [
             np.add(model.inverse(list(q), list(dq), list(a)), model.friction(list(dq)))
@@ -142,10 +147,10 @@ def test_a_history_window_never_straddles_a_gap_or_a_segment_boundary(tmp_path):
     keep[300] = False  # one lost tick: a gap
     t_gap = tr["t"][300]
     t_seg = float(tr["t"][650])
-    segs = [(0.0, t_seg - 0.5 * dt, "traj", "a"), (t_seg, float(tr["t"][-1]), "traj", "b")]
-    log = _log(tmp_path / "a.h5", model, tr, keep=keep, segments=segs)
+    segs = [("traj", "a", 0.0, t_seg - 0.5 * dt), ("traj", "b", t_seg, float(tr["t"][-1]))]
+    log = _log(tmp_path / "a", model, tr, keep=keep, segments=segs)
     info = {}
-    _, Y = residual.build_dataset([log], model, 10, hold_steps=None, info=info)
+    _, Y = residual.build_dataset([log], model, 10, info=info)
     # a window of ten ticks reaches back 9 dt, or 10 dt across the one lost tick
     assert not np.any((info["t"] - 9.5 * dt < t_gap) & (info["t"] > t_gap))
     assert not np.any((info["t"] - 9 * dt < t_seg - 0.25 * dt) & (info["t"] >= t_seg))
@@ -156,7 +161,7 @@ def test_a_history_window_never_straddles_a_gap_or_a_segment_boundary(tmp_path):
 def test_rows_with_a_nan_are_dropped_and_counted(tmp_path):
     model, tr = _model(), _traj()
     n = len(tr["t"])
-    clean = _log(tmp_path / "clean.h5", model, tr)
+    clean = _log(tmp_path / "clean", model, tr)
     temp = _temps(n)
     temp[300, 2] = np.nan
 
@@ -165,13 +170,46 @@ def test_rows_with_a_nan_are_dropped_and_counted(tmp_path):
         out[600, 4] = np.nan
         return out
 
-    dirty = _log(tmp_path / "dirty.h5", model, tr, temp=temp, extra=extra)
+    dirty = _log(tmp_path / "dirty", model, tr, temp=temp, extra=extra)
     info0, info1 = {}, {}
-    _, y0 = residual.build_dataset([clean], model, 4, hold_steps=None, info=info0)
-    x1, y1 = residual.build_dataset([dirty], model, 4, hold_steps=None, info=info1)
+    _, y0 = residual.build_dataset([clean], model, 4, info=info0)
+    x1, y1 = residual.build_dataset([dirty], model, 4, info=info1)
     assert info0["non_finite"] == 0 and info1["non_finite"] == 2
     assert len(y1) == len(y0) - 2
     assert np.isfinite(x1).all() and np.isfinite(y1).all()
+
+
+def test_a_samples_file_without_a_header_is_refused(tmp_path):
+    log = _log(tmp_path / "a", _model(), _traj())
+    bare = tmp_path / "bare.jsonl"
+    bare.write_text("".join(log.read_text().splitlines(keepends=True)[1:]))
+    with pytest.raises(ValueError, match="bare.jsonl"):
+        residual.build_dataset([bare], _model(), 4)
+
+
+def test_samples_files_of_two_hold_models_are_refused(tmp_path):
+    model, tr = _model(), _traj()
+    a = _log(tmp_path / "a", model, tr, hold_steps=None)
+    b = _log(tmp_path / "b", model, tr, hold_steps=0)
+    with pytest.raises(ValueError, match="hold"):
+        residual.build_dataset([a, b], model, 4)
+
+
+def test_one_run_name_in_two_files_is_two_runs(tmp_path):
+    model, tr = _model(), _traj()
+    (tmp_path / "x").mkdir()
+    (tmp_path / "y").mkdir()
+    a = _log(tmp_path / "x" / "r", model, tr)
+    b = _log(tmp_path / "y" / "r", model, tr)
+    one, two = {}, {}
+    residual.build_dataset([a], model, 10, info=one)
+    residual.build_dataset([a, b], model, 10, info=two)
+    # no_history doubles: the history restarts in the second file, not only in the first
+    for key in ("candidates", "no_history", "straddled", "non_finite", "rows"):
+        assert two[key] == 2 * one[key], key
+    assert one["no_history"] > 0
+    assert [p["run"] for p in two["per_log"]] == ["r", "r"]
+    assert [p["samples"] for p in two["per_log"]] == [str(a), str(b)]
 
 
 # --- the model, the training and the export -----------------------------------------------
@@ -279,9 +317,9 @@ def _sdk_residual(spec, model, t, q, dq, temp):
 def test_the_sdk_reads_the_same_window_as_the_dataset(tmp_path):
     model, tr = _model(), _traj()
     temp = _temps(len(tr["t"]))
-    log = _log(tmp_path / "a.h5", model, tr, temp=temp)
+    log = _log(tmp_path / "a", model, tr, temp=temp)
     info = {}
-    X, Y = residual.build_dataset([log], model, 4, hold_steps=None, info=info)
+    X, Y = residual.build_dataset([log], model, 4, info=info)
     torch.manual_seed(0)
     net = residual.ResidualMlp(residual.n_inputs(4), hidden=(16,))
     stats = residual.fit_stats(X, Y, 4)
@@ -349,7 +387,7 @@ def test_the_train_script_learns_a_residual_and_never_overwrites(tmp_path):
     model = _model()
     logs = [
         _log(
-            tmp_path / f"s{k}.h5",
+            tmp_path / f"s{k}",
             model,
             _traj(seed=10 + k, seconds=10.0),
             extra=lambda dq, temp: 0.2 * np.tanh(dq / 0.05),
@@ -358,7 +396,7 @@ def test_the_train_script_learns_a_residual_and_never_overwrites(tmp_path):
     ]
     ident = _ident_file(tmp_path / "ident.json")
     out, rep = tmp_path / "m.json", tmp_path / "rep.json"
-    args = ["--logs", *logs, "--ident", ident, "--history", "4", "--out", out, "--report", rep]
+    args = ["--samples", *logs, "--ident", ident, "--history", "4", "--out", out, "--report", rep]
     code, tokens, err = _run([*args, "--epochs", "40"])
     assert code == 0 and len(tokens) == 1 and tokens[0].startswith("RESID_OK"), err
     payload = json.loads(tokens[0].split(" ", 1)[1])
@@ -374,6 +412,8 @@ def test_the_train_script_learns_a_residual_and_never_overwrites(tmp_path):
     sha = hashlib.sha256
     assert report["provenance"]["ident_sha256"] == sha(ident.read_bytes()).hexdigest()
     assert report["model_sha256"] == sha(out.read_bytes()).hexdigest()
+    assert report["provenance"]["samples"] == [str(p) for p in logs]
+    assert report["provenance"]["samples_sha256"] == [sha(p.read_bytes()).hexdigest() for p in logs]
     before = out.read_text()
     code, tokens, _ = _run([*args, "--epochs", "1"])
     assert code == 1 and len(tokens) == 1
@@ -384,9 +424,9 @@ def test_the_train_script_learns_a_residual_and_never_overwrites(tmp_path):
 def test_the_train_script_fails_on_a_bad_ident_file(tmp_path):
     bad = tmp_path / "ident.json"
     bad.write_text("{}")
-    log = _log(tmp_path / "s.h5", _model(), _traj())
+    log = _log(tmp_path / "s", _model(), _traj())
     code, tokens, _ = _run(
-        ["--logs", log, "--ident", bad, "--out", tmp_path / "m.json", "--report", tmp_path / "r"]
+        ["--samples", log, "--ident", bad, "--out", tmp_path / "m.json", "--report", tmp_path / "r"]
     )
     assert code == 1 and len(tokens) == 1
     assert json.loads(tokens[0].split(" ", 1)[1])["reason"] == "ident"
@@ -394,12 +434,11 @@ def test_the_train_script_fails_on_a_bad_ident_file(tmp_path):
 
 
 def test_the_train_script_refuses_a_hold_model_other_than_the_idents(tmp_path):
-    log = _log(tmp_path / "s.h5", _model(), _traj())
+    log = _log(tmp_path / "s", _model(), _traj(), hold_steps=0)  # the samples at 0
     ident = _ident_file(tmp_path / "ident.json")  # fitted under hold_steps none
     out = tmp_path / "m.json"
     code, tokens, _ = _run(
-        ["--logs", log, "--ident", ident, "--hold_steps", "0", "--out", out]
-        + ["--report", tmp_path / "r.json"]
+        ["--samples", log, "--ident", ident, "--out", out, "--report", tmp_path / "r.json"]
     )
     assert code == 1 and len(tokens) == 1
     assert json.loads(tokens[0].split(" ", 1)[1])["reason"] == "hold_steps"
