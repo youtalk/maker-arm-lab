@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -94,6 +95,18 @@ def test_the_models_package_imports_only_what_the_plan_allows():
                     or name.startswith("maker_arm_lab.core")
                 )
                 assert ok, (path.name, name)
+
+
+def test_no_module_names_the_removed_ident_package():
+    pattern = re.compile(r"ident\.fit|ident\.excitation|maker_arm_lab\.ident|\bident/")
+    hits = [
+        f"{path.relative_to(ROOT)}:{n}"
+        for folder in ("source", "scripts")
+        for path in sorted((ROOT / folder).rglob("*.py"))
+        for n, line in enumerate(path.read_text().splitlines(), 1)
+        if pattern.search(line)
+    ]
+    assert not hits, hits
 
 
 # --- the dataset --------------------------------------------------------------------------

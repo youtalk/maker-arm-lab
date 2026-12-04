@@ -30,8 +30,8 @@ upper bound of the largest distance between two tip positions).
   largest over the holds: the bring-up's "a 60 s hold drifts under 2 mrad" rule reads it. A
   hold shorter than ``SETTLE_S`` plus two windows reads NaN.
 - ``free_residual_rms``: RMS of the observer's ``r`` over the free rows of the whole log
-  (N m): tracked, ``gate == 1``, not clamped and outside every prompt, as ``ident.fit``
-  reads free motion.
+  (N m): tracked, ``gate == 1``, not clamped and outside every prompt, as the free-motion
+  rule of ``maker-arm-cli ident`` reads it.
 - ``slow_pulse``: on a slow sweep (a ``traj`` segment whose label starts with ``slow_``:
   one joint at a constant speed, both ways), the size of the tracking error ``q_r - q`` at
   the torque ripple lines of the swept joint's motor (rad; NaN on the other joints). The
@@ -378,7 +378,7 @@ def free_mask(log) -> np.ndarray:
     free = log.tracked & (log.gate == 1.0) & ~log.clamped
     for start, end, kind, _ in log.raw_segments:
         if kind == "prompt":
-            free &= ~((log.t >= start) & (log.t <= end))  # closed, as ident.fit drops them
+            free &= ~((log.t >= start) & (log.t <= end))  # closed, as maker-arm-cli ident
     return free
 
 

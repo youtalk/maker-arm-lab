@@ -3,7 +3,8 @@ CLI's ``samples`` and ``ident`` on them.
 
 The lab keeps no copy of the free-motion rule or of the hold model. Every test that needs them
 goes through the ``maker-arm-cli`` of the pinned maker-arm-rs revision, which ``MAKER_ARM_CLI``
-names, else ``PATH``. A test without it fails: it never skips.
+names. ``PATH`` is not read: it can hold the arm's daemon, of another revision. A test without
+it fails: it never skips.
 
 The excitation generators are test data only, moved from the lab's former ``ident/excitation.py``.
 ``maker-arm-cli excite`` checks every plan against the arm's ceilings (2 rad/s, 4 rad/s^2), and
@@ -16,7 +17,6 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -41,8 +41,8 @@ def _pin() -> str:
 
 
 def cli() -> str:
-    """The path of ``maker-arm-cli``: ``MAKER_ARM_CLI`` if set, else the one on ``PATH``."""
-    path = os.environ.get("MAKER_ARM_CLI") or shutil.which("maker-arm-cli")
+    """The path of the pinned ``maker-arm-cli``: ``MAKER_ARM_CLI``."""
+    path = os.environ.get("MAKER_ARM_CLI")
     if not (path and os.path.isfile(path) and os.access(path, os.X_OK)):
         pytest.fail(
             "the tests need maker-arm-cli of the pinned maker-arm-rs: cargo install --locked "
