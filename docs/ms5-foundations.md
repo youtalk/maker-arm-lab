@@ -1427,3 +1427,85 @@ The record of the session has two points that the plan did not have:
   unix times, and they are on the clock of each run. So it saw a wrong order of the sets.
   The fix takes the run times from the clock pairs of each log. The values of the metrics
   did not change, and no verdict existed before the fix.
+
+### The run with no ROS (2026-12-03): the direct path is accepted, and the friction term passes its push test
+
+Rule: section 7.18 with the targets of section 7.6. The session ran from 21:08 to 23:19 in
+one motor power-up. A run B of arm 1 through the ROS path gave the lines. Three sets
+followed in the order ROS path, direct path, ROS path, all with the adopted stack. All seven
+runs have 0 dropped ticks and 0 faults. The daemon refused no command, and no run was cut.
+The largest pause between two runs is 43 minutes. The owner answered the prompts and hung
+the bottle in every run A.
+
+The first short run through the direct path ran twice before the session, at 20:50 and at
+21:02. Both runs gave the four facts of section 7.18: no fault, no refused command, whole
+marks, and a telemetry file that `maker-arm-cli read` accepts. The first of them had a wrong
+jaw value (below). The second had the registered value, and its jaw command is -0.11337 rad,
+as in every run through ROS.
+
+| Set | Path | `tracking_rms`, mm at the tip | `stop_sway`, mm at the tip | `slow_pulse`, mrad | `slow_tracking`, mrad |
+|---|---|---|---|---|---|
+| 1 | ROS | 1.691 | 0.523 | 8.21 | 3.87 |
+| 2 | direct | 1.800 | 0.541 | 8.98 | 4.29 |
+| 3 | ROS | 1.750 | 0.519 | 9.51 | 4.38 |
+
+The ROS sets are read with their `traj` marks in the timing of the direct path, as section
+7.18 says. Their marks ended 1 to 61 ms after the last row.
+
+| Check | ROS path | Direct path | Tolerance or limit | Result |
+|---|---|---|---|---|
+| Guard `tracking_rms`, mm at the tip | 1.721 | 1.800 | 0.103 | same |
+| Guard `stop_sway`, mm at the tip | 0.521 | 0.541 | 0.052 | same |
+| Guard `slow_pulse`, mrad | 8.86 | 8.98 | 3.19 | same |
+| Guard `slow_tracking`, mrad | 4.12 | 4.29 | 0.54 | same |
+| Target `stop_sway`, mrad | 0.75, 0.73 | 0.76 | at most 1.0 | met |
+| Target `hold_jitter`, mrad | 0.15, 0.12 | 0.18 | at most 0.3 | met |
+| Target `free_residual_rms`, N m | 0.214, 0.225 | 0.226 | at most 0.26 | met |
+| Target `slow_pulse`, mrad | 8.21, 9.51 | 8.98 | at most 4.5 | not judged |
+| Free-motion `yield_mm`, mm | 0.000, 0.000 | 0.000 | at most 0.5 | met |
+| Push `yield_mm`, mm | 20.4, 16.6 | 15.4 | at least 2 | met |
+
+The direct path is accepted. No guard is worse, the direct set meets every target that both
+ROS sets meet, and both bars hold in all three sets. By section 7.18, `maker-arm-cli run` is
+the path of section 7.1 for every later run, and the lab's run client leaves this
+repository.
+
+The push test of the friction term (section 7.16) passed. It was the run A of the first ROS
+set: a load of 5.1 N gave a `yield_mm` of 20.4 mm. The friction term stays in the stack.
+
+What decided the verdict, and what the session does not show:
+
+- The tip tracking of the direct set is 4.6 % over the ROS path. Under the 3 % share of the
+  first text of section 7.18, that guard reads worse. The 6 % share came before any direct
+  set, from the three reference sets of 2026-12-02. There the middle set of one path was
+  also 4.6 % over the two outer sets. So this session cannot tell a path effect of that size
+  from the spread of one path.
+- All four guards of the direct set are over the ROS mean, by 1.3 to 4.6 %. Each one is
+  inside its tolerance. One direct set has no mean.
+- `slow_pulse` is over its target on both paths: 8.2 to 9.5 mrad against 4.5 mrad. The line
+  run was the first long run after the power-up, with J4 at 28 to 31 C. The runs B of the
+  sets ran with J4 at 35 to 38 C. The first line of j4 is 0.361 N m, against 0.258 N m in
+  the session of 2026-12-02. So the lines of this session do not suit the warm arm. A later
+  session warms the motors before its line run.
+- With the ROS marks as they were written, every guard also reads the same (`stop_sway`
+  0.517 against 0.541 mm). That read is a diagnostic. It is not the verdict.
+
+The record of the session has four points that the plan did not have:
+
+- Section 7.18 changed four times on the day of the session. The owner approved each change
+  before the data that it concerns. The jaw value changed twice. The first text gave 0, and
+  the first correction gave 0.0040112 m. The telemetry of the first short run then showed
+  that the value on the wire is the position of one jaw: 0.0020056 m. The timing of the
+  marks and the 6 % share came from the recorded sets of 2026-12-02, before the first run.
+  The target condition changed after the first ROS set and before any direct set.
+- In the first short run the jaw command was -0.19254 rad, and the jaw opened from -0.128 to
+  -0.183 rad. The owner then closed the jaw by hand. So the second short run started with
+  the jaw past its limit, and the daemon counted 450 clamped ticks before the first command.
+- The run A of the first ROS set held its pose for 438 s at the prompt `push_free`, because
+  no answer came. The arm was under torque for 9.8 minutes, against the limit of 4 minutes
+  of section 7.2, and J3 reached 59 C. The stop limit is 60 C. The run stays in the read:
+  its trajectories ended before that prompt. From the next run on, the session script
+  answers a prompt that waits for 60 s, and such a run A runs again. No later prompt waited
+  over 17 s.
+- `maker-arm-cli run` refuses the SRDF `home` as `--home`, because its values lie on the
+  edge of the limit margin. The direct runs used 0, -0.156, 0.149, 0, 0, 0.
