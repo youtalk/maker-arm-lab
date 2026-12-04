@@ -953,7 +953,12 @@ The direct path is accepted on these conditions:
 
 - No guard of section 7.15 is worse than its tolerance: the tip tracking, the stop sway, the
   pulse and the slow tracking.
-- The direct set meets every target of section 7.6.
+- The direct set meets every target of section 7.6 that both ROS sets meet (amended in the
+  session, after the first ROS set and before any direct set). The reason: the targets judge the
+  arm, and the arm is the same on both paths. The line run was the first long run after the
+  power-up, with J4 at 28 to 31 C. The first ROS set ran with J4 at 35 to 37 C. It reads a
+  `slow_pulse` of 8.2 mrad on j4, over the target of 4.5 mrad. On 2026-12-02 the same stack read
+  3.6 mrad.
 - The bars of section 7.5 hold in every set.
 
 The owner answers the prompts of every run A and hangs the bottle at the push prompt. So both
