@@ -5,7 +5,7 @@ The lab keeps no copy of the free-motion rule or of the hold model. Every test t
 goes through the ``maker-arm-cli`` of the pinned maker-arm-rs revision, which ``MAKER_ARM_CLI``
 names, else ``PATH``. A test without it fails: it never skips.
 
-The excitation generators are test data only, copied from ``ident/excitation.py``.
+The excitation generators are test data only, moved from the lab's former ``ident/excitation.py``.
 ``maker-arm-cli excite`` checks every plan against the arm's ceilings (2 rad/s, 4 rad/s^2), and
 the bench excitations pass them on purpose.
 """
@@ -177,7 +177,7 @@ def ident(
     return json.loads(out.read_text()), json.loads(report.read_text())
 
 
-# --- the excitation generators (copied from ident/excitation.py) ---------------------------
+# --- the excitation generators (moved from ident/excitation.py) ---------------------------
 
 DT = 0.005
 """200 Hz, the session's row period (``real.session.DT``)."""
@@ -329,7 +329,7 @@ def design_excitation(
     return out
 
 
-# --- the bench plant as daemon runs (copied from tests/test_ident.py) ----------------------
+# --- the bench plant as daemon runs (moved from tests/test_ident.py) ----------------------
 
 SIM = _profile.sim_profile()
 BENCH_GAINS = {k: [float(j[k]) for j in SIM["joints"][:6]] for k in ("kp", "kd")}

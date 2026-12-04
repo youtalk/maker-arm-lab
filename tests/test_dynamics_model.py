@@ -1,12 +1,14 @@
 """The URDF adapter for maker_arm_rs.Dynamics (tracking design section 5)."""
 
 import ast
+import json
 import pathlib
 import random
 import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
+import pytest
 
 from maker_arm_lab.assets import urdf_prep
 from maker_arm_lab.core import dynamics_model as dm
@@ -151,6 +153,35 @@ def test_scaled_scales_mass_and_inertia_only():
     for (m0, c0, i0), (m1, c1, i1) in zip(b, s):
         assert abs(m1 - 1.3 * m0) < 1e-15 and c1 == c0
         assert all(abs(i1[r][c] - 1.3 * i0[r][c]) < 1e-15 for r in range(3) for c in range(3))
+
+
+def test_from_ident_round_trips_the_file(tmp_path):
+    """An ident file as ``maker-arm-cli ident`` writes it: six ``[mass, com, inertia]``
+    bodies, six friction 5-tuples and six armatures (moved from ``tests/test_ident.py``)."""
+    bodies = dm.scaled(dm.urdf_bodies(), 1.1)
+    friction = [[0.1, 0.02, 0.01, 0.15, 0.05]] * 6
+    armature = [0.02] * 6
+    path = tmp_path / "ident.json"
+    data = {
+        "bodies": [[m, list(c), [list(r) for r in i]] for m, c, i in bodies],
+        "friction": friction,
+        "armature": armature,
+        "torque_sigma": [0.1] * 6,
+        "provenance": {"logs": []},
+    }
+    path.write_text(json.dumps(data))
+    loaded = dm.from_ident(path)
+    direct = dm.dynamics(bodies, friction, armature=armature)
+    q, dq, ddq = list(DESK_POSE), [0.3, -0.2, 0.1, 0.4, -0.5, 0.2], [1.0, 0.5, -0.5, 0.2, 0.1, 0.3]
+    assert np.allclose(loaded.inverse(q, dq, ddq), direct.inverse(q, dq, ddq), atol=1e-12)
+    assert np.allclose(loaded.friction(dq), direct.friction(dq), atol=1e-12)
+
+
+def test_from_ident_refuses_a_file_without_bodies(tmp_path):
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps({"friction": [], "armature": []}))
+    with pytest.raises(ValueError, match="bodies"):
+        dm.from_ident(path)
 
 
 def test_the_adapter_imports_only_the_stdlib_and_maker_arm_rs():
