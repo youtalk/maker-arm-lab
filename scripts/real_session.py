@@ -12,7 +12,7 @@ rig's ``caps`` and ``calibration`` make the profile (``real.rig.reduced_profile`
 ``tracking_params`` the controller's parameters (``--params PARAMS.json`` overrides keys), its
 ``rt`` the loop's SCHED_FIFO priority and core (not on the simulator). ``--dynamics`` is the
 controller's model: ``urdf`` (the default) or the path of an identification file
-(``scripts/real_ident.py``, read by ``core.dynamics_model.from_ident``); the log records the
+(``maker-arm-cli ident`` of maker-arm-rs, read by ``core.dynamics_model.from_ident``); the log records the
 choice and the file's content. ``--residual MODEL.json`` adds the learned residual torque
 (``scripts/real_residual_train.py``, the SDK's residual dict) to the controller; the log
 records its path and content (attrs ``residual`` and ``residual_model``). Ruling R35: it needs
@@ -95,7 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--interface", default="", help="'sim' for the SDK simulator; default the rig's CAN"
     )
     parser.add_argument(
-        "--dynamics", default=URDF, help="'urdf' or the path of an ident JSON (real_ident.py)"
+        "--dynamics", default=URDF, help="'urdf' or the path of an ident JSON (maker-arm-cli ident)"
     )
     parser.add_argument("--params", default="", help="JSON of tracking parameters to override")
     parser.add_argument(

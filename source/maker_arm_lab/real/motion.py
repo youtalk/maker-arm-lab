@@ -153,7 +153,7 @@ class MotionLog:
     attrs: dict | None = None
     path: Path | None = None
     tau: np.ndarray | None = None
-    """(N, 6) the motors' torque, N m (``real.ripple`` reads it)."""
+    """(N, 6) the motors' torque, N m (``maker-arm-cli ripple`` reads it)."""
 
 
 def _decode(value) -> str:

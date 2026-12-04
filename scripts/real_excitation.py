@@ -14,7 +14,7 @@ hold, its files, a hold (the session's minimum-jerk approach walks the arm betwe
 rest): ``plan_fit.json`` runs every excitation but the last two, ``plan_heldout.json`` runs
 the last two (``exc_08`` and ``exc_09`` for ``--count 10``, the pre-registered held-out set,
 MS5 revision section 8.3) and the static poses. Each plan is its own session and so its own
-log: ``real_ident.py --logs`` takes the fit plan's logs and ``--heldout`` the held-out
+log: ``maker-arm-cli ident`` (maker-arm-rs) ``--logs`` takes the fit plan's logs and ``--heldout`` the held-out
 plan's, whole files. The profile is the rig's reduced one (``real.rig.reduced_profile``).
 Every file must pass ``real.session.check_traj``, the excitations must keep every moving link
 origin of the bench plant's arm at least ``MIN_CLEARANCE_M`` above the rig's desk and

@@ -68,7 +68,7 @@ def _hold_steps(text: str):
 def build_parser() -> argparse.ArgumentParser:
     parser = TokenArgumentParser(description=__doc__)
     parser.add_argument("--logs", required=True, nargs="+", help="session logs, in time order")
-    parser.add_argument("--ident", required=True, help="the ident JSON (real_ident.py)")
+    parser.add_argument("--ident", required=True, help="the ident JSON (maker-arm-cli ident)")
     parser.add_argument("--history", type=int, default=10, help="ticks of q and dq per input")
     parser.add_argument("--out", required=True, help="the residual model JSON to create")
     parser.add_argument("--report", required=True, help="the report JSON to create")

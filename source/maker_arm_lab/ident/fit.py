@@ -82,8 +82,8 @@ the hold that follows it, is unverified on the real arm. Session 3 checks it wit
 constant-velocity sweep of one joint at two ``kp`` caps (ddq = 0, so the hold correction is
 ``kp v T / 2`` and nothing else depends on ``kp``): with the right ``HOLD_STEPS`` the fitted
 viscous term is the same at both caps; with ``None`` it moves by ``(kp_1 - kp_2) T / 2``.
-``scripts/real_ident.py`` takes ``--hold_steps`` with no default and reports the fit under
-both ``none`` and the chosen value."""
+``maker-arm-cli ident`` (maker-arm-rs) takes ``--hold-steps`` with no default and reports the fit
+under both ``none`` and the chosen value."""
 MAX_GROWTHS = 5
 RIDGE_GROWTH = 10.0
 PRIOR_MIN_RATIO = 0.1

@@ -15,7 +15,7 @@ from wherever it is (the SRDF ``home`` after ``go_home``), so every hold is at t
 - ``plan_b.json``: a short hold, then a slow sweep of every joint (0 -> ``+SWEEP_RAD`` ->
   ``-SWEEP_RAD`` -> 0 at a constant speed, with ``RAMP_S`` velocity ramps) at each speed of
   ``SWEEP_SPEEDS``. The files are ``slow_j<N>_v<speed>.npz``: ``real.motion.slow_pulse``
-  reads them, and ``scripts/real_ripple_fit.py`` fits the ripple lines on the slowest.
+  reads them, and ``maker-arm-cli ripple`` (maker-arm-rs) fits the ripple lines on the slowest.
 
 ``--profile`` is the daemon's profile file. Every file must pass ``real.session.check_traj``
 against it and ``real.daemon_run.check_ros_limits``. Nothing is written unless every check

@@ -5,7 +5,7 @@
 
 ``--telemetry`` is the file of ``maker-arm-cli serve --telemetry`` and ``--marks`` the marks
 file the run script wrote for the same run. ``--out`` is the HDF5 session log that
-``scripts/real_ident.py``, ``scripts/real_motion_read.py`` and
+``maker-arm-cli ident`` (maker-arm-rs), ``scripts/real_motion_read.py`` and
 ``scripts/real_residual_train.py`` read. It is never overwritten.
 
 It prints exactly one ``DLOG_OK {ticks, trk, segments, dropped, late_ticks, max_interval_s,
