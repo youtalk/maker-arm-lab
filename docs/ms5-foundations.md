@@ -1199,3 +1199,75 @@ joint in the 0.05 rad/s sweeps, as an RMS for j1 to j6. In the first run B of ar
 and 2.5 mrad.
 The tip does not track better, and the sway after a stop is higher. A new attempt under the rule of section
 7.15 is a new A/B in a new session.
+
+### The new attempt on two layers (2026-12-02): the friction term is adopted, the compensation is not
+
+Rule: sections 7.15 and 7.16 with the targets of section 7.6. The session ran from 18:08
+to 22:09 in one motor power-up. A run B of arm 1 gave the lines. Seven sets followed in the
+order reference arm, arm 4, arm 2, reference arm, arm 4, arm 2, reference arm. All 15 runs
+have 0 dropped ticks and 0 faults, and no run was cut. The largest pause between two runs
+is 24 minutes. The script answered the prompts, so the push bar was not read (section
+7.16).
+
+| Set | Arm | `tracking_rms`, mm at the tip | `stop_sway`, mm at the tip | `slow_pulse`, mrad | `slow_tracking`, mrad |
+|---|---|---|---|---|---|
+| 1 | reference | 1.750 | 0.459 | 3.74 | 3.87 |
+| 2 | arm 4 | 1.712 | 0.426 | 3.57 | 2.86 |
+| 3 | arm 2 | 1.256 | 0.423 | 4.53 | 2.25 |
+| 4 | reference | 1.805 | 0.463 | 4.47 | 3.92 |
+| 5 | arm 4 | 1.701 | 0.455 | 3.54 | 2.87 |
+| 6 | arm 2 | 1.580 | 0.529 | 4.77 | 2.27 |
+| 7 | reference | 1.702 | 0.444 | 4.00 | 3.82 |
+
+The friction term, arm 4 against the reference arm:
+
+| Check | Reference | Arm 4 | Tolerance or limit | Result |
+|---|---|---|---|---|
+| Aim `slow_tracking`, mrad | 3.87 | 2.86 | 0.50 | better |
+| Guard `tracking_rms`, mm at the tip | 1.752 | 1.706 | 0.104 | same |
+| Guard `stop_sway`, mm at the tip | 0.455 | 0.441 | 0.046 | same |
+| Guard `slow_pulse`, mrad | 4.07 | 3.55 | 1.46 | same |
+| Target `slow_pulse`, mrad | | 3.55 | at most 4.5 | met |
+| Target `stop_sway`, mrad | | 0.66 | at most 1.0 | met |
+| Target `hold_jitter`, mrad | | 0.16 | at most 0.3 | met |
+| Target `free_residual_rms`, N m | | 0.197 | at most 0.26 | met |
+| Free-motion `yield_mm`, mm | | 0.000 | at most 0.5 | met |
+
+The friction term is adopted. Its `slow_tracking` is 26 % under the reference arm, and no
+guard is worse. It joins the stack with the push bar open. Its push test is one run A with
+the bottle, on a later day (section 7.16).
+
+The observer compensation, arm 2 against the reference arm:
+
+| Check | Reference | Arm 2 | Tolerance or limit | Result |
+|---|---|---|---|---|
+| Aim `slow_tracking`, mrad | 3.87 | 2.26 | 0.50 | better |
+| Guard `tracking_rms`, mm at the tip | 1.752 | 1.418 | 0.104 | better |
+| Guard `stop_sway`, mm at the tip | 0.455 | 0.476 | 0.046 | same |
+| Guard `slow_pulse`, mrad | 4.07 | 4.65 | 1.46 | same |
+| Target `slow_pulse`, mrad | | 4.65 | at most 4.5 | not met |
+| Target `stop_sway`, mrad | | 0.74 | at most 1.0 | met |
+| Target `hold_jitter`, mrad | | 0.17 | at most 0.3 | met |
+| Target `free_residual_rms`, N m | | 0.181 | at most 0.26 | met |
+| Free-motion `yield_mm`, mm | | 0.000 | at most 0.5 | met |
+
+The observer compensation is not adopted. It has the larger gain: `slow_tracking` is 42 %
+under the reference arm, and the tip tracks 19 % better. But its `slow_pulse` is 4.53 and
+4.77 mrad in its two sets, and the mean of 4.65 mrad is over the target of 4.5 mrad. The
+three reference sets read 3.74, 4.47 and 4.00 mrad. The bench of section 7.16 said the
+same: the compensation raises the pulse at 0.15 and 0.25 rad/s.
+
+By section 7.16 the friction term joins the stack. The stack is arm 1f with the dynamics
+file `reads/dynamics_arm4.json`.
+
+The record of the session has two points that the plan did not have:
+
+- The second run B of arm 4 did not start from the usual rest. Its j2 was 9 degrees off,
+  past its upper limit. Something moved the released arm in the wait before that run. The
+  daemon pulled j2 back, the walk to the home pose ended as in every run, and the plan
+  ran whole. The run stays in the read. That was decided before any of its metrics was
+  read.
+- The reader refused the first try at the verdicts. It took the segment times of a log for
+  unix times, and they are on the clock of each run. So it saw a wrong order of the sets.
+  The fix takes the run times from the clock pairs of each log. The values of the metrics
+  did not change, and no verdict existed before the fix.
