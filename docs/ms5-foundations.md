@@ -830,6 +830,65 @@ session that needs no input.
   before each run. The owner pauses it with a file named `PAUSE` in the control directory:
   no run starts while that file is there.
 
+### 7.17 The instruments move to `maker-arm-cli` (amended 2026-12-03, after the session of section 7.16)
+
+The rules of this section name scripts of this repository as their instruments. From this
+amendment on, the instruments are commands of `maker-arm-cli` (maker-arm-rs). The lab keeps
+learning and simulation, and maker-arm-rs holds the control tools. No rule changes: every
+constant, target, bar and tolerance of sections 7.4 to 7.16 stays as it is.
+
+| Rule | Instrument until now | Instrument from now |
+|---|---|---|
+| Identification and its held-out rule (7.4, 7.9 to 7.11) | `scripts/real_ident.py` | `maker-arm-cli ident` |
+| The ripple lines (7.8, 7.10, 7.12) | `scripts/real_ripple_fit.py` | `maker-arm-cli ripple` |
+| The low-speed friction term (7.14) | `scripts/real_friction_fit.py` | `maker-arm-cli friction` |
+| The motor side of the motion read (7.6, 7.7) | `scripts/real_motion_read.py` | `maker-arm-cli read` |
+| The verdict of a layer (7.15) | `scripts/real_layer_read.py` | `maker-arm-cli judge` |
+
+A command reads the telemetry file of the daemon and the marks file of the run. The session log
+in HDF5 is no longer a step of these reads. `maker-arm-cli read` takes the tip point as
+`--tip-offset 0,0,-0.0321`, the measured offset that the lab's read holds as a constant.
+
+Each command was accepted on one condition: from the recorded runs it gives the recorded result
+again. The check ran on 2026-12-03 with the commands at commit `ae01400` of maker-arm-rs (pull
+requests 42 to 48 there).
+
+| Command | Recorded result | Difference |
+|---|---|---|
+| `ident` | The fourth identification verdict (2026-11-30, five runs) | The same samples, grid point, ridge growths, held values, tied joint and verdict. Group RMS within 1.1e-14 N m. |
+| `ripple` | The lines of the session of 2026-12-02 | Every coefficient equal. |
+| `friction` | `static` and `stribeck_v` of the session of 2026-12-02 | Equal on all six joints. |
+| `read` | The seven set reads of 2026-12-02 (14 runs) | Every metric within 2.4e-13 relative. Counts and segments equal. |
+| `judge` | The two verdicts of 2026-12-02 | The same verdicts and the same outcome of every check, from the lab's reads and from the reads of `maker-arm-cli read`. |
+
+Two values differ, and neither enters a verdict:
+
+- The report of `ident` holds a condition number of its base columns. The lab gives 93.67 and
+  the command gives 91.14. The pick of the base columns has exact ties, and rounding decides
+  them. The lab's own function gives both values on the same matrix, by the order of the matrix
+  in memory.
+- The clock offset of a run is the smallest value over every drain of the telemetry. The lab's
+  read took it over one clock pair per 200 ticks. The offset is up to 0.7 ms smaller, and the
+  largest pause of the session of 2026-12-02 reads 0.3 ms longer. The limit on a pause is 60
+  minutes.
+
+What stays in this repository:
+
+- `scripts/real_ab_read.py`, the reader of the rule of section 7.8. The verdicts of 2026-11-30
+  and of the morning of 2026-12-02 can be read again with it.
+- `scripts/real_motion_read.py` and `real/motion.py`, for the tip side of the motion read (the
+  camera tag).
+- The run through the daemon (`scripts/real_daemon_session.sh`). The path of section 7.1 does
+  not change here.
+
+The earlier verdicts stand. The scripts that gave them are in the history of this repository.
+The identification and the ripple fit are there up to the commit that removes them. The friction
+fit is on the branch `feat/ms5-low-speed-friction`, and the layer read is on the branch
+`feat/ms5-layer-read`.
+
+The push test of the friction term (section 7.16) is still open. Its yield is read with
+`maker-arm-cli read`.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
