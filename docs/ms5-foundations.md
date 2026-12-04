@@ -572,11 +572,106 @@ This section fixes the A/B of the observer compensation before any of its number
 - If arm 2 fails, the observer compensation is not adopted, and arm 3 is arm 1f plus the
   learned residual. No further attempt on the compensation runs that day.
 
+### 7.14 The learned residual does not run, and the friction law gets a low-speed term (amended 2026-12-02, before any run of arm 3)
+
+A study read the residual model before arm 3 ran. It trained models on `b1f_1_b` and
+`b1f_1_a` and read them on `c2_1_b` and `a1r_2_a`. No arm ran. The study is a diagnostic. It
+is not a verdict.
+
+- The recipe of `models/residual.py` beats the zero model on the other runs. The RMSE over
+  the six joints falls from 0.107 to 0.080 N m and from 0.153 to 0.102 N m. So the stop
+  rule of section 7.8 does not stop arm 3.
+- But that model learns the controller and not the arm. At rest its slope in the newest
+  velocity reading is -0.83 to -1.86 N m s/rad per joint. The `kd` of the joints is 1.0 to
+  2.25. Its slope in the angle of j6 is -14 N m/rad, and the `kp` of j6 is 15. Its output
+  moves 0.05 to 0.11 N m from tick to tick, in the holds and in the slow sweeps.
+- The cause is the target. It is the motor torque less the rigid-body model. At rest and at
+  low speed that is the feedback torque of the position loop, which the static friction
+  holds. A joint has few reference values in the logs, so its angle gives its position
+  error. The velocity reading is noise at these speeds. On j4 its deviation at rest is
+  0.035 rad/s, and in a 0.05 rad/s sweep it reads up to 0.2 rad/s in both directions.
+- A model that reads the angles and the temperatures alone does not beat the zero model on
+  `c2_1_b` (0.107 against 0.110 N m).
+- A model that trains only where the reference of a joint moves is not stable. On `c2_1_b`
+  its error falls on four joints, and on j2 it rises from 0.156 to 0.545 N m.
+
+The owner decided that arm 3 does not run. The stop rule of section 7.8 did not decide
+that. The study did. The Results section records it.
+
+The study also found what the identified model misses in motion. It is a friction at low
+speed.
+
+- In a slow sweep the swept joint passes the same angles in both directions. Half the gap
+  between the torque of the two directions is the friction at that speed. The torque is the
+  motor torque less the ripple feed-forward (`trk/tau_rip`), as in section 7.4.
+- From 0.05 to 0.25 rad/s that friction does not change with the speed. It is 0.12, 0.18,
+  0.20, 0.17, 0.11 and 0.12 N m on j1 to j6. Three run B logs agree within 0.015 N m.
+- The identified law gives 0.058, 0.074, 0.071, 0.103, 0.055 and 0.064 N m at 0.05 rad/s.
+  The identification read fast excitations, and its fit put most of the friction into the
+  viscous term. So the feed-forward is 0.05 to 0.13 N m short at 0.05 rad/s. Over `kp` that
+  is 1.4 to 4.5 mrad.
+
+The change is in the dynamics file of the daemon. No code of maker-arm-rs changes.
+
+- The friction law of maker-arm-rs is `(coulomb + (static-coulomb) exp(-(v/stribeck_v)^2))
+  tanh(v/eps) + viscous v`. The identified file has `static` equal to `coulomb`.
+- `scripts/real_friction_fit.py` fits `static` and `stribeck_v` of each joint on the slow
+  sweeps of run B logs. `coulomb`, `viscous` and `eps` stay. So the law does not change
+  above about 0.4 rad/s.
+- The fit keeps `static` between `coulomb` and `coulomb` plus 0.3 N m. So the term never
+  subtracts, and it adds at most 0.3 N m. That is the bound of the layer.
+- The feed-forward reads the law at the reference velocity. At rest that velocity is zero,
+  and the term gives nothing. The observer reads the law at the measured velocity, as
+  before.
+
+A bench read the term before any arm ran with it. It is the bench of section 7.12 with a
+plant friction equal to a fitted law, and 1.6 times that at rest. The plant friction is
+0.7, 1.0 and 1.3 times the fit. Every joint sweeps at 0.05, 0.15 and 0.25 rad/s. The bench
+is a diagnostic. It is not a verdict.
+
+- With a plant friction of 1.0 times the fit, the tracking error of the swept joint falls
+  at every joint and speed. At 0.05 rad/s its RMS is 3.2, 2.3, 4.1, 7.2, 5.4 and 5.5 mrad
+  without the term (j1 to j6). With the term it is 1.2, 0.8, 1.5, 3.6, 2.3 and 2.4 mrad.
+- `slow_pulse` does not change. On j4 it is 0.57, 0.75 and 0.40 mrad without the term and
+  0.31, 0.78 and 0.41 mrad with it. The term does not act at the ripple lines.
+- With 1.3 times the fit the term helps too. With 0.7 times the fit the joint leads its
+  reference, and at 0.15 rad/s its error rises by about 1 mrad (j4 from 1.9 to 3.1 mrad).
+  Nothing grows, because the term reads the reference and not the arm.
+- The hold jitter of the worst joint is 0.17 mrad without the term and 0.19 mrad with it.
+- The bench plant does not give the pulse of the arm (4.3 mrad on j4). So the bench does
+  not say what the term does to that pulse.
+
+This section fixes the A/B of the term before any of its numbers exists.
+
+- Arm 4 is arm 1f with the dynamics file that carries the fitted term. Its tracking
+  parameters are those of arm 1f, with the same lines and the same deadband.
+- An arm with the term is never judged on a run that gave its term.
+- The rule is that of a layer in sections 6 and 7.8, with the targets of section 7.6 and
+  the bars of section 7.5. No target and no bar moves. The rule for the MLP alone does not
+  apply.
+- The order is arm 1f, arm 1f, arm 4, arm 1f, arm 4, in one motor power-up. The first two
+  sets of arm 1f are those of the second A/B of the ripple layer (Results, 2026-12-02).
+  The term is fitted on their two run B logs, `b1f_1_b` and `b1f_2_b`. The three sets that
+  follow run in the same power-up, with the lines of that A/B. The owner chose this short
+  form.
+- The short form has the weak point of section 7.13. The first two sets were read before
+  this section, and they ran hours before the other three. The study above read `b1f_1_b`
+  too. No number of an arm with the term chose anything, because none exists.
+- The tolerance of "no worse" is the spread between those first two sets of arm 1f.
+- `c2_1_b` is a run of arm 2. It is in no read of this verdict.
+- If a motor power-up comes before the three sets end, the short form ends too. The A/B is
+  then whole and new. A run B of arm 1 gives the lines. Two sets of arm 1f follow, and the
+  term is fitted on their two run B logs. Then come arm 4, arm 1f and arm 4. No log from
+  before that power-up enters.
+- Exposure follows section 7.8. The bench step is the bench above and one run B on the
+  simulated arm. The first run of arm 4 on the arm is run B, and it is read before run A.
+- If arm 4 fails, the term is not adopted. No further attempt on it runs that day.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
 session 1, except the target column of section 5, which is written once, before session 6.
-Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.13 are the
+Section 7 is fixed from the first official read on the daemon path. Sections 7.9 to 7.14 are the
 additions after that read.
 
 ### Identification, first verdict (2026-11-29): the rule failed
@@ -873,3 +968,18 @@ did not look. At 0.15 rad/s the first line of an RS00 motor is at 3.3 Hz, and th
 j1, j3 and j4 rose there. On j6 it rose at every speed. A likely cause is the lag of the
 compensation: its torque comes late and adds to the ripple. That cause is not tested. The
 bench swept at 0.05 rad/s only, and that is a gap of the bench.
+
+### The learned residual (2026-12-02): not run
+
+Arm 3 did not run. No residual model went to the daemon, and no run of the arm carried
+one. This is not a verdict of the A/B rule. It is also not the stop rule of section 7.8:
+the model of the study beats the zero model on other runs (0.107 against 0.080 N m).
+
+The owner decided it on the study of section 7.14. The model of the registered recipe
+learns the feedback of the position loop. It learns the damping on the velocity reading
+(-0.83 to -1.86 N m s/rad) and the spring of j6 (-14 N m/rad). Its output moves 0.05 to
+0.11 N m from tick to tick. On the arm that is torque noise and a stiffer joint, and not a
+correction of the model.
+
+What the identified model misses in motion is a friction at low speed, 0.05 to 0.13 N m at
+0.05 rad/s. The next layer puts it into the friction law (section 7.14, arm 4).
