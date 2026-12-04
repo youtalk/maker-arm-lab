@@ -8,6 +8,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # The tests run maker-arm-cli of the pinned maker-arm-rs (tests/daemon_runs.py).
+      - id: pin
+        run: |
+          rev=$(sed -n 's/^maker-arm-rs = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' pyproject.toml)
+          test -n "$rev"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/maker-arm-cli
+          key: maker-arm-cli-${{ runner.os }}-${{ steps.pin.outputs.rev }}
+      - run: |
+          test -x ~/.cargo/bin/maker-arm-cli || cargo install --locked --git https://github.com/youtalk/maker-arm-rs --rev ${{ steps.pin.outputs.rev }} maker-arm-cli
+          echo "MAKER_ARM_CLI=$HOME/.cargo/bin/maker-arm-cli" >> "$GITHUB_ENV"
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --group dev
       - run: uv run ruff check .

@@ -335,7 +335,7 @@ real = [
 dev = [
     { name = "gymnasium", specifier = ">=1.0" },
     { name = "h5py", specifier = ">=3.11" },
-    { name = "maker-arm-rs", git = "https://github.com/youtalk/maker-arm-rs?subdirectory=bindings%2Fmaker-arm-py&rev=8690aef1503bae8312a92edfa68747f01a60261c" },
+    { name = "maker-arm-rs", git = "https://github.com/youtalk/maker-arm-rs?subdirectory=bindings%2Fmaker-arm-py&rev=4e6d3cef931c1ed3bfdc85dbabc9dfa802763056" },
     { name = "mujoco", specifier = ">=3.3" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pillow", specifier = ">=12.3.0" },
@@ -358,7 +358,7 @@ real = [
 [[package]]
 name = "maker-arm-rs"
 version = "0.1.0"
-source = { git = "https://github.com/youtalk/maker-arm-rs?subdirectory=bindings%2Fmaker-arm-py&rev=8690aef1503bae8312a92edfa68747f01a60261c#8690aef1503bae8312a92edfa68747f01a60261c" }
+source = { git = "https://github.com/youtalk/maker-arm-rs?subdirectory=bindings%2Fmaker-arm-py&rev=4e6d3cef931c1ed3bfdc85dbabc9dfa802763056#4e6d3cef931c1ed3bfdc85dbabc9dfa802763056" }
 
 [[package]]
 name = "markupsafe"
