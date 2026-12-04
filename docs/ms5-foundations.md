@@ -889,6 +889,103 @@ fit is on the branch `feat/ms5-low-speed-friction`, and the layer read is on the
 The push test of the friction term (section 7.16) is still open. Its yield is read with
 `maker-arm-cli read`.
 
+### 7.18 The run with no ROS (amended 2026-12-03, before the first run of `maker-arm-cli run` on the arm)
+
+Section 7.1 plays a plan through `arm_controller` of ROS 2. `maker-arm-cli run` (maker-arm-rs)
+plays the same plan as the command client of the daemon, with no ROS. This section says how that
+path is checked before it takes the place of the path of section 7.1.
+
+What differs between the two paths:
+
+- The reference. The lab's client sends rows 10 ms apart as one goal, and `arm_controller`
+  samples a spline through them at its own phase. `maker-arm-cli run` sends the same rows, one
+  every 10 ms. On the daemon's simulated arm the two references agree within 0.6 mrad on plan B.
+- The way from the rest. `go_home` moves the arm to the SRDF `home` in 5 s.
+  `maker-arm-cli run --home` walks there by a minimum-jerk move at 0.16 rad/s. That walk is in
+  no judged segment. The pose of `--home` is 0, -0.156, 0.149, 0, 0, 0. It is 0.15 mrad from the
+  SRDF `home`, which lies on the edge of the limit margin of `run`.
+- The marks. On the ROS path a `traj` mark starts 50 ms before the motion. It ends with the
+  goal's result, 2 to 108 ms after the last row is due (224 marks of the session of section
+  7.16). On the direct path the mark starts at the first row and ends 10 ms after the last row
+  is sent. `stop_sway` reads the 0.5 s after that end, so the timing of a mark moves it. Read
+  again in the timing of the direct path, the three reference sets of 2026-12-02 give a
+  `stop_sway` that is 4 to 6 % larger: 0.459 to 0.479, 0.463 to 0.483 and 0.444 to 0.470 mm. The
+  tip tracking changes by 0.1 % or less.
+
+What does not differ: the daemon and its files, the plans of the fixed set, the temperature
+limits, the park pose, and the jaw. On the ROS path `go_home` closes the jaw, and the daemon
+then gets the jaw value 0.0020056 m in every command of the run. That value is the position of
+one jaw in the SRDF `closed` pose. `maker-arm-cli run` gets `--jaw 0.0020056`.
+
+The first run. Before the session, one short plan runs through the direct path: a 1 s hold, the
+trajectory `settle.npz` and the park walk. It is read only for these facts: no fault, no refused
+command, whole marks, and a telemetry file that `maker-arm-cli read` accepts. If one of them
+fails, the session does not start.
+
+The session. One session and one motor power-up:
+
+1. A run B of arm 1 through the ROS path, for the lines (section 7.15).
+2. Three sets in the order ROS, direct, ROS. The arm is the adopted stack in all three: arm 1f
+   with the lines of this session and the friction term of section 7.16.
+
+That is seven runs. The owner chose this short form over a session of five sets, because a
+person stays at the emergency stop for the whole session.
+
+The read is `maker-arm-cli read` and `maker-arm-cli judge --short` (section 7.17). The flag
+`--short` is new. With it the command takes two reference sets and one layer set, in the order
+reference, layer, reference. Every other step of the command stays. Before the read, each `traj`
+mark of a ROS run moves to the timing of the direct path: it starts 50 ms later, and it ends 10
+ms after the last row is due. No other mark changes. So both paths are read in the same windows.
+The two ROS sets are the reference, and the direct set takes the place of the layer. The value
+of the ROS path is the mean of its two sets. The value of the direct path is its one set. The
+tolerance of a metric is the larger of two numbers, as in section 7.15. The first is the range
+over the two ROS sets. The second is the share of the table of section 7.15 times the value of
+the ROS path.
+
+The share of the tip tracking is 6 % in this check, not 3 % (`--share tracking_rms=0.06`). The
+reason is a test on the three reference sets of 2026-12-02, one arm on one path. Under the 3 %
+share the middle set reads worse than the two outer sets: 1.805 against 1.726 mm, with a
+tolerance of 0.052 mm. Those three sets span 5.9 % of their mean. With 6 % the same test reads
+the same. The other three guards read the same in that test, and their shares stay.
+
+The path has no aim: it must be the same, not better. So the aim check of `judge` is not read.
+The direct path is accepted on these conditions:
+
+- No guard of section 7.15 is worse than its tolerance: the tip tracking, the stop sway, the
+  pulse and the slow tracking.
+- The direct set meets every target of section 7.6 that both ROS sets meet (amended in the
+  session, after the first ROS set and before any direct set). The reason: the targets judge the
+  arm, and the arm is the same on both paths. The line run was the first long run after the
+  power-up, with J4 at 28 to 31 C. The first ROS set ran with J4 at 35 to 37 C. It reads a
+  `slow_pulse` of 8.2 mrad on j4, over the target of 4.5 mrad. On 2026-12-02 the same stack read
+  3.6 mrad.
+- The bars of section 7.5 hold in every set.
+
+The owner answers the prompts of every run A and hangs the bottle at the push prompt. So both
+bars are read in every set. The run A of the first ROS set is also the push test of the friction
+term (section 7.16). If that push yields under 2 mm, the friction term leaves the stack and this
+session ends.
+
+The weak points of the short form:
+
+- Section 7.15 allows no short form for an A/B of a layer, because two values do not give the
+  size of the noise. This check is not an A/B of a layer. The shares of section 7.15 are the
+  floor of its tolerance. They came from ten sets, and the share of the tip tracking was too
+  small for the session of 2026-12-02.
+- One direct set has no mean. Between two sets of one arm, `slow_pulse` moved by 36 % and
+  `stop_sway` by 10 %. So a wrong verdict is more likely than with five sets, in each direction.
+- A small difference between the paths can pass. From the day of the change, the reference arm
+  and the layer of an A/B both run through the direct path. So a difference between the paths
+  does not enter a verdict on a layer. This check looks for a large difference and for a path
+  that fails.
+
+If the direct path is accepted, it is the path of section 7.1 for every later run, and the lab's
+run client leaves this repository. If it is not accepted, the ROS path stays. A new attempt is a
+new registration on another day.
+
+Every other part of the run protocol of section 7.2 stays. A person is at the emergency stop for
+the whole session, and the temperature limits do not change.
+
 ## Results
 
 Results land below this line after the sessions. Nothing above this heading changes after
