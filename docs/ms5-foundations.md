@@ -914,8 +914,8 @@ What differs between the two paths:
 
 What does not differ: the daemon and its files, the plans of the fixed set, the temperature
 limits, the park pose, and the jaw. On the ROS path `go_home` closes the jaw, and the daemon
-then gets the jaw value 0.0040112 m in every command of the run. `maker-arm-cli run` gets
-`--jaw 0.0040112`.
+then gets the jaw value 0.0020056 m in every command of the run. That value is the position of
+one jaw in the SRDF `closed` pose. `maker-arm-cli run` gets `--jaw 0.0020056`.
 
 The first run. Before the session, one short plan runs through the direct path: a 1 s hold, the
 trajectory `settle.npz` and the park walk. It is read only for these facts: no fault, no refused
