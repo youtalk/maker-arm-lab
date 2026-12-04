@@ -92,6 +92,13 @@ uv run ruff check . && uv run ruff format --check .
 
 `uv sync` builds maker-arm-rs from git, so it needs `cargo`. The tests use MuJoCo's EGL backend unless `MUJOCO_GL` names another one. CI sets `MUJOCO_GL=disable`. Without a GL context, each render test skips.
 
+Some tests run `maker-arm-cli` of the pinned maker-arm-rs revision (the `rev` in `pyproject.toml`). Install it in its own folder and name it in `MAKER_ARM_CLI`. The tests do not look on `PATH`, because `~/.cargo/bin/maker-arm-cli` can be the arm's daemon of another revision. Without `MAKER_ARM_CLI`, those tests fail with this command:
+
+```sh
+cargo install --locked --git https://github.com/youtalk/maker-arm-rs --rev <pin> --root ~/opt/maker-arm-cli-pin maker-arm-cli
+export MAKER_ARM_CLI=~/opt/maker-arm-cli-pin/bin/maker-arm-cli
+```
+
 Activate the Isaac venv before every Isaac command below. Without it, `isaaclab.sh -p` fails with `python: command not found`:
 
 ```bash

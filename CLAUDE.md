@@ -13,6 +13,11 @@ Three separate environments. Do not mix them.
 ```bash
 # CPU tests and lint (uv, Python 3.12). This is what CI runs, with MUJOCO_GL=disable.
 uv sync --group dev                   # needs cargo: maker-arm-rs is built from git
+# Some tests run maker-arm-cli at the pin (pyproject.toml rev), named ONLY by MAKER_ARM_CLI.
+# Never point it at ~/.cargo/bin/maker-arm-cli: that is the arm's daemon, of another revision.
+cargo install --locked --git https://github.com/youtalk/maker-arm-rs --rev <pin> \
+    --root ~/opt/maker-arm-cli-pin maker-arm-cli
+export MAKER_ARM_CLI=~/opt/maker-arm-cli-pin/bin/maker-arm-cli
 uv run pytest
 uv run pytest tests/test_mj_env.py -k shard      # one file, one test pattern
 uv run ruff check . && uv run ruff format --check .
