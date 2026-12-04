@@ -333,7 +333,7 @@ def free_motion_ticks(
     ``columns`` names more root columns to return as they are (``temp``, ...). With
     ``segment_prefix``, ``free`` keeps only the ticks inside a ``traj`` segment whose label
     (the plan's file name) starts with it: ``exc_`` the held-out excitations, ``static_`` the
-    static poses (``scripts/real_excitation.py``); an ``approach`` walk never counts.
+    static poses (``maker-arm-cli excite``); an ``approach`` walk never counts.
 
     ``tau`` is the motor torque less the controller's ripple feed-forward (``trk/tau_rip``,
     in a log of a run with ripple lines). That torque cancels a torque ripple of the motor,

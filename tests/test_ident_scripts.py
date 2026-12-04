@@ -1,6 +1,6 @@
-"""MS5 control plan task 7: ``scripts/real_excitation.py`` and ``scripts/real_gripper_map.py``,
-their files and their one token line on every exit path. (The identification command moved to
-``maker-arm-cli ident`` of maker-arm-rs.)"""
+"""MS5 control plan task 7: ``scripts/real_gripper_map.py``, its files and its one
+token line on every exit path. (The identification command moved to ``maker-arm-cli ident`` and
+the excitation design to ``maker-arm-cli excite`` of maker-arm-rs.)"""
 
 import json
 import os
@@ -8,28 +8,13 @@ import subprocess
 import sys
 import time
 
-import numpy as np
 import pytest
 
 from helpers import ROOT, load_script
 from maker_arm_lab.core import profile as core_profile
-from maker_arm_lab.ident import excitation
-from maker_arm_lab.real import session
 
-EXCITE = ROOT / "scripts" / "real_excitation.py"
 GRIPPER = ROOT / "scripts" / "real_gripper_map.py"
-TOKENS = (
-    "EXCITE_OK",
-    "EXCITE_FAIL",
-    "GRIPPER_MAP_OK",
-    "GRIPPER_MAP_FAIL",
-)
-REAL_CENTER = list(excitation.EXCITE_CENTER)
-"""A center inside the real profile's windows that keeps the arm clear of the desk. The vendor
-profile's limits are in the vendor zero, so ``EXCITE_CENTER`` fits them (ruling R20 no longer
-applies)."""
-OUTSIDE_CENTER = [0.0, -1.6, 7.5, 0.4, 0.0, 0.0]
-"""``EXCITE_CENTER`` with j3 past the real profile's upper limit (4.12 rad)."""
+TOKENS = ("GRIPPER_MAP_OK", "GRIPPER_MAP_FAIL")
 
 
 def _run(script, args, timeout=300):
@@ -56,151 +41,10 @@ def _rig(tmp_path, **fields):
     return path
 
 
-@pytest.mark.parametrize("script,fail", [(EXCITE, "EXCITE_FAIL"), (GRIPPER, "GRIPPER_MAP_FAIL")])
-def test_the_scripts_print_one_fail_line_on_a_usage_error(script, fail):
-    code, tokens, _ = _run(script, ["--no_such_flag"])
-    assert code == 2 and len(tokens) == 1 and tokens[0].startswith(fail)
+def test_the_script_prints_one_fail_line_on_a_usage_error():
+    code, tokens, _ = _run(GRIPPER, ["--no_such_flag"])
+    assert code == 2 and len(tokens) == 1 and tokens[0].startswith("GRIPPER_MAP_FAIL")
     assert _payload(tokens[0])["reason"] == "usage"
-
-
-def test_the_excitation_script_writes_a_fit_plan_and_a_held_out_plan(tmp_path):
-    out = tmp_path / "exc"
-    args = ["--rig", _rig(tmp_path), "--seed", 5, "--count", 10, "--center", *REAL_CENTER]
-    code, tokens, err = _run(EXCITE, [*args, "--out_dir", out])
-    assert code == 0 and len(tokens) == 1 and tokens[0].startswith("EXCITE_OK"), err
-    payload = _payload(tokens[0])
-    assert 1.0 <= payload["cond"] <= 200.0
-    # the columns the condition number leaves out are named, with their residuals
-    assert payload["dropped"] == len(payload["dropped_columns"]) > 0
-    assert all(isinstance(n, str) and r >= 0.0 for n, r in payload["dropped_columns"])
-    names = sorted(p.name for p in out.glob("exc_*.npz"))
-    assert names == [f"exc_{k:02d}.npz" for k in range(10)]
-    statics = [f"static_{k:02d}.npz" for k in range(3)]
-    assert payload["fit"] == names[:8]
-    assert payload["heldout"] == ["exc_08.npz", "exc_09.npz", *statics]
-    profile = core_profile.load_profile()
-    for plan_name, want in (
-        ("plan_fit.json", names[:8]),
-        ("plan_heldout.json", payload["heldout"]),
-    ):
-        plan = json.loads((out / plan_name).read_text())
-        kinds = [next(iter(seg)) for seg in plan["segments"]]
-        assert kinds[0] == "hold" and kinds[-1] == "hold"
-        assert plan["excitation"]["min_clearance_m"] >= 0.05
-        # each plan loads under the rig's profile: every file passes check_traj there
-        segments = session.load_plan(out / plan_name, profile)
-        assert [s["label"] for s in segments if s["kind"] == "traj"] == want
-    assert not (out / "plan.json").exists()
-    with np.load(out / "exc_00.npz") as data:
-        assert set(data.files) >= {"t", "q", "grip", "dq", "ddq", "a", "b"}
-        assert np.allclose(data["dq"][[0, -1]], 0.0)
-    for name in statics:  # a static pose is one row held at rest
-        with np.load(out / name) as data:
-            assert np.ptp(data["q"], axis=0).max() == 0.0 and data["t"][-1] == 3.0
-    # the same seed draws the same files
-    again = tmp_path / "again"
-    _run(EXCITE, [*args, "--out_dir", again])
-    for name in ("exc_09.npz", "static_02.npz"):
-        with np.load(out / name) as a, np.load(again / name) as b:
-            assert np.array_equal(a["q"], b["q"])
-
-
-def test_the_excitation_script_holds_as_many_static_poses_as_asked(tmp_path):
-    """Three poses cannot average a joint's stiction (j4 on the arm, 2026-11-29): the torque
-    at rest scatters by the stiction band about any model."""
-    args = ["--rig", _rig(tmp_path), "--seed", 5, "--count", 10, "--center", *REAL_CENTER]
-    _run(EXCITE, [*args, "--out_dir", tmp_path / "three"])
-    code, tokens, err = _run(EXCITE, [*args, "--static_poses", 5, "--out_dir", tmp_path / "five"])
-    assert code == 0 and tokens[0].startswith("EXCITE_OK"), err
-    statics = [f"static_{k:02d}.npz" for k in range(5)]
-    assert _payload(tokens[0])["heldout"] == ["exc_08.npz", "exc_09.npz", *statics]
-    plan = json.loads((tmp_path / "five" / "plan_heldout.json").read_text())
-    assert [seg["traj"] for seg in plan["segments"] if "traj" in seg][2:] == statics
-    assert plan["excitation"]["static_poses"] == 5
-    poses = [np.load(tmp_path / "five" / name)["q"][0] for name in statics]
-    assert len({tuple(q) for q in poses}) == 5
-    for k in range(3):  # the first poses are those of the default count
-        assert np.array_equal(poses[k], np.load(tmp_path / "three" / statics[k])["q"][0])
-    code, tokens, _ = _run(EXCITE, [*args, "--static_poses", 0, "--out_dir", tmp_path / "none"])
-    assert code == 1 and _payload(tokens[0])["reason"] == "usage"
-
-
-def test_the_excitation_script_designs_for_a_run_through_the_daemon(tmp_path):
-    """``--profile`` is the daemon's file: the files stay under the ROS joint limits and the
-    plans are cut into runs."""
-    from maker_arm_lab.real import daemon_run
-
-    profile = core_profile.load_profile()
-    profile_path = tmp_path / "profile.json"
-    profile_path.write_text(json.dumps(profile))
-    out = tmp_path / "exc"
-    args = ["--profile", profile_path, "--seed", 5, "--center", *REAL_CENTER,
-            "--v_max", 1.8, "--a_max", 3.6, "--run_s", 100, "--out_dir", out]  # fmt: skip
-    code, tokens, err = _run(EXCITE, args)
-    assert code == 0 and len(tokens) == 1 and tokens[0].startswith("EXCITE_OK"), err
-    payload = _payload(tokens[0])
-    # 100 s holds two 5 s holds and three 20 s files with their 8 s walks.
-    fit_plans = ["plan_fit_0.json", "plan_fit_1.json", "plan_fit_2.json"]
-    assert payload["plans"] == [*fit_plans, "plan_heldout.json"]
-    seen = []
-    for name in payload["plans"]:
-        for seg in session.load_plan(out / name, profile):
-            if seg["kind"] == "traj":
-                daemon_run.check_ros_limits(seg["traj"], seg["label"])
-                seen.append(seg["label"])
-    assert seen == [*payload["fit"], *payload["heldout"]]
-    with np.load(out / "exc_00.npz") as data:
-        assert np.abs(data["dq"]).max() <= 1.8 and np.abs(data["ddq"]).max() <= 3.6
-    plan = json.loads((out / "plan_fit_1.json").read_text())
-    assert [seg.get("traj") for seg in plan["segments"][1:-1]] == payload["fit"][3:6]
-    assert plan["excitation"]["run_s"] == 100 and plan["excitation"]["a_max"] == 3.6
-    assert payload["avoid_m"] == []
-    # A camera 0.1 m above the center pose's wrist is in the way; one 2 m away is not.
-    near = [*args[:-1], tmp_path / "near", "--avoid", 0.27, 0.0, 0.72, 0.25]
-    code, tokens, _ = _run(EXCITE, near)
-    assert code == 1 and _payload(tokens[0])["reason"] == "avoid"
-    assert not (tmp_path / "near").exists()
-    far = [*args[:-1], tmp_path / "far", "--avoid", 0.0, 2.0, 0.5, 0.25]
-    assert _payload(_run(EXCITE, far)[1][0])["avoid_m"][0] > 1.0
-    both = ["--rig", _rig(tmp_path), "--profile", profile_path, "--seed", 5, "--out_dir", out]
-    code, tokens, _ = _run(EXCITE, both)
-    assert code == 1 and _payload(tokens[0])["reason"] == "usage"
-
-
-def test_the_excitation_script_refuses_a_poorly_conditioned_set(tmp_path, monkeypatch, capsys):
-    script = load_script(EXCITE)
-    monkeypatch.setattr(script, "COND_MAX", 1.0)
-    argv = ["--rig", str(_rig(tmp_path)), "--seed", "5", "--center", *map(str, REAL_CENTER)]
-    code = script.main([*argv, "--out_dir", str(tmp_path)])
-    tokens = [x for x in capsys.readouterr().out.splitlines() if x.startswith(TOKENS)]
-    assert code == 1 and len(tokens) == 1 and tokens[0].startswith("EXCITE_FAIL")
-    assert _payload(tokens[0])["reason"] == "cond"
-
-
-def test_the_excitation_script_refuses_a_center_outside_the_profile(tmp_path):
-    out = tmp_path / "exc"
-    args = ["--rig", _rig(tmp_path), "--seed", 5, "--center", *OUTSIDE_CENTER]
-    code, tokens, _ = _run(EXCITE, [*args, "--out_dir", out])
-    assert code == 1 and len(tokens) == 1
-    payload = _payload(tokens[0])
-    assert payload["reason"] == "design" and "j3" in payload["detail"] and not out.exists()
-
-
-def test_the_excitation_script_refuses_a_swing_into_the_desk(tmp_path):
-    rig = _rig(tmp_path, desk_z=0.5)  # a desk above the arm's shoulder
-    args = ["--rig", rig, "--seed", 5, "--center", *REAL_CENTER, "--out_dir", tmp_path / "x"]
-    code, tokens, _ = _run(EXCITE, args)
-    assert code == 1 and _payload(tokens[0])["reason"] == "desk"
-
-
-def test_the_excitation_script_never_overwrites_a_file(tmp_path):
-    out = tmp_path / "exc"
-    out.mkdir()
-    (out / "plan_heldout.json").write_text("{}")
-    code, tokens, _ = _run(EXCITE, ["--rig", _rig(tmp_path), "--seed", 5, "--out_dir", out])
-    assert code == 1 and len(tokens) == 1 and _payload(tokens[0])["reason"] == "exists"
-    assert (out / "plan_heldout.json").read_text() == "{}"
-    assert not list(out.glob("*.npz"))
 
 
 def _gripper_run(tmp_path, answer, extra=(), rig_out="rig_out.json", **rig_fields):

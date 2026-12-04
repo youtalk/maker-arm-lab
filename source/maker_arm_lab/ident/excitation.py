@@ -18,7 +18,7 @@ two constraints; ``fourier_trajectory`` refuses coefficients that miss them.
 (less ``margin_rad``, and at most ``amplitude_rad`` from the center) and under ``v_scale`` of
 the profile's velocity cap, so that every trajectory passes ``real.session.check_traj``.
 ``v_max`` and ``a_max`` add an absolute speed and acceleration ceiling: a run through the
-serve daemon must stay under the ROS joint limits (``real.daemon_run``).
+serve daemon must stay under the ROS joint limits (``maker-arm-cli excite``).
 
 numpy and ``maker_arm_lab.core`` only.
 """
