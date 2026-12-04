@@ -1,17 +1,17 @@
-"""Train the residual torque model on session logs (MS5 control plan task 10, the MA3 recipe)
-and export it for ``maker_arm_rs``.
+"""Train the residual torque model on the samples of recorded runs (MS5 control plan task 10,
+the MA3 recipe) and export it for ``maker_arm_rs``.
 
-    .venv/bin/python scripts/real_residual_train.py \\
-        --logs ~/data/maker-arm-ms5/logs/s8_a.h5 ~/data/maker-arm-ms5/logs/s8_b.h5 \\
+    maker-arm-cli samples --logs RUN_A.jsonl RUN_B.jsonl --hold-steps none --out SAMPLES.jsonl
+    .venv/bin/python scripts/real_residual_train.py --samples SAMPLES.jsonl \\
         --ident ~/data/maker-arm-ms5/ident.json --history 10 \\
         --out ~/data/maker-arm-ms5/residual.json --report ~/data/maker-arm-ms5/residual_report.json
 
-The dataset is ``models.residual.build_dataset`` over ``--logs`` (in the order given, which
-should be time order: the validation split is the last ``--val_share`` of the rows) against
-the model of ``--ident`` (``core.dynamics_model.from_ident``). The hold model is the ident
-file's own (its report's ``hold_steps``), so the residual is what the model misses on the rows
-it was fitted to; ``--hold_steps`` must agree with it, and is needed only for an ident file
-that does not record one. The model is ``models.residual.train``; ``--out`` is the SDK's
+The dataset is ``models.residual.build_dataset`` over ``--samples`` (in the order given, which
+must be time order: the validation split is the last ``--val_share`` of the rows) against the
+model of ``--ident`` (``core.dynamics_model.from_ident``). The samples' hold model (their
+header) must be the ident file's own (its report's ``hold_steps``), so the residual is what the
+model misses on the rows it was fitted to. ``--hold_steps`` is needed only for an ident file
+that does not record one, and it must equal the samples' hold model. The model is ``models.residual.train``; ``--out`` is the SDK's
 residual dict (``real_session.py --residual MODEL.json`` runs it), with ``out_max`` at
 ``OUT_MAX_SIGMA`` standard deviations of the target. The SDK builds a controller with the
 model before anything is written. ``--report`` holds the dataset's counts, the training
@@ -67,7 +67,9 @@ def _hold_steps(text: str):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = TokenArgumentParser(description=__doc__)
-    parser.add_argument("--logs", required=True, nargs="+", help="session logs, in time order")
+    parser.add_argument(
+        "--samples", required=True, nargs="+", help="maker-arm-cli samples files, in time order"
+    )
     parser.add_argument("--ident", required=True, help="the ident JSON (maker-arm-cli ident)")
     parser.add_argument("--history", type=int, default=10, help="ticks of q and dq per input")
     parser.add_argument("--out", required=True, help="the residual model JSON to create")
@@ -78,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--val_share", type=float, default=0.2)
     parser.add_argument(
         "--hold_steps", type=_hold_steps, default=argparse.SUPPRESS,
-        help="ident.fit.HOLD_STEPS; must match the ident file's, which is the default",
+        help="for an ident file that records none; must equal the samples' hold model",
     )  # fmt: skip
     return parser
 
@@ -97,6 +99,11 @@ def lab_revision() -> str:
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     return head + ("-dirty" if dirty else "")
+
+
+def _sha256(path: Path) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
 
 
 def _ident_hold_steps(data: dict):
@@ -120,10 +127,10 @@ def run(args) -> dict:
         raise Failure("out_exists", f"{taken} exist; a model or report is never overwritten")
     if args.history < 1 or args.epochs < 1 or not 0.0 < args.val_share < 1.0:
         raise Failure("usage", "history and epochs need >= 1 and val_share (0, 1)")
-    logs = [Path(p).expanduser() for p in args.logs]
-    missing = [str(p) for p in logs if not p.is_file()]
+    samples = [Path(p).expanduser() for p in args.samples]
+    missing = [str(p) for p in samples if not p.is_file()]
     if missing:
-        raise Failure("logs", f"no such log: {missing}")
+        raise Failure("samples", f"no such samples file: {missing}")
     ident = Path(args.ident).expanduser()
     try:
         dynamics = dm.from_ident(ident)
@@ -140,9 +147,13 @@ def run(args) -> dict:
     hold_steps = recorded if recorded != "unset" else given
     info: dict = {}
     try:
-        X, Y = residual.build_dataset(logs, dynamics, args.history, hold_steps, info=info)
+        X, Y = residual.build_dataset(samples, dynamics, args.history, info=info)
     except (OSError, KeyError, ValueError) as err:
         raise Failure("dataset", str(err)) from err
+    if info["hold_steps"] != hold_steps:
+        raise Failure(
+            "hold_steps", f"the samples' hold_steps {info['hold_steps']} differs from {hold_steps}"
+        )
     if X.shape[0] < MIN_ROWS:
         raise Failure("dataset", f"{X.shape[0]} rows, fewer than {MIN_ROWS}: {info}")
     try:
@@ -169,7 +180,8 @@ def run(args) -> dict:
         "model": str(out),
         "model_sha256": hashlib.sha256(residual.spec_json(spec).encode()).hexdigest(),
         "provenance": {
-            "logs": [str(p) for p in logs],
+            "samples": [str(p) for p in samples],
+            "samples_sha256": [_sha256(p) for p in samples],
             "ident": str(ident),
             "ident_sha256": hashlib.sha256(ident_bytes).hexdigest(),
             "ident_provenance": ident_data.get("provenance", {}),

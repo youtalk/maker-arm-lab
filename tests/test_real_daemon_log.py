@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 
 from helpers import ROOT
-from maker_arm_lab.ident import fit as ident_fit
 from maker_arm_lab.real import daemon_log, motion
 
 SCRIPT = ROOT / "scripts" / "real_daemon_log.py"
@@ -154,14 +153,10 @@ def test_the_log_holds_every_tick_and_the_segments_on_the_daemon_clock(tmp_path)
         assert f["clock_pairs"].shape[0] == 3  # one pair per 200 ticks
 
 
-def test_the_identification_and_the_motion_read_load_a_converted_log(tmp_path):
+def test_the_motion_read_loads_a_converted_log(tmp_path):
     telemetry, marks = _write(tmp_path)
     out = tmp_path / "s.h5"
     daemon_log.convert(telemetry, marks, out)
-    ticks = ident_fit.free_motion_ticks(out, segment_prefix="exc_")
-    inside = (ticks["t"] >= 1.0) & (ticks["t"] <= 2.0)
-    assert ticks["free"].sum() > 150 and not ticks["free"][~inside].any()
-    assert ticks["regular"].all()  # steps of 5.6 ms are regular: the median sets the period
     log = motion.load_log(out)
     assert log.tracked.sum() == 580 and log.raw_segments[1][2] == "hold"
     assert np.isfinite(log.q_r[log.tracked]).all()

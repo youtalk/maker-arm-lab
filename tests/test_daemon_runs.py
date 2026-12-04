@@ -44,6 +44,17 @@ def test_the_helper_fails_without_the_cli(tmp_path, monkeypatch):
         daemon_runs.samples([tmp_path / "r.jsonl"], None, tmp_path / "s.jsonl")
 
 
+def test_the_helper_never_takes_the_cli_from_path(tmp_path, monkeypatch):
+    # PATH can hold the arm's daemon, of another revision than the pin
+    fake = tmp_path / "maker-arm-cli"
+    fake.write_text("#!/bin/sh\nexit 0\n")
+    fake.chmod(0o755)
+    monkeypatch.delenv("MAKER_ARM_CLI", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(pytest.fail.Exception, match="MAKER_ARM_CLI"):
+        daemon_runs.cli()
+
+
 def test_bench_runs_are_daemon_runs(tmp_path):
     (run,) = daemon_runs.bench_runs(tmp_path, 1, 1)
     assert run.suffix == ".jsonl" and run.with_suffix(".marks.json").exists()

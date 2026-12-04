@@ -7,8 +7,8 @@ the vendored URDF (the sim's own model) or from the housing mass model asset, an
 two jaws into link_007 at a fixed opening, because the loop does not model the gripper.
 
 stdlib and ``maker_arm_rs`` only, so it runs unchanged on the Jetson Thor. ``from_ident``
-reads the identification's parameter file (``ident.fit.IdentResult.to_json``, MS5 control plan
-task 7) in place of the URDF: the fitted bodies, friction and armature.
+reads the identification's parameter file (the ``--out`` file of ``maker-arm-cli ident``, MS5
+control plan task 7) in place of the URDF: the fitted bodies, friction and armature.
 """
 
 from __future__ import annotations
