@@ -372,7 +372,7 @@ def resolve_inference_overrides(
 ) -> dict:
     """Translate the CLI's inference flags into ACTConfig field replacements.
 
-    Encodes lerobot 0.5.1's own contract up front (clearer errors than the
+    Encodes lerobot's own contract up front (clearer errors than the
     dataclass __post_init__ that re-validates after dataclasses.replace):
     temporal ensembling queries the model every step, so it requires
     n_action_steps == 1; a chunked queue must fit inside the chunk.
@@ -417,7 +417,7 @@ def _read_action_space_marker(checkpoint_dir: str) -> dict | None:
 
 # MS7g D12 (2026-10-03): the overhead camera looks down, so its roll sits near pi and
 # core.quat.rpy_from_quat's atan2 wraps it to either sign (f/w12345: 52.8 % in +3.107..+pi,
-# 47.2 % in -pi..-3.107, a +-2.0 degree wobble), and LeRobot 0.5.1 ACT maps no ENV feature,
+# 47.2 % in -pi..-3.107, a +-2.0 degree wobble), and LeRobot's ACT maps no ENV feature,
 # so its context entered raw. A checkpoint whose action_space.json says "context":
 # "roll_wrapped_norm" was trained on wrap(roll - pi) with the context MEAN_STD normalized by its
 # own preprocessor (train_masked.py --context_norm); without the key the context passes as is.
@@ -641,8 +641,8 @@ def _load_member(
 
     The checkpoint's own
     saved pre/post processor pipelines carry normalization + device transfer,
-    the same way lerobot_eval loads them (verified against lerobot 0.5.1:
-    `preprocessor_overrides={"device_processor": {"device": ...}}`).
+    the same way lerobot_eval loads them
+    (`preprocessor_overrides={"device_processor": {"device": ...}}`).
     Image conversion (uint8 HWC -> float32 CHW / 255) mirrors
     lerobot.envs.utils.preprocess_observation; images are sent to the policy only
     when the checkpoint has image features. `context_dim` is the checkpoint's

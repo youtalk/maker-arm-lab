@@ -107,7 +107,7 @@ Every module under `core/` is torch and stdlib only. Thus the solver, the grader
 
 ### The two-venv boundary in lerobot_stack
 
-`lerobot_stack/` has its own Python 3.12 venv with LeRobot 0.5.1 and cannot import `maker_arm_lab`. `policy_protocol.py` is the ZMQ wire format, numpy and pyzmq only. Both the LeRobot-side `policy_server.py` and the eval clients import it, so it must never gain a torch or lerobot import. Constants that both sides need (gripper travel, joint names, the 7-wide state) are pinned by `tests/test_lerobot_schema_pin.py`, which reads the lerobot_stack source as text.
+`lerobot_stack/` has its own Python 3.12 venv with LeRobot 0.7.1 and cannot import `maker_arm_lab`. `policy_protocol.py` is the ZMQ wire format, numpy and pyzmq only. Both the LeRobot-side `policy_server.py` and the eval clients import it, so it must never gain a torch or lerobot import. Constants that both sides need (gripper travel, joint names, the 7-wide state) are pinned by `tests/test_lerobot_schema_pin.py`, which reads the lerobot_stack source as text.
 
 ### Token contract
 

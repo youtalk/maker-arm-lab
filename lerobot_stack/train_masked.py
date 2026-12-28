@@ -26,6 +26,10 @@ root's samples get the same roll wrap and no frame mask. The roots' frames are t
 share of the epoch, capped at ``--extra_max_share`` (default 0.3) by a fixed random subset of
 their episodes (``keep_episodes``).
 
+Every switch trains through ``train_pi05.whole_set``: lerobot 0.7.1's sampler draws the frames of
+the corpus's episodes, the masked ones included and the roots' not, and 0.5.1's drew the indices
+of the dataset it was given.
+
 Without the switches this is ``lerobot-train``, argument for argument. Run it from the lerobot
 venv like lerobot-train: ``python train_masked.py --frame_mask=M.npz --policy.path=... ...``.
 """
@@ -39,7 +43,7 @@ import numpy as np
 import torch
 
 from policy_server import CONTEXT_NORM, CONTEXT_ROLL, wrap_context_roll
-from train_pi05 import root_datasets
+from train_pi05 import root_datasets, whole_set
 
 FLAG = "--frame_mask="
 CONTEXT_FLAG = "--context_norm="
@@ -113,6 +117,8 @@ class Mixed(torch.utils.data.ConcatDataset):
         self.meta = corpus.meta
         self.num_frames = len(self)
         self.num_episodes = corpus.num_episodes + extra_episodes
+        # what lerobot_train hands its sampler, which whole_set replaces
+        self.episodes = self.absolute_to_relative_idx = None
 
 
 def keep_episodes(lengths: list, corpus_frames: int, max_share: float) -> list:
@@ -226,9 +232,9 @@ def main(argv: list[str]) -> None:
 
     if path is not None or context is not None or extras:
         share = MAX_SHARE if share is None else float(share)
-        lerobot_train.make_dataset = masked(
-            lerobot_train.make_dataset, path, context, extras, share
-        )
+        from lerobot.datasets.factory import make_dataset
+
+        whole_set(lerobot_train, masked(make_dataset, path, context, extras, share))
     if context is not None:
         lerobot_train.make_policy = normalized(lerobot_train.make_policy, proj or "keep")
     sys.argv = [sys.argv[0], *rest]

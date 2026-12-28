@@ -1,5 +1,6 @@
 """pi05_server.py (the shared pi0.5 server, MS7h design 7.3) with a fake model, CPU only."""
 
+import importlib.util
 import json
 import re
 import socket
@@ -439,8 +440,11 @@ class StandInPolicy:
     )
 
     def __init__(self):
-        self.kwargs = []
-        self.model = SimpleNamespace(sample_noise=lambda shape, device: torch.ones(shape))
+        self.kwargs, self.tokenizers = [], []
+        self.model = SimpleNamespace(
+            sample_noise=lambda shape, device: torch.ones(shape),
+            paligemma_with_expert=SimpleNamespace(precision=torch.bfloat16),
+        )
 
     def to(self, device):
         return self
@@ -474,7 +478,7 @@ def stand_in(monkeypatch, tmp_path):
             make_pre_post_processors=lambda **kw: (lambda b: b, lambda c: c)
         ),
         "transformers": SimpleNamespace(
-            GemmaTokenizer=SimpleNamespace(from_pretrained=lambda name: None)
+            GemmaTokenizer=SimpleNamespace(from_pretrained=policy.tokenizers.append)
         ),
     }
     for name, module in modules.items():
@@ -507,6 +511,27 @@ def test_the_default_sampling_passes_nothing_to_the_model(stand_in):
             "chunk_size": N,
             "num_inference_steps": 10,
         }
+
+
+def test_the_vision_tower_serves_in_float32_as_in_the_earlier_reads(stand_in):
+    policy, ckpt = stand_in
+    ps.load_pi05(ckpt, "cpu")
+    assert policy.model.paligemma_with_expert.precision == torch.float32
+    pytest.importorskip("lerobot")
+    root = importlib.util.find_spec("lerobot").submodule_search_locations[0]
+    source = Path(root, "policies/pi05/modeling_pi05.py").read_text()  # read, not imported: 9 s
+    assert source.count("self.precision") == 2  # set once, read by _vision_autocast alone
+    assert "return not self.training and self.precision == torch.bfloat16" in source
+
+
+def test_the_tokenizer_comes_from_the_checkpoint_if_it_holds_one(stand_in):
+    policy, ckpt = stand_in
+    ps.load_pi05(ckpt, "cpu")  # a save of LeRobot 0.6: the name, read from the cache
+    path = Path(ckpt, "policy_preprocessor.json")
+    path.write_text(path.read_text().replace('"paligemma"', '"tokenizer"'))
+    Path(ckpt, "tokenizer").mkdir()  # a save of 0.7
+    ps.load_pi05(ckpt, "cpu")
+    assert policy.tokenizers == ["paligemma", str(Path(ckpt, "tokenizer"))]
 
 
 def test_the_model_reads_each_row_s_task_from_its_id(stand_in):

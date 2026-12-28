@@ -62,7 +62,7 @@
 #   - a corpus meta/stats.json whose md5 is not STATS_MD5
 #   - a preflight miss before the first update (pi05_preflight.py: the full weight load, the
 #     normalizer statistics against the corpus file, MAX_LENGTH tokens with the longest prompt
-#     under it, action_is_pad at the masked forward), or a trainer that logs a step with no
+#     under it, action_is_pad at the first forward), or a trainer that logs a step with no
 #     PREFLIGHT_OK line before it
 #   - a loss outside [LOSS_LO, LOSS_HI] at step 200 (other default bands from pi05_base and for
 #     a LoRA continuation)
@@ -89,20 +89,19 @@
 # DAGGER=<root> [DAGGER_SHARE=0.3] stays as the one-root MIX that colab_dagger.sh sets on a CLI
 # runtime.
 #
-# The modes above install lerobot 0.5.1. train_pi05.py copies lerobot 0.6.1's forward since
-# 5eed2c0, so they need the train_pi05.py of a53379c next to this script (git show
-# a53379c:lerobot_stack/train_pi05.py). The script stops first on a train_pi05.py of another
-# lerobot.
+# Every mode installs one stack, that of Machine A's pi venv (setup_pi_env.sh): lerobot
+# [pi,peft,training] 0.7.1, transformers 5.22.2, peft 0.22.0, and torch 2.11.0 with torchvision
+# 0.26.0 built for CUDA 12.6 (the download.pytorch.org cu126 wheels: sm_80 for the A100, any CUDA 12
+# driver). It checks the versions and CUDA before any copy, and stops first on a train_pi05.py of
+# another lerobot. The recipes, step times and loss bands below were measured before the move to
+# 0.7.1 (2026-12-28): those of the modes above on 0.5.1, those of the LoRA mode on 0.6.1.
 #
 # The LoRA mode (MS7k design 6.1 D5), with LORA=R: the run continues the rank-R adapter START (a
 # pretrained_model folder with adapter_config.json and adapter_model.safetensors, e.g. MS7j B3's
-# 030000) on lerobot 0.6.1, with a fresh optimizer and its own schedule. A fresh run starts as the
+# 030000) with a fresh optimizer and its own schedule. A fresh run starts as the
 # Machine A probes L1 to L3 start: --policy.pretrained_path is the base, --lora=R wraps a new adapter
 # on it, and train_pi05.py --lora_from=<the local copy of START> copies the saved adapter into that
-# wrap and checks it. It installs the stack of Machine A pi venv: lerobot[pi,peft,training] 0.6.1,
-# transformers 5.5.4, peft 0.21.2, and torch 2.11.0 with torchvision 0.26.0 built for CUDA 12.6 (the
-# download.pytorch.org cu126 wheels: sm_80 for the A100, any CUDA 12 driver). It checks the versions
-# and CUDA before any copy. The base is lerobot/pi05_base at PI05_REV, a public repo, downloaded
+# wrap and checks it. The base is lerobot/pi05_base at PI05_REV, a public repo, downloaded
 # once a runtime to $OUT_ROOT/pi05_base. A fresh run sets its tokenizer step to MAX_LENGTH, as the
 # Machine A's j/pi05_base is, because the processors come from the base. lerobot's wrap_with_peft
 # names --policy.pretrained_path in the adapter config, so every save names this runtime's base
@@ -131,7 +130,8 @@
 # The fetch of a kept save (colab download cannot read /content/drive and fails on big files): in
 # the runtime, split each file of keep/<step>/pretrained_model into 400 MB parts in /content
 # (split -b 400M -d -a 3 <file> /content/fetch/<file>.part) and copy SHA256SUMS there; download
-# the parts, join them into pretrained_model/<file>, and run sha256sum -c SHA256SUMS. A --smoke
+# the parts, join them into pretrained_model/<file>, and run sha256sum -c SHA256SUMS. The files of
+# its tokenizer folder (LeRobot 0.7 saves it, and pi05_server.py reads it) go along. A --smoke
 # save in a LoRA run has SHA256SUMS beside its pretrained_model too.
 #
 # The pi05 tokenizer google/paligemma-3b-pt-224 is a gated repo: HF_TOKEN must belong to an
@@ -198,12 +198,11 @@ done
 [ -n "${DIR:-}" ] || fail "set DIR=<folder under DRIVE_ROOT, /content/drive/MyDrive by default>"
 LORA=${LORA:-}
 read -ra EXTRA <<< "${TRAIN_EXTRA:-}"
-LEROBOT=0.5.1
+LEROBOT=0.7.1
 CLOSE=
 if [ -n "$LORA" ]; then
     [[ "$LORA" =~ ^[1-9][0-9]*$ ]] || fail "LORA=$LORA is not a LoRA rank"
     [ "$EXPERT_ONLY" = false ] || fail "--expert_only: the LoRA recipe trains the VLM's LoRA too"
-    LEROBOT=0.6.1
     # L1: train_pi05.py refuses its resume, so the run must end in one session
     [[ " ${EXTRA[*]} " != *" --close_weight"* ]] || CLOSE=1
     # the MS7k ledger K11 (the stage 1 probes): 5000 steps, a warmup of 200 to 5e-5, a cosine to
@@ -219,14 +218,14 @@ if [ -n "$LORA" ]; then
     LOSS_LO=${LOSS_LO:-0.010}
     LOSS_HI=${LOSS_HI:-0.06}
 else
-    [ "${#EXTRA[@]}" -eq 0 ] || fail "TRAIN_EXTRA needs LORA: it holds train_pi05.py flags of 0.6.1"
+    [ "${#EXTRA[@]}" -eq 0 ] || fail "TRAIN_EXTRA needs LORA: it holds the levers of the LoRA recipe"
 fi
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 for f in pi05_preflight.py train_pi05.py; do
     [ -f "$HERE/$f" ] || fail "no $HERE/$f: put it next to this script"
 done
 grep -qx "LEROBOT = \"$LEROBOT\"" "$HERE/train_pi05.py" || fail "$HERE/train_pi05.py is not for \
-lerobot $LEROBOT (without LORA: git show a53379c:lerobot_stack/train_pi05.py)"
+lerobot $LEROBOT"
 CONTENT=${CONTENT:-/content}
 DRIVE_ROOT=${DRIVE_ROOT:-$CONTENT/drive/MyDrive}
 DRIVE=$DRIVE_ROOT/$DIR
@@ -264,15 +263,13 @@ MAX_LENGTH=${MAX_LENGTH:-128}
 [[ "$MAX_LENGTH" =~ ^[1-9][0-9]*$ ]] || fail "MAX_LENGTH=$MAX_LENGTH is not a token count"
 BASE=lerobot/pi05_base
 # its revision before the 2026-06-03 commit "Add relative action processor steps", whose
-# preprocessor names relative_actions_processor, a step lerobot 0.5.1 registers as
-# delta_actions_processor, so it fails to load (run 1's pin, da1f27a)
+# preprocessor lerobot 0.5.1 could not load (run 1's pin, da1f27a). Every run so far started here.
 PI05_REV=a538eb273274eb30f126a118f39dbc0ee212c883
 PALIGEMMA_REV=35e4f46485b4d07967e7e9935bc3786aad50687c # Machine A's cached tokenizer (main)
 [ -n "$LORA" ] || PEAK_LR=2.5e-5 DECAY_LR=2.5e-6
 MIX_WARMUP=
 MIX=${MIX:-${DAGGER:+$DAGGER:${DAGGER_SHARE:-0.3}}}
-[ -z "$LORA" ] || [ -z "$MIX" ] || fail "LORA: MIX and DAGGER need lerobot 0.5.1 (train_pi05.py \
-refuses --mix on 0.6.1)"
+[ -z "$LORA" ] || [ -z "$MIX" ] || fail "LORA: MIX and DAGGER set a recipe of their own"
 read -ra MIX_ENTRIES <<< "$MIX"
 MIX_ARGS=() MIX_SRC=() MIX_LOCAL=()
 for entry in "${MIX_ENTRIES[@]}"; do
@@ -370,6 +367,9 @@ drop_older() { # delete the checkpoint directories older than $1 in each directo
         done
     done
 }
+sums() { # the sha256 of each file under $1/pretrained_model, tokenizer/ included
+    (cd "$1" && find pretrained_model -type f -exec sha256sum {} + | sort -k 2)
+}
 sync_last() { # copy a new complete local checkpoint to Drive, then drop the older ones
     local last synced need keep= kb
     last=$(readlink "$OUT/checkpoints/last" 2>/dev/null) || return 0
@@ -393,7 +393,7 @@ sync_last() { # copy a new complete local checkpoint to Drive, then drop the old
     if [ -n "$keep" ]; then
         mkdir -p "$RUN_DIR/keep/.tmp_$last" \
             && cp -r "$OUT/checkpoints/$last/pretrained_model" "$RUN_DIR/keep/.tmp_$last/" \
-            && { [ -z "$LORA" ] || (cd "$OUT/checkpoints/$last" && sha256sum pretrained_model/*) \
+            && { [ -z "$LORA" ] || sums "$OUT/checkpoints/$last" \
                 > "$RUN_DIR/keep/.tmp_$last/SHA256SUMS"; } \
             && mv "$RUN_DIR/keep/.tmp_$last" "$keep" || return 1
         echo "kept the pretrained_model of checkpoint $last in $keep"
@@ -523,26 +523,20 @@ if [ -n "$LORA" ]; then
 elif [ "$EXPERT_ONLY" = false ] && [ "$memory" -lt 70000 ]; then
     fail "the full fine-tune needs an A100 80GB, this GPU has $memory MiB (--expert_only?)"
 fi
-if [ -n "$LORA" ]; then
-    # the versions of Machine A pi venv (setup_pi_env.sh) that trained B3, with a CUDA 12 torch
-    stack='import lerobot, peft, sys, torch, transformers
+# the versions of Machine A's pi venv (setup_pi_env.sh), with a CUDA 12 torch
+stack='import lerobot, peft, sys, torch, transformers
 got = (lerobot.__version__, transformers.__version__, peft.__version__, torch.__version__)
 print("lerobot %s transformers %s peft %s torch %s" % got, "cuda", torch.cuda.is_available())
-sys.exit(got != ("0.6.1", "5.5.4", "0.21.2", "2.11.0+cu126") or not torch.cuda.is_available())'
-    python3 -c "$stack" > /dev/null 2>&1 || {
-        pip install -q torch==2.11.0+cu126 torchvision==0.26.0+cu126 \
-            --index-url https://download.pytorch.org/whl/cu126 \
-            && pip install -q "lerobot[pi,peft,training]==0.6.1" transformers==5.5.4 peft==0.21.2 \
-            && { pip uninstall -q -y torchao > /dev/null 2>&1 || true; }
-        # the Colab image ships torchao 0.10.0, and peft 0.21.2 raises an ImportError on any
-        # torchao under 0.16 when it builds a LoRA layer (2026-10-28 smoke); Machine A venv has
-        # none, so the install removes it once a runtime
-    } || fail "cannot install the lerobot 0.6.1 stack"
-    python3 -c "$stack" || fail "the lerobot 0.6.1 stack is not the pinned one (see the line above)"
-else
-    python3 -c 'import lerobot, sys; sys.exit(lerobot.__version__ != "0.5.1")' 2>/dev/null \
-        || pip install -q "lerobot[pi]==0.5.1"
-fi
+sys.exit(got != ("0.7.1", "5.22.2", "0.22.0", "2.11.0+cu126") or not torch.cuda.is_available())'
+python3 -c "$stack" > /dev/null 2>&1 || {
+    pip install -q torch==2.11.0+cu126 torchvision==0.26.0+cu126 \
+        --index-url https://download.pytorch.org/whl/cu126 \
+        && pip install -q "lerobot[pi,peft,training]==0.7.1" transformers==5.22.2 peft==0.22.0 \
+        && { pip uninstall -q -y torchao > /dev/null 2>&1 || true; }
+    # the Colab image ships torchao 0.10.0, older than peft supports; nothing here uses it, and
+    # Machine A's venv has none, so the install removes it once a runtime
+} || fail "cannot install the lerobot $LEROBOT stack"
+python3 -c "$stack" || fail "the lerobot $LEROBOT stack is not the pinned one (see the line above)"
 if [ -n "${TOKENIZER:-}" ]; then
     # the tokenizer step loads google/paligemma-3b-pt-224 by name: from this cache with no hub
     # request, as the hub answers one without a token with 401 (2026-10-28 on Machine A)
@@ -693,7 +687,7 @@ else
         --save_checkpoint=true
         --save_freq="$SAVE_FREQ"
         --log_freq="$LOG_FREQ"
-        --wandb.enable=false
+        --trackio.enable=false # on by default, and with HF_TOKEN it syncs to a Space of the account
         "${MIX_ARGS[@]}"
         "${LORA_ARGS[@]}"
     )
@@ -751,23 +745,22 @@ fi
     || fail "no step $BAND_STEP loss line in $LOG"
 
 if [ "$SMOKE" -eq 1 ]; then
-    # the mean of updt_s + data_s over the logged steps past step 50 (warmup)
+    # the mean of step_s (data, preprocessing and update) over the logged steps past step 50 (warmup)
     sec=$(awk '/ step:/ {
         for (i = 1; i <= NF; i++) {
             split($i, kv, ":")
             if (kv[1] == "step") s = kv[2] + 0
-            if (kv[1] == "updt_s") u = kv[2]
-            if (kv[1] == "data_s") d = kv[2]
+            if (kv[1] == "step_s") t = kv[2]
         }
-        if (s > 50) { n++; t += u + d }
-    } END { if (n) printf "%.3f", t / n }' "$LOG")
+        if (s > 50) { n++; sum += t }
+    } END { if (n) printf "%.3f", sum / n }' "$LOG")
     [ -n "$sec" ] || fail "no step lines in $LOG"
     gib=$(du -sb "$OUT/checkpoints/last/" | awk '{printf "%.2f", $1 / 2^30}')
     RESULT="smoke sec_per_step=$sec checkpoint_gib=$gib loss$BAND_STEP=$LOSS200 batch=$BATCH"
     RESULT+=" expert_only=$EXPERT_ONLY"
     if [ -n "$LORA" ]; then # the save to fetch, as a kept one
         save=$(cd "$OUT/checkpoints/last" && pwd -P)
-        (cd "$save" && sha256sum pretrained_model/*) > "$save/SHA256SUMS" \
+        sums "$save" > "$save/SHA256SUMS" \
             || fail "cannot write $save/SHA256SUMS"
         RESULT+=" lora=$LORA save=$save"
     fi

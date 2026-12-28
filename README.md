@@ -81,7 +81,7 @@ export ISAACLAB_PATH="$HOME/src/IsaacLab"
 export OMNI_KIT_ACCEPT_EULA=YES      # the script refuses to accept NVIDIA's licence on your behalf
 bash scripts/setup_isaac_env.sh
 
-# LeRobot 0.5.1 (Python 3.12), for dataset conversion and training
+# LeRobot 0.7.1 (Python 3.12), for dataset conversion and training
 bash lerobot_stack/setup_lerobot_env.sh
 
 # CPU tests and lint (Python 3.12); this is what CI runs
@@ -468,11 +468,11 @@ A frame older than 300 ms (counted from its arrival) pauses the episode instead 
 ## Training smoke
 
 ```bash
-STEPS=100 OUT=~/data/maker-arm-ms1/train/smoke JOB_NAME=act-smoke WANDB_ENABLE=false \
+STEPS=100 OUT=~/data/maker-arm-ms1/train/smoke JOB_NAME=act-smoke \
   bash lerobot_stack/train_act.sh                                    # TRAIN_OK out=<dir> steps=<n>
 ```
 
-The default run is online: `WANDB_ENABLE=true` with `WANDB_MODE=online`. For an online run, set `WANDB_ENTITY` explicitly. If the run is online and `WANDB_ENTITY` is empty, the wrapper refuses to launch, so it never falls through to a default entity. With `WANDB_ENABLE=false` or `WANDB_MODE=offline`, as in the smoke above, an empty entity is accepted.
+The run is tracked with Trackio on this host only. `lerobot_stack/.venv/bin/trackio show --project maker-arm-lab` opens the dashboard. `TRACKIO_ENABLE=false` turns tracking off, and `TRACKIO_PUSH=true` syncs the run to a private Hugging Face Space of the logged-in account. LeRobot 0.7 replaced wandb with Trackio, so the runs before 2026-12-28 stay in wandb.
 
 ## License
 

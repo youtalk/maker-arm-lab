@@ -1,28 +1,28 @@
-"""lerobot-train for pi0.5 with the loss masked on padded actions, as ACT's loss is.
+"""lerobot-train for pi0.5: the LoRA recipe, the corpus mixes and the MS7k levers.
 
-LeRobot's ``PI05Policy.forward`` averages the flow-matching loss over every action of the
-chunk, the padded ones past the episode end (``action_is_pad``) included, and LeRobot pads a
-chunk by repeating the episode's last action. ACT's loss multiplies by ``~action_is_pad``. In the
-MS7h derived dataset 74.6 % of the episodes end parked at the desk-box retreat point, so the
-unmasked loss taught a still chunk there, while the next episode's head taught a leave from the
-same observation: V at step 30k parked there with open jaws in 28 % of its cycles (MS7h ledger,
-2026-10-07). This runs lerobot-train with ``PI05Policy.forward`` masked.
+The loss must skip the padded actions past the episode end (``action_is_pad``). LeRobot pads a
+chunk by repeating the episode's last action. In the MS7h derived dataset 74.6 % of the episodes
+end parked at the desk-box retreat point, so a loss over the padding taught a still chunk there,
+while the next episode's head taught a leave from the same observation: V at step 30k parked there
+with open jaws in 28 % of its cycles (MS7h ledger, 2026-10-07). LeRobot 0.7.1's own
+``PI05Policy.forward`` leaves the padding out (0.5.1's and 0.6.1's did not, and this file replaced
+their forward with a masked copy up to 9182122). ``test_train_pi05.py`` pins that, and
+``pi05_preflight.py`` checks that the first batch carries ``action_is_pad``.
 
 Run it like lerobot-train, from the pi venv: ``python train_pi05.py --policy.type=pi05 ...``.
-It refuses another lerobot version, because ``forward`` is a copy of 0.6.1's. ``--lora=R`` expands
-to the ``--peft.*`` flags of ``lora_flags(R)`` (spec section 6.3, B3).
+It refuses another lerobot version, because the module paths of ``SIGLIP_TARGETS`` and the masked
+loss are 0.7.1's. A bfloat16 policy trains under bf16 autocast (``engine_flags``). ``--lora=R``
+expands to the ``--peft.*`` flags of ``lora_flags(R)`` (spec section 6.3, B3).
 
-``--mix`` and ``--prompt_codes`` exit on 0.6.1: its ``EpisodeAwareSampler`` draws from
-``meta.episodes``, so ``Mixed`` never samples its extra roots. The code stays for reproducibility.
-
-``--mix=ROOT:SHARE`` (0.5.1 only), once a source (the MS7h DAgger round HD59 with one, MS7i Run A and Run B
+``--mix=ROOT:SHARE``, once a source (the MS7h DAgger round HD59 with one, MS7i Run A and Run B
 with two), trains on the corpus (``--dataset.root``) and each ROOT in one mix (``Mixed``): a draw
 is a frame of ROOT with probability SHARE and a corpus frame with 1 minus their sum, and the
-corpus's metadata, so its normalizer, serves every source. ``--prompt_codes`` (MS7i Run A) reads
-each source's ``meta/prompt_codes.npy``, one code a frame by its index, and gives each frame the
-task string ``prompt(code)`` of MS7i design rev1 5.2: TASK, the subtask phrase and the advantage
-sentence of its tag, which a tagged frame leaves out at the rate DROP. Without the flags nothing
-changes.
+corpus's metadata, so its normalizer, serves every source. ``whole_set`` gives the mix a sampler
+over all its indices, as lerobot's own draws from the corpus's episodes only. ``--prompt_codes``
+(MS7i Run A) reads each source's ``meta/prompt_codes.npy``, one code a frame by its index, and
+gives each frame the task string ``prompt(code)`` of MS7i design rev1 5.2: TASK, the subtask phrase
+and the advantage sentence of its tag, which a tagged frame leaves out at the rate DROP. Without
+the flags nothing changes.
 
 The MS7k stage 1 levers (spec section 6.2, ledger K11). Each one is off unless its flag is given.
 With none of them, main runs exactly as before (ledger K14).
@@ -42,13 +42,13 @@ With none of them, main runs exactly as before (ledger K14).
   v, out and MLP fc1, fc2, 27 layers, 162 modules) to the ``--lora`` targets. With
   ``--lora_from`` their LoRA keeps PEFT's init (B = 0), so the model at step 0 is still the
   save's. Under ``--policy.gradient_checkpointing=true`` lerobot checkpoints embed_image as one
-  block, and it sets the flag of the vision tower, which transformers 5.5.4 does not read: it
+  block, and for pi05 it sets the flag of the vision tower, which transformers does not read: it
   reads the flag of each SigLIP layer. So the backward pass of one camera would hold the
   activations of all 27 layers (about 16 GB at batch 32, an estimate). ``--siglip_lora`` thus
-  also checkpoints each SigLIP layer (``siglip_checkpointing``): the backward pass holds one
-  layer at a time, and SigLIP runs its forward three times a step, not two. The memory probe
-  decides if L2 fits.
-  The fallback of ledger K11 needs no code. In 0.6.1, x_t = t * noise + (1 - t) * actions, so
+  turns on LeRobot's ``PI05Pytorch.use_hf_vision_checkpointing_api``, which also checkpoints each
+  SigLIP layer: the backward pass holds one layer at a time, and SigLIP runs its forward three
+  times a step, not two. The memory probe decides if L2 fits.
+  The fallback of ledger K11 needs no code. x_t = t * noise + (1 - t) * actions, so
   t = 1 is pure noise and t = 0 is the data, and sampling runs Euler steps from t = 1 to t = 0.
   The time sampler draws t = Beta(alpha, beta) * 0.999 + 0.001, alpha 1.5 and beta 1.0 by
   default: mean 0.6, about 9 % of the draws under t = 0.2. Low noise is small t, so the fallback
@@ -78,7 +78,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-LEROBOT = "0.6.1"
+LEROBOT = "0.7.1"
 LORA_TARGETS = (
     r"model\.paligemma_with_expert\.(paligemma\.model\.language_model|gemma_expert\.model)"
     r"\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)"
@@ -95,7 +95,7 @@ DROP = 0.2  # MS7i design rev3 6.1: a tagged frame leaves its advantage sentence
 CODES = "meta/prompt_codes.npy"  # int8 a frame of a root, by its index: 3 * subtask + tag
 LEVERS = ("--lora_from", "--siglip_lora", "--close_weight", "--overhead_aug")
 SIGLIP_TARGETS = (
-    r"model\.paligemma_with_expert\.paligemma\.model\.vision_tower\.vision_model\.encoder"
+    r"model\.paligemma_with_expert\.paligemma\.model\.vision_tower\.encoder"
     r"\.layers\.\d+\.(self_attn\.(q|k|v|out)_proj|mlp\.fc(1|2))"
 )
 JAW_FULL_GAP = 2 * 0.0524125  # the full-open command of the continuous gripper (test pins it)
@@ -123,6 +123,16 @@ def lora_flags(rank: int, siglip: bool = False) -> list[str]:
         f"--peft.target_modules={targets}",
         f"--peft.full_training_modules={json.dumps(list(LORA_FULL))}",
     ]
+
+
+def engine_flags(argv: list[str]) -> list[str]:
+    """What keeps the training engine of the recipes in ``argv``: LeRobot 0.6.1 ran the forward
+    under autocast in the policy's dtype, and 0.7.1 does so only on
+    ``--accelerator.mixed_precision``. A resume reads it from its train_config.json."""
+    flag = "--accelerator.mixed_precision"
+    if "--policy.dtype=bfloat16" not in argv or any(a.startswith(flag) for a in argv):
+        return []
+    return [f"{flag}=bf16"]
 
 
 def load_lora(model, adapter_dir, new: str | None = None) -> None:
@@ -167,19 +177,6 @@ def continued(wrap, adapter_dir, new: str | None):
         return model
 
     return wrap_with_peft
-
-
-def siglip_checkpointing(enable):
-    """``PI05Pytorch.gradient_checkpointing_enable`` (``enable``) that also checkpoints each
-    SigLIP layer (L2). The checkpoint is not reentrant: the layer input does not require grad,
-    so a reentrant checkpoint would give the SigLIP LoRA no gradient."""
-
-    def gradient_checkpointing_enable(self):
-        enable(self)
-        tower = self.paligemma_with_expert.paligemma.model.vision_tower
-        tower.gradient_checkpointing_enable({"use_reentrant": False})
-
-    return gradient_checkpointing_enable
 
 
 def close_weights(gap, episode, fps: float, weight: float, before_s: float, after_s: float):
@@ -329,33 +326,6 @@ def lever_values(levers: dict, flag: str, test) -> tuple | None:
     return values
 
 
-def masked_means(losses: torch.Tensor, is_pad: torch.Tensor) -> tuple:
-    """(mean, (B,) per-sample means, (D,) per-dim means) of the (B, T, D) ``losses`` over the
-    actions that are not padding ((B, T) ``is_pad``)."""
-    keep = (~is_pad).unsqueeze(-1).to(losses.dtype)
-    kept = losses * keep
-    dims = losses.shape[-1]
-    per_sample = kept.sum((1, 2)) / (keep.sum((1, 2)) * dims).clamp_min(1)
-    per_dim = kept.sum((0, 1)) / keep.sum().clamp_min(1)
-    return kept.sum() / (keep.sum() * dims).clamp_min(1), per_sample, per_dim
-
-
-def forward(self, batch: dict, reduction: str = "mean") -> tuple:
-    """``PI05Policy.forward`` of lerobot 0.6.1 with its loss reduced by ``masked_means``."""
-    from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS
-
-    images, img_masks = self._preprocess_images(batch)
-    tokens, masks = batch[OBS_LANGUAGE_TOKENS], batch[OBS_LANGUAGE_ATTENTION_MASK]
-    actions = self.prepare_action(batch)
-    noise = self.model.sample_noise(actions.shape, actions.device)  # noise, then time: 0.5.1's
-    time = self.model.sample_time(actions.shape[0], actions.device)  # RNG order
-    losses = self.model.forward(images, img_masks, tokens, masks, actions, noise, time)
-    losses = losses[:, :, : self.config.output_features[ACTION].shape[0]]
-    loss, per_sample, per_dim = masked_means(losses, batch["action_is_pad"])
-    loss_dict = {"loss_per_dim": per_dim.detach().cpu().numpy().tolist(), "loss": loss.item()}
-    return (per_sample, loss_dict) if reduction == "none" else (loss, loss_dict)
-
-
 class Mixed(torch.utils.data.Dataset):
     """The corpus, then for each (dataset, share) of ``extras`` a slot of indices for its frames:
     lerobot's shuffled sampler draws every index once an epoch, so a draw is that source's frame
@@ -382,6 +352,8 @@ class Mixed(torch.utils.data.Dataset):
         ]
         self.num_frames = len(self)
         self.num_episodes = sum(d.num_episodes for d in self.sources)
+        # what lerobot_train hands its sampler, which whole_set replaces
+        self.episodes = self.absolute_to_relative_idx = None
 
     def __len__(self) -> int:
         return sum(self.sizes)
@@ -398,10 +370,35 @@ class Mixed(torch.utils.data.Dataset):
         return item
 
 
+def whole_set(train_module, make) -> None:
+    """``train_module`` (lerobot_train) trains on the dataset ``make(cfg)`` builds and draws each
+    of its indices once an epoch. LeRobot's ``EpisodeAwareSampler`` draws the frames of the
+    episodes in ``meta``: for a mix the corpus's alone, and for a masked dataset the masked ones
+    too. Here it gets one episode that spans the dataset, so its seeded order and its resume at
+    an offset stay. train_masked uses it too."""
+    stock = train_module.EpisodeAwareSampler
+
+    def make_datasets(cfg):
+        if cfg.dataset.eval_split:
+            raise ValueError("--dataset.eval_split splits the corpus's episodes only: leave it 0")
+        dataset = make(cfg)
+
+        def sampler(*args, shuffle=False, seed=0, **kwargs):
+            return stock([0], [len(dataset)], shuffle=shuffle, seed=seed)
+
+        train_module.EpisodeAwareSampler = sampler
+        return dataset, None
+
+    train_module.make_train_eval_datasets = make_datasets
+
+
 def root_datasets(make, cfg, corpus, roots: list) -> list:
     """The datasets ``make`` (lerobot's ``make_dataset``) builds at ``roots``, ``cfg``'s own
-    root put back after; one with other features or fps than ``corpus`` is refused. train_masked
-    imports it too."""
+    root put back after; one with other features or fps than ``corpus`` is refused. LeRobot's own
+    comparison leaves out how the videos were encoded, which 0.7.1 records in the features and
+    0.5.1 did not. train_masked imports it too."""
+    from lerobot.datasets.feature_utils import features_equal_for_merge
+
     main_root, data = cfg.dataset.root, []
     try:
         for root in roots:
@@ -410,7 +407,10 @@ def root_datasets(make, cfg, corpus, roots: list) -> list:
     finally:
         cfg.dataset.root = main_root
     for root, d in zip(roots, data):
-        if d.meta.features != corpus.meta.features or d.fps != corpus.fps:
+        if (
+            not features_equal_for_merge(d.meta.features, corpus.meta.features)
+            or d.fps != corpus.fps
+        ):
             raise ValueError(f"the mix root {root} has other features or fps than the corpus")
     return data
 
@@ -469,13 +469,9 @@ def main(argv: list[str]) -> None:
 
     if lerobot.__version__ != LEROBOT:
         raise SystemExit(
-            f"train_pi05.py copies lerobot {LEROBOT}'s forward, found {lerobot.__version__}"
+            f"train_pi05.py is written for lerobot {LEROBOT}, found {lerobot.__version__}"
         )
-    if any(a.startswith(MIX_FLAG) or a == PROMPTS_FLAG for a in argv):
-        raise SystemExit(
-            f"{MIX_FLAG}/{PROMPTS_FLAG} are not supported on lerobot {LEROBOT}: its "
-            "EpisodeAwareSampler draws from meta.episodes, so Mixed never samples its extra roots"
-        )
+    mix, prompts, argv = split_mix(argv)
     levers, argv = split_levers(argv)
     close = lever_values(levers, "--close_weight", lambda w, b, a: w > 0 and b >= 0 and a >= 0)
     aug = lever_values(levers, "--overhead_aug", lambda p, s, r: 0 <= p <= 1 and min(s, r) >= 0)
@@ -488,6 +484,8 @@ def main(argv: list[str]) -> None:
         raise SystemExit("--lora_from starts a new run on the base: no --policy.use_peft, --resume")
     if close and any(a.startswith("--resume") for a in argv):
         raise SystemExit("--close_weight cannot resume: its sampler has no load_state_dict")
+    if close and mix:
+        raise SystemExit("--close_weight and --mix each set the sampler: give one of them")
     if levers:
         print(f"LEVERS {json.dumps(levers, sort_keys=True)}", flush=True)
     from lerobot.policies.pi05.modeling_pi05 import PI05Policy, PI05Pytorch
@@ -498,16 +496,20 @@ def main(argv: list[str]) -> None:
         for a in argv
         for x in (lora_flags(int(a[len(LORA_FLAG) :]), siglip) if a.startswith(LORA_FLAG) else [a])
     ]
-    PI05Policy.forward = forward if aug is None else overhead_aug(forward, *aug)
+    if aug:
+        PI05Policy.forward = overhead_aug(PI05Policy.forward, *aug)
     if lora_from:
         new = SIGLIP_TARGETS if siglip else None
         PI05Policy.wrap_with_peft = continued(PI05Policy.wrap_with_peft, lora_from, new)
     if siglip:
-        enable = PI05Pytorch.gradient_checkpointing_enable
-        PI05Pytorch.gradient_checkpointing_enable = siglip_checkpointing(enable)
+        PI05Pytorch.use_hf_vision_checkpointing_api = True
     if close:
         close_sampling(lerobot_train, *close)
-    sys.argv = [sys.argv[0], *argv]
+    if mix:
+        from lerobot.datasets.factory import make_dataset
+
+        whole_set(lerobot_train, mixed_maker(make_dataset, mix, prompts))
+    sys.argv = [sys.argv[0], *argv, *engine_flags(argv)]
     lerobot_train.main()
 
 
