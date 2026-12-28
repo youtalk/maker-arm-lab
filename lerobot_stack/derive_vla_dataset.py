@@ -144,7 +144,9 @@ def derive(src: Path, out: Path, fraction: Fraction = Fraction(1)) -> dict:
         actions.append(columns(table, "action"))
         offsets = pa.array(np.arange(0, (n + 1) * width, width, dtype=np.int32))
         flat = pa.array(state.ravel())
-        table = put(table, STATE, pa.ListArray.from_arrays(offsets, flat, table[STATE].type))
+        # A merged corpus holds list columns, a root straight from convert_to_lerobot.py holds
+        # fixed-size ones: the wider state is a list column in both.
+        table = put(table, STATE, pa.ListArray.from_arrays(offsets, flat))
         table = put(table, "episode_index", renumber[table["episode_index"].to_numpy()])
         table = put(table, "index", np.arange(done, done + n)).drop_columns([ENV])
         if labeled:

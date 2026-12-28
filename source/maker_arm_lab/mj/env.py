@@ -580,6 +580,7 @@ class MjLegoSortEnv:
             else types.SimpleNamespace(exported_successful_episode_count=0)
         )
         self._rng = random.Random(0)
+        self._camera_rng = random.Random("camera:0")  # --camera_spread's alone: scenes keep _rng
 
     # -- gym-ish surface ---------------------------------------------------------
 
@@ -591,6 +592,7 @@ class MjLegoSortEnv:
             np.random.seed(seed % 2**32)
             torch.manual_seed(seed)
             self._rng = random.Random(seed)
+            self._camera_rng = random.Random(f"camera:{seed}")
             self._np_rng = np.random.default_rng(seed % 2**32)
         ids = range(self.num_envs) if env_ids is None else [int(i) for i in env_ids.tolist()]
         for i in ids:
@@ -845,6 +847,7 @@ class MjLegoSortEnv:
 
         Under an MS7j overhead camera knob, the projection is through the episode's nominal
         overhead camera, not the moved one: a real rig stamps through the pose it believes.
+        Under ``native_view`` the rig knows the moved pose, so the moved camera projects.
         """
         if not self.cameras:
             return
@@ -858,7 +861,7 @@ class MjLegoSortEnv:
                 point = d.xpos[h.brick_bodies[t]]
             else:
                 continue
-            if self.stress.overhead_camera_on():
+            if self.stress.overhead_camera_on() and not self.stress.native_view:
                 pos, rot = scene.overhead_camera_pose(self.episode_draws[i], self.camera_back)
                 uv = camera_model.project(
                     camera_model.Pinhole.sim(cameras.OVERHEAD_FOV_DEG),
@@ -958,15 +961,17 @@ class MjLegoSortEnv:
         also draws each moved camera's warp back to its nominal view. The overhead warp maps
         the desk plane z = 0. The wrist warp undoes the offset rotation only, as the real wrist
         path corrects the rotation and not the position. ``Stress`` and
-        ``stress.offset_rotation`` give the frames of the offsets. Every reset writes the whole
-        pose, so nothing accumulates. With every camera knob off it changes nothing."""
+        ``stress.offset_rotation`` give the frames of the offsets. ``camera_spread`` adds this
+        episode's draw to them. Every reset writes the whole pose, so nothing accumulates. With
+        every camera knob off it changes nothing."""
         s = self.stress
         if not self.cameras:
             return
         m, draw, px = self.models[i], self.episode_draws[i], WARP_SOURCE_PX
         cams = []
+        spread = s.draw_spread(self._camera_rng)
         if s.overhead_camera_on():
-            o = s.overhead_offset or (0.0,) * 6
+            o = np.add(s.overhead_offset or (0.0,) * 6, spread[0])
             pos, rot = scene.overhead_camera_pose(draw, self.camera_back)
             moved = (np.add(pos, o[3:]), offset_rotation(rot, *o[:3]))
             fovy = cameras.OVERHEAD_FOV_DEG + s.overhead_fov_delta
@@ -977,8 +982,8 @@ class MjLegoSortEnv:
                 camera_model.Pose.from_pos_quat(pos, rot),
             )
             cams.append((self._cam_overhead, moved, fovy, h))
-        if s.wrist_offset or s.wrist_fov_delta:
-            o = s.wrist_offset or (0.0,) * 6
+        if s.wrist_camera_on():
+            o = np.add(s.wrist_offset or (0.0,) * 6, spread[1])
             rot = WRIST_CAM_ROT_IN_WRIST
             pos = np.add(WRIST_CAM_POS_IN_WRIST, draw["wrist_cam_dpos"])
             moved = (pos + camera_model.quat_matrix(rot) @ o[3:], offset_rotation(rot, *o[:3]))

@@ -1,9 +1,18 @@
 import argparse
+import random
 
 import numpy as np
 import pytest
 
-from maker_arm_lab.mj.stress import Stress, add_stress_arguments, degrade, stress_from_args
+from maker_arm_lab.mj.stress import (
+    SPREAD_DEG,
+    SPREAD_OVERHEAD_M,
+    SPREAD_WRIST_M,
+    Stress,
+    add_stress_arguments,
+    degrade,
+    stress_from_args,
+)
 
 
 def parse(flags):
@@ -65,6 +74,14 @@ def test_the_block_names_only_the_knobs_that_are_on():
             "--classifier",
             "c",
         ],
+        ["--native_view"],  # nothing moved
+        ["--native_view", "--warp_back", "--overhead_offset", "1,0,0,0,0,0"],
+        ["--camera_spread", "1", "--warp_back", "--overhead_offset", "1,0,0,0,0,0"],
+        ["--camera_spread=-1"],
+        ["--camera_spread", "nan"],
+        ["--camera_spread", "1", "--frame_jitter"],
+        ["--couple_overhead", "--perceived", "--overhead_offset", "0,0,0,0.01,0,0"]
+        + ["--camera_spread", "1"],
     ],
 )
 def test_bad_combinations_are_refused(flags):
@@ -98,6 +115,24 @@ def test_the_ms7k_knobs_are_recorded_only_when_on():
     uncoupled = stress_from_args(parse(flags))
     assert "couple_overhead" not in uncoupled.block()
     assert uncoupled.perceived_shift() == Stress().perceived_shift() == (0.0, 0.0, 0.0)
+
+
+def test_the_rig_view_knobs_are_recorded_only_when_on():
+    s = stress_from_args(parse(["--native_view", "--overhead_fov_delta=-18", "--camera_spread=2"]))
+    assert s.block() == {"overhead_fov_delta": -18.0, "native_view": True, "camera_spread": 2.0}
+    assert s.overhead_camera_on() and s.wrist_camera_on()
+    assert not Stress().overhead_camera_on() and not Stress().wrist_camera_on()
+
+
+def test_the_spread_scales_with_the_knob_and_draws_nothing_when_off():
+    rng = random.Random(0)
+    state = rng.getstate()
+    assert Stress().draw_spread(rng) == ((0.0,) * 6, (0.0,) * 6) and rng.getstate() == state
+    draws = [Stress(camera_spread=2.0).draw_spread(rng) for _ in range(500)]
+    for camera, shift in enumerate((SPREAD_OVERHEAD_M, SPREAD_WRIST_M)):
+        top = np.abs([d[camera] for d in draws]).max(axis=0)
+        half = 2.0 * np.array([SPREAD_DEG] * 3 + [shift] * 3)
+        assert (top <= half).all() and (top > 0.95 * half).all()
 
 
 def _textured():

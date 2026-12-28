@@ -1914,6 +1914,8 @@ STRESS_EXAMPLES = [
     ["--wrist_offset=-1,0,0,0,0,0.01", "--wrist_fov_delta", "2", "--warp_back", "--obs_delay", "3"],
     ["--sparse_gap", "0.05", "--tray", "--blur_sigma", "1.5", "--hard_light"],
     ["--track_lag_ms=33", "--overhead_offset=0,0,0,0.01,0,0", "--couple_overhead", "--perceived"],
+    ["--native_view", "--wrist_offset=0,0,180,0,0,0", "--overhead_fov_delta=-18"],
+    ["--camera_spread", "1.5"],
 ]
 
 
