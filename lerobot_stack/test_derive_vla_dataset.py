@@ -223,3 +223,17 @@ def test_a_labeled_root_moves_its_labels_into_the_prompt_codes(tmp_path, derived
     episodes = dv.read_tables(out / "meta/episodes").column_names
     assert not [c for c in episodes if c.startswith(("stats/label/", "stats/subtask/"))]
     assert not (derived / CODES).exists()  # an unlabeled root gets no sidecar
+
+
+def test_a_root_that_no_merge_wrote_derives_and_loads(tmp_path):
+    # convert_to_lerobot.py's own root holds fixed-size list columns (2026-12-28: the derive
+    # stopped on them).
+    from lerobot.datasets.lerobot_dataset import LeRobotDataset
+
+    src = host_root(tmp_path / "w1/dataset", [4, 3], np.random.default_rng(3))
+    out = tmp_path / "vla"
+    assert dv.derive(src, out)["frames"] == 7
+    ds = LeRobotDataset(REPO, root=out)
+    assert len(ds) == 7 and tuple(ds[6]["observation.state"].shape) == (23,)
+    want = np.stack(frames(src)["observation.state"])[6]
+    np.testing.assert_array_equal(ds[6]["observation.state"][:7].numpy(), want)

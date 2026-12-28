@@ -13,7 +13,13 @@ from maker_arm_lab.core.layout import sample_run_draw
 from maker_arm_lab.core.quat import quat_mul
 from maker_arm_lab.mj import scene
 from maker_arm_lab.mj.env import MjLegoSortEnv
-from maker_arm_lab.mj.stress import WARP_SOURCE_PX, Stress, offset_rotation
+from maker_arm_lab.mj.stress import (
+    SPREAD_OVERHEAD_M,
+    SPREAD_WRIST_M,
+    WARP_SOURCE_PX,
+    Stress,
+    offset_rotation,
+)
 from maker_arm_lab.real.camera_model import Pinhole, Pose, plane_homography, project, quat_matrix
 from maker_arm_lab.robots.frames import WRIST_CAM_POS_IN_WRIST, WRIST_CAM_ROT_IN_WRIST
 from test_mj_heap_env import PARTS, _can_render, _draw
@@ -276,3 +282,63 @@ def test_hard_light_does_not_compound_over_resets(episode_draws):
 def test_degrade_runs_before_the_marker_and_the_knobs_change_the_frame():
     base, shot = render_once(Stress()), render_once(Stress(exposure_stops=1.0, jpeg_quality=85))
     assert _mean_diff(base.overhead, shot.overhead) > 1.0
+
+
+@needs_gl
+def test_the_native_view_keeps_the_moved_frame_and_marks_the_part_where_it_is_seen():
+    over = (-27.8, 0.0, 0.0, 0.4879, 0.0, 0.2371)  # a tripod ahead of the arm, looking back
+    e = MjLegoSortEnv(
+        1,
+        _draw(),
+        parts=PARTS[:3],
+        cameras=True,
+        episode_length_s=1.0,
+        stress=Stress(overhead_offset=over, overhead_fov_delta=-18.0, native_view=True),
+    )
+    e.reset(seed=3)
+    m, d, c = e.models[0], e.datas[0], e._cam_overhead
+    assert e._warps == [{}] and e._warp_renderers == []
+    assert float(m.cam_fovy[c]) == cameras.OVERHEAD_FOV_DEG - 18.0
+    context = e.context_camera[0].copy()
+    point = d.xpos[e.handles.brick_bodies[1]].copy()
+    e.target_part[0] = 1
+    e.stamp_markers()
+    image = e.obs_buf["images"]["overhead_rgb"][0].numpy()
+    pos, rot = scene.overhead_camera_pose(e.episode_draws[0])
+    moved = Pose.from_pos_quat(np.add(pos, over[3:]), offset_rotation(rot, *over[:3]))
+    u, v = project(Pinhole.sim(cameras.OVERHEAD_FOV_DEG - 18.0), moved, point)
+    e.close()
+    assert tuple(image[round(v), round(u)]) == (255, 255, 255)
+    np.testing.assert_allclose(context[:3], pos, atol=1e-6)  # the context row stays nominal
+
+
+@needs_gl
+def test_the_spread_moves_both_cameras_each_episode_and_leaves_the_scene_alone():
+    def poses(spread):
+        e = MjLegoSortEnv(
+            2,
+            _draw(),
+            parts=PARTS[:3],
+            cameras=True,
+            episode_draws=True,
+            stress=Stress(wrist_offset=(0.0, 0.0, 180.0, 0.0, 0.0, 0.0), camera_spread=spread),
+        )
+        cams, scenes = [], []
+        for seed in (5, None):
+            e.reset(seed=seed)
+            for i in range(2):
+                m, ep = e.models[i], e.episode_draws[i]
+                pos = scene.overhead_camera_pose(ep)[0]
+                wrist = np.add(WRIST_CAM_POS_IN_WRIST, ep["wrist_cam_dpos"])
+                cams.append((m.cam_pos[e._cam_overhead] - pos, m.cam_pos[e._cam_wrist] - wrist))
+                scenes.append(e.datas[i].qpos.copy())
+        e.close()
+        return np.array(cams), np.array(scenes)
+
+    (still, base), (moved, same), (again, _) = poses(0.0), poses(2.0), poses(2.0)
+    np.testing.assert_allclose(still, 0.0, atol=1e-12)
+    assert np.array_equal(base, same) and np.array_equal(moved, again)
+    for camera, shift in enumerate((SPREAD_OVERHEAD_M, SPREAD_WRIST_M)):
+        far = np.abs(moved[:, camera])
+        assert 0.0 < far.min() and np.linalg.norm(far, axis=1).max() <= 2.0 * shift * math.sqrt(3)
+        assert len(np.unique(moved[:, camera], axis=0)) == 4  # a draw per env and per reset
