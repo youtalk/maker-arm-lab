@@ -80,7 +80,10 @@ def install(monkeypatch, delta, merged_delta):
 
     def load_base(path, config=None):
         assert (path, config) == (BASE, run_config)  # the run's config, not the base repo's
-        assert (config.dtype, config.device) == ("float32", "cpu")  # a float32 merge on --device
+        assert (config.dtype, config.device) == (
+            torch.float32,
+            "cpu",
+        )  # a float32 merge on --device
         return base
 
     configs = SimpleNamespace(
@@ -102,6 +105,8 @@ def adapter(tmp_path):
         (src / name).write_text("{}")
     (src / "policy_preprocessor_step_3_normalizer_processor.safetensors").write_bytes(b"s")
     (src / "adapter_model.safetensors").write_bytes(b"a")
+    (src / "tokenizer").mkdir()  # LeRobot 0.7 saves it, and policy_preprocessor.json names it
+    (src / "tokenizer/tokenizer.json").write_text("{}")
     return src
 
 
@@ -121,7 +126,9 @@ def test_merge_copies_the_serving_files_and_clears_use_peft(tmp_path, monkeypatc
         "policy_postprocessor.json",
         "policy_preprocessor_step_3_normalizer_processor.safetensors",
         "action_space.json",
+        "tokenizer",
     }
+    assert (out / "tokenizer/tokenizer.json").exists()
     assert json.loads((out / "action_space.json").read_text()) == {"action_space": "absolute"}
 
 

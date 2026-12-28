@@ -1,6 +1,6 @@
 """Derive the pi0.5 dataset from an ACT corpus (MS7h design 7.1).
 
-LeRobot 0.5.1's ``pi05`` reads the images and ``observation.state`` only, so the 16-wide context
+LeRobot's ``pi05`` reads the images and ``observation.state`` only, so the 16-wide context
 moves into the state: the derived ``observation.state`` is the 7 state values and then the 16
 ``observation.environment_state`` values, the camera roll wrapped as the ACT context fix serves it
 (``policy_server.wrap_context_roll``, MS7g D12), and ``observation.environment_state`` leaves the

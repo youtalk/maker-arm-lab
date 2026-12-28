@@ -10,12 +10,10 @@ parser, writes lerobot's checkpoint layout and log lines, and fakes the prefligh
 (FAKE_PREFLIGHT). A PEFT run saves an adapter whose config names the base as lerobot's does: a new
 wrap names --policy.pretrained_path, and a resume loads the base that the checkpoint's adapter
 config names, so the stand-in fails when that base is missing. A LoRA argv goes through
-train_pi05.main first, so its lever checks and its --lora expansion run. The LoRA runs need
-lerobot 0.6.1 (0.5.1 has no --peft.lora_alpha), so they skip in the 0.5.1 venv.
+train_pi05.main first, so its lever checks and its --lora expansion run.
 """
 
 import hashlib
-import importlib.metadata
 import json
 import os
 import shutil
@@ -30,7 +28,7 @@ import pytest
 
 import pi05_preflight
 from pi05_preflight import PreflightError, install, patch_max_length, stats_sha
-from train_pi05 import LORA_FULL, LORA_TARGETS, SIGLIP_TARGETS
+from train_pi05 import LEROBOT, LORA_FULL, LORA_TARGETS, SIGLIP_TARGETS
 
 HERE = Path(__file__).resolve().parent
 FULL = "All keys loaded successfully!"
@@ -120,7 +118,7 @@ def _preflight_rig(tasks=("a task",), **bad):
             return cls()
 
         def forward(self, batch, reduction="mean"):
-            return "stock"
+            return "loss"
 
     pre = SimpleNamespace(
         steps=[NormalizerProcessorStep(norm), TokenizerProcessorStep(bad.get("tokens", 128))]
@@ -128,8 +126,6 @@ def _preflight_rig(tasks=("a task",), **bad):
     post = SimpleNamespace(steps=[UnnormalizerProcessorStep(unnorm)])
     module = SimpleNamespace(make_pre_post_processors=lambda *a, **k: (pre, post))
     install(module, Policy, flat, 128, list(tasks))
-    if "stock" not in bad:  # train_pi05.py swaps the forward before lerobot builds anything
-        Policy.forward = lambda self, batch, reduction="mean": "masked"
     import torch
 
     batch = {"action": torch.zeros(4, 50, 7)}
@@ -144,8 +140,8 @@ def _train_once(policy_cls, module, batch):
     return policy_cls.forward(policy, batch)
 
 
-def test_a_full_load_with_the_corpus_stats_reaches_the_masked_forward(capsys):
-    assert _train_once(*_preflight_rig()) == "masked"
+def test_a_full_load_with_the_corpus_stats_reaches_the_forward(capsys):
+    assert _train_once(*_preflight_rig()) == "loss"
     out = capsys.readouterr().out
     assert FULL in out and "PREFLIGHT_OK full_load=1" in out and "max_length=128" in out
     assert "action_is_pad=(4, 50) pad_share=0.0000" in out
@@ -155,7 +151,7 @@ def test_a_full_load_with_the_corpus_stats_reaches_the_masked_forward(capsys):
 
 def test_the_longest_prompt_must_stay_under_the_padded_length(capsys):
     fits = ("a", " ".join(["w"] * 98))  # 29 - 2 + 98 = 125 tokens
-    assert _train_once(*_preflight_rig(tasks=fits)) == "masked"
+    assert _train_once(*_preflight_rig(tasks=fits)) == "loss"
     assert "longest=125 " in capsys.readouterr().out
     with pytest.raises(PreflightError, match="the longest prompt takes 128 of 128 tokens"):
         _train_once(*_preflight_rig(tasks=("a", " ".join(["w"] * 101))))
@@ -189,7 +185,6 @@ def test_the_preflight_reads_run_a_s_prompts_with_the_codes_flag(monkeypatch):
         ({"stats": 1}, "normalizer stats sha"),
         ({"unstats": 1}, "unnormalizer stats sha"),
         ({"tokens": 200}, "the tokenizer pads to 200, want 128"),
-        ({"stock": 1}, "stock forward"),
         ({"nopad": 1}, "action_is_pad None at the forward"),
     ],
 )
@@ -260,7 +255,6 @@ def rig(tmp_path):
         d.mkdir(parents=True)
     for name in ("colab_train_pi05.sh", "pi05_preflight.py", "train_pi05.py"):
         shutil.copy(HERE / name, drive / name)
-    _helper(drive, "0.5.1")  # the modes without LORA run a53379c's train_pi05.py
     (meta / "info.json").write_text("{}")
     (meta / "stats.json").write_text(json.dumps(STATS))
     (meta / "action_space.json").write_text('{"action_space": "absolute", "gripper": "continuous"}')
@@ -303,14 +297,6 @@ def rig(tmp_path):
         start=start,
         fake=tmp_path / "fake",
         env=env,
-    )
-
-
-def _helper(drive: Path, version: str) -> None:
-    """train_pi05.py on the Drive as the script checks it: its version line."""
-    text = (HERE / "train_pi05.py").read_text()
-    (drive / "train_pi05.py").write_text(
-        text.replace('LEROBOT = "0.6.1"', f'LEROBOT = "{version}"')
     )
 
 
@@ -433,7 +419,9 @@ def test_a_fresh_run_passes_every_recipe_flag_and_keeps_one_checkpoint(rig):
         "decay": 301,
         "peak_lr": 2.5e-5,
         "decay_lr": 2.5e-6,
-        "dtype": "bfloat16",
+        "dtype": "torch.bfloat16",
+        "autocast": "bf16",
+        "trackio": False,
         "gradient_checkpointing": True,
         "train_expert_only": False,
         "chunk_size": 50,
@@ -442,7 +430,7 @@ def test_a_fresh_run_passes_every_recipe_flag_and_keeps_one_checkpoint(rig):
         "max_length": 128,
         "batch_size": 32,
         "seed": 1000,
-        "use_peft": False,
+        "saved_adapter": False,
         "peft": None,
     }
     assert {k: call[k] for k in want} == want
@@ -469,6 +457,7 @@ def test_a_resumed_session_trains_toward_the_run_s_steps(rig):
     assert second["output_dir"] == str(rig.out) and second["max_length"] == 128
     assert second["dataset_root"] == str(rig.path / "content" / "dataset")
     assert second["warmup"] == first["warmup"] == 10 and second["decay"] == 300
+    assert second["autocast"] == first["autocast"] == "bf16"  # from its train_config.json
     assert _held(rig) == ["000300", "last.txt"]
     assert not (rig.run / "000300" / "training_state").exists()
 
@@ -798,18 +787,14 @@ TOKENIZER_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json")
 TORCH = "torch==2.11.0+cu126 torchvision==0.26.0+cu126"
 STACK = [
     f"install -q {TORCH} --index-url https://download.pytorch.org/whl/cu126",
-    "install -q lerobot[pi,peft,training]==0.6.1 transformers==5.5.4 peft==0.21.2",
-    "uninstall -q -y torchao",  # the image's torchao 0.10.0 breaks peft 0.21.2's LoRA layers
+    "install -q lerobot[pi,peft,training]==0.7.1 transformers==5.22.2 peft==0.22.0",
+    "uninstall -q -y torchao",  # the image's torchao 0.10.0, older than peft supports
 ]
-needs_061 = pytest.mark.skipif(
-    importlib.metadata.version("lerobot") != "0.6.1", reason="the LoRA flags parse on 0.6.1"
-)
 
 
 def _lora(rig, rank: int = 128) -> dict:
-    """B3's 030000 as the LoRA mode reads it from the Drive, the tokenizer folder, and the 0.6.1
-    train_pi05.py next to the script: the env of a run with no HF token."""
-    _helper(rig.drive, "0.6.1")
+    """B3's 030000 as the LoRA mode reads it from the Drive, and the tokenizer folder: the env
+    of a run with no HF token."""
     adapter = rig.drive / "k" / "b3_030000"
     adapter.mkdir(parents=True)
     config = {"base_model_name_or_path": B3_BASE, "r": rank, "lora_alpha": rank}
@@ -833,7 +818,6 @@ def _base(path: Path) -> str:
     return json.loads((path / "adapter_config.json").read_text())["base_model_name_or_path"]
 
 
-@needs_061
 def test_a_lora_smoke_continues_the_adapter_offline_on_the_pinned_stack(rig):
     # the operator's layout: the corpus of another Drive folder, read in place
     corpus = rig.path / "content" / "drive" / "MyDrive" / "ms7h_old" / "dataset"
@@ -867,14 +851,16 @@ def test_a_lora_smoke_continues_the_adapter_offline_on_the_pinned_stack(rig):
         "decay": 200,
         "peak_lr": 5e-5,
         "decay_lr": 1e-5,
-        "dtype": "bfloat16",
+        "dtype": "torch.bfloat16",
+        "autocast": "bf16",
+        "trackio": False,
         "gradient_checkpointing": True,
         "train_expert_only": False,
         "tokenizer_max_length": 128,
         "max_length": 128,
         "batch_size": 32,
         "seed": 1001,
-        "use_peft": False,  # a new wrap, as Machine A probes start
+        "saved_adapter": False,  # a new wrap, as Machine A probes start
         "peft": [128, 128],
         "targets": [LORA_TARGETS],
         "full": list(LORA_FULL),
@@ -893,11 +879,11 @@ def test_a_lora_smoke_continues_the_adapter_offline_on_the_pinned_stack(rig):
     assert save == scratch / "pi05_smoke" / "checkpoints" / "000200"
     sums = (save / "SHA256SUMS").read_text()
     assert "pretrained_model/adapter_model.safetensors" in sums and "training_state" not in sums
+    assert "pretrained_model/tokenizer/tokenizer.json" in sums
     subprocess.run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=save, check=True)
     assert not (rig.drive / "action_space.json").exists()
 
 
-@needs_061
 def test_a_lora_run_keeps_summed_saves_and_resumes_only_with_its_recipe(rig):
     extra = "--siglip_lora  --overhead_aug=0.5,0.06,3"
     env = _lora(rig) | {"STEPS": 600, "SAVE_FREQ": 100, "KEEP_EVERY": 200, "TRAIN_EXTRA": extra}
@@ -923,7 +909,9 @@ def test_a_lora_run_keeps_summed_saves_and_resumes_only_with_its_recipe(rig):
         *extra.split(),
     ]
     assert not any(a.startswith(("--policy.use_peft", "--resume")) for a in first["argv"])
-    assert first["pretrained_path"] == str(content / "pi05_base") and first["use_peft"] is False
+    assert (
+        first["pretrained_path"] == str(content / "pi05_base") and first["saved_adapter"] is False
+    )
     # a resume: lerobot's own PEFT load, from the base that the re-pointed adapter config names,
     # with --lora (for --siglip_lora) and the levers again, and no --lora_from
     out = scratch / "pi05_checkpoints_ab"
@@ -937,7 +925,7 @@ def test_a_lora_run_keeps_summed_saves_and_resumes_only_with_its_recipe(rig):
     ]
     base = str(scratch / "pi05_base")
     assert second["resume"] is True and second["start"] == 300
-    assert second["use_peft"] is True and second["base"] == base
+    assert second["saved_adapter"] is True and second["base"] == base
     for call in (first, second):
         assert (call["steps"], call["warmup"], call["decay"]) == (600, 200, 600)
         assert (call["peak_lr"], call["decay_lr"], call["seed"]) == (5e-5, 1e-5, 1001)
@@ -952,7 +940,6 @@ def test_a_lora_run_keeps_summed_saves_and_resumes_only_with_its_recipe(rig):
     assert _held(rig) == ["000600", "keep", "last.txt", "lora.txt"]
 
 
-@needs_061
 def test_an_l1_run_never_resumes(rig):
     env = {**_lora(rig), "TRAIN_EXTRA": "--close_weight=3,2,1"}
     r = _run(rig, **env, FAKE_DIE_AT=250)
@@ -963,7 +950,6 @@ def test_an_l1_run_never_resumes(rig):
     assert len(_calls(rig)) == 1
 
 
-@needs_061
 def test_a_lora_continuation_that_reads_like_a_fresh_lora_stops_at_step_200(rig):
     # B3 from pi05_base read 0.094 to 0.100 where its summed lr meets this warmup's
     r = _run(rig, **{**_lora(rig), "STEPS": 600, "FAKE_LOSS": "0.095"})
@@ -971,7 +957,6 @@ def test_a_lora_continuation_that_reads_like_a_fresh_lora_stops_at_step_200(rig)
     assert not (rig.out / "checkpoints" / "000600").exists()
 
 
-@needs_061
 def test_a_lora_run_takes_its_schedule_from_the_env(rig):
     env = {"PEAK_LR": "4e-5", "WARMUP": 100, "DECAY_STEPS": 250, "DECAY_LR": "2e-5"}
     r = _run(rig, **{**_lora(rig), **env})
@@ -986,7 +971,7 @@ def test_a_lora_run_takes_its_schedule_from_the_env(rig):
     [
         ([], {"LORA": "r8"}, "LORA=r8 is not a LoRA rank"),
         (["--expert_only"], {}, "--expert_only: the LoRA recipe trains the VLM's LoRA too"),
-        ([], {"DAGGER": "/nowhere"}, "LORA: MIX and DAGGER need lerobot 0.5.1"),
+        ([], {"DAGGER": "/nowhere"}, "LORA: MIX and DAGGER set a recipe of their own"),
         ([], {"LORA": 64}, "START is a rank 128 adapter, not LORA=64"),
         ([], {"START": BASE}, "LORA: no adapter_model.safetensors in START lerobot/pi05_base"),
         (
@@ -1010,18 +995,15 @@ def test_a_lora_run_takes_its_schedule_from_the_env(rig):
             {"STEPS": 600, "KEEP_EVERY": 200, "FAKE_DF_KB": 61_000_000},  # 62.5 GB: 60 + 3 x 1
             "Drive has 62 GB free, a run that keeps 3 more copies needs 63",
         ),
-        ([], {"HELPER": "0.5.1"}, "train_pi05.py is not for lerobot 0.6.1"),
-        (
-            [],
-            {"LORA": None, "START": "checkpoints/030000/pretrained_model"},
-            "train_pi05.py is not for lerobot 0.5.1 (without LORA: git show a53379c:",
-        ),
+        ([], {"HELPER": "0.6.1"}, "train_pi05.py is not for lerobot 0.7.1"),
     ],
 )
 def test_each_lora_stop_prints_one_fail_token_before_any_copy(rig, args, env, why):
     lora = _lora(rig)
     if helper := env.pop("HELPER", None):
-        _helper(rig.drive, helper)
+        text = (rig.drive / "train_pi05.py").read_text()
+        text = text.replace(f'LEROBOT = "{LEROBOT}"', f'LEROBOT = "{helper}"')
+        (rig.drive / "train_pi05.py").write_text(text)
     r = _run(rig, *args, **{**lora, "FAKE_NO_STACK": 1, **env})
     assert (
         r.rc == 1
@@ -1044,6 +1026,8 @@ def _save(cfg, step: int, model_dir: Path, adapter: dict | None) -> None:
     (step_dir / "training_state").mkdir()
     cfg.save_pretrained(step_dir / "pretrained_model")
     shutil.copy(model_dir / "policy_preprocessor.json", step_dir / "pretrained_model")
+    (step_dir / "pretrained_model" / "tokenizer").mkdir()  # as LeRobot 0.7 saves it
+    (step_dir / "pretrained_model" / "tokenizer" / "tokenizer.json").write_text("{}")
     if adapter is not None:  # peft saves the adapter and its config, base name included
         (step_dir / "pretrained_model" / "adapter_config.json").write_text(json.dumps(adapter))
         (step_dir / "pretrained_model" / "adapter_model.safetensors").write_bytes(b"%d" % step)
@@ -1057,25 +1041,23 @@ def _save(cfg, step: int, model_dir: Path, adapter: dict | None) -> None:
 
 
 def standin(args: list[str]) -> int:
-    """train_pi05.py on ``args``: a LoRA argv goes through its main, with lerobot_train.main
-    swapped for ``trainer``. The mix modes' argv (0.5.1) goes to ``trainer`` directly."""
-    import train_pi05
-
-    if not any(a.startswith(train_pi05.LORA_FLAG) for a in args):
-        return trainer(args, args)
+    """train_pi05.py on ``args``: its main, with lerobot_train.main swapped for ``trainer``."""
     from lerobot.scripts import lerobot_train
 
+    import train_pi05
+
     codes = []
-    lerobot_train.main = lambda: codes.append(trainer(sys.argv[1:], args))
+    lerobot_train.main = lambda: codes.append(trainer(args))
     train_pi05.main(args)
     return codes[0]
 
 
-def trainer(argv: list[str], args: list[str]) -> int:
-    """lerobot-train on ``argv`` (``args`` as the script passed them)."""
+def trainer(args: list[str]) -> int:
+    """lerobot-train on sys.argv, which train_pi05.main made of the script's ``args``."""
     import lerobot.policies  # noqa: F401 -- registers the pi05 config
     from lerobot.configs import parser
     from lerobot.configs.train import TrainPipelineConfig
+    from lerobot.policies.factory import has_peft_adapter_config
 
     from train_pi05 import split_mix
 
@@ -1083,20 +1065,19 @@ def trainer(argv: list[str], args: list[str]) -> int:
         cfg.validate()
         return cfg
 
-    mix, prompts, rest = split_mix(argv)
-    sys.argv = ["lerobot-train", *rest]
+    mix, prompts, _ = split_mix(args)
     cfg = parser.wrap()(parse)()
-    model_dir = Path(cfg.policy.pretrained_path)
-    use_peft, adapter, base = cfg.policy.use_peft, None, None
-    if use_peft:  # make_policy loads the base that the adapter config names, then the adapter
+    model_dir = cfg.checkpoint_path / "pretrained_model" if cfg.resume else None
+    model_dir = model_dir or Path(cfg.policy.pretrained_path)
+    saved, adapter, base = cfg.policy.use_peft and has_peft_adapter_config(model_dir), None, None
+    if saved:  # make_policy loads the base that the adapter config names, then the adapter
         adapter = json.loads((model_dir / "adapter_config.json").read_text())
         base = adapter["base_model_name_or_path"]
         if not (Path(base) / "model.safetensors").is_file():
             print(f"no model.safetensors in the base {base}", flush=True)
             return 1
-    elif cfg.peft is not None:  # wrap_with_peft names the base and sets use_peft in the config
+    elif cfg.peft is not None:  # wrap_with_peft names the base
         adapter = {"base_model_name_or_path": str(model_dir), "r": cfg.peft.r}
-        cfg.policy.use_peft = True
     tokens = _max_length(model_dir)
     mode = os.environ.get("FAKE_PREFLIGHT", "ok")
     if mode == "fail":
@@ -1119,7 +1100,9 @@ def trainer(argv: list[str], args: list[str]) -> int:
         "decay": cfg.scheduler.num_decay_steps,
         "peak_lr": cfg.scheduler.peak_lr,
         "decay_lr": cfg.scheduler.decay_lr,
-        "dtype": cfg.policy.dtype,
+        "dtype": str(cfg.policy.dtype),
+        "autocast": cfg.accelerator.mixed_precision,
+        "trackio": cfg.trackio.enable,
         "gradient_checkpointing": cfg.policy.gradient_checkpointing,
         "train_expert_only": cfg.policy.train_expert_only,
         "chunk_size": cfg.policy.chunk_size,
@@ -1134,7 +1117,7 @@ def trainer(argv: list[str], args: list[str]) -> int:
         "preflight_max_length": os.environ["PREFLIGHT_MAX_LENGTH"],
         "mix": [[root, share] for root, share in mix],
         "prompt_codes": prompts,
-        "use_peft": use_peft,
+        "saved_adapter": saved,
         "peft": None if cfg.peft is None else [cfg.peft.r, cfg.peft.lora_alpha],
         "targets": None if cfg.peft is None else [cfg.peft.target_modules],
         "full": None if cfg.peft is None else cfg.peft.full_training_modules,
@@ -1152,7 +1135,8 @@ def trainer(argv: list[str], args: list[str]) -> int:
         if step % cfg.log_freq == 0:
             print(
                 f"INFO 2026-10-08 00:00:00 ot_train.py:451 step:{step} smpl:1K ep:1 epch:0.00"
-                f" loss:{loss} grdn:0.200 lr:2.5e-05 updt_s:3.800 data_s:0.050",
+                f" loss:{loss} grdn:0.200 lr:2.5e-05 data_s:0.050"
+                " prep_s:0.010 updt_s:3.790 step_s:3.850 smp/s:8 mem_gb:22.10",
                 flush=True,
             )
         if step % cfg.save_freq == 0 or step == cfg.steps:
