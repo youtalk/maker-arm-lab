@@ -4,7 +4,16 @@ one real episode.
 ``RealEnv`` under the unchanged heap loop with ``perceived``, every loop rule of policy S (MS7j)
 minus the image classifier (``SERVED_SWITCHES``, ``SERVED_RIG`` and ``SERVED_ORACLE``) and the
 knob scales at ``all=0``, because the noise is the rig's own. The policy server (lerobot_stack)
-and the perception worker run on this host; the arm runs ``Tracking`` in the SDK's loop.
+and the perception worker run on this host.
+
+The arm runs behind the serve daemon of maker-arm-rs, which holds the CAN bus, the arm's calibrated
+profile (joint signs, zeros, limits, caps) and the tracking controller. This client opens no bus: it
+streams targets to the daemon (``real.arm.DaemonArm``). ``--model`` is the file that the daemon got
+as ``--dynamics``; the loop reads the contact force as the motor torque that this model does not
+explain. The client refuses an arm that stands far from the pose where every demonstration began
+(``check_start_pose``), or whose motors are warm, before it sends a target. ``--arm sim`` runs the
+SDK's simulator in this process instead, with no daemon.
+
 ``--policy`` names what the server serves (``POLICIES``), and the client refuses a server with
 other settings before it connects the arm:
 
@@ -21,21 +30,22 @@ The loop asks the worker for the calls ``parts``, ``boxes``, ``marker``, ``wrist
 that lacks one of the others before it connects the arm.
 
     source /opt/ros/jazzy/setup.zsh
-    uv run python scripts/real_eval_heap.py --rig ~/data/maker-arm-ms5/rig.json \\
+    uv run python scripts/real_eval_heap.py --rig ~/data/maker-arm-ms5/rig.json --model MODEL \\
         --sheet ~/data/maker-arm-ms5/sheets/e000.json --heap_k 10 --dilation 0.5 \\
         --run_seed 20265100 --out ~/data/maker-arm-ms5/reads/e000.json
 
 It prints exactly one ``EVAL_OK`` or ``EVAL_FAIL`` line on every exit path and exits through
-``os._exit``. A failure (a watchdog, Ctrl-C, an exception) holds the arm first. With the token
-printed, the motors are disabled only on the operator's typed ``RELEASE`` or end of input
-(``--release prompt``, the default) or at once (``--release now``, for the SDK simulator and
-tests): a release makes the arm go limp. After a finished episode the ``Tracking`` plan holds
-the last pose until the release. The payload's truth metrics are blind (``RealEnv``): the
+``os._exit``. A failure (a watchdog, Ctrl-C, an exception) holds the arm first, and after a finished
+episode the arm holds the last pose. The daemon keeps holding it when this client is gone, so the
+operator releases it with ``maker-arm-cli release``, which the client prints. On the SDK's simulator
+the motors are disabled on the operator's typed ``RELEASE`` or end of input (``--release prompt``,
+the default) or at once (``--release now``). The payload's truth metrics are blind (``RealEnv``): the
 operator's box count grades the episode, and the payload says ``real.graded: false``.
 """
 
 import argparse
 import gc
+import hashlib
 import json
 import os
 import random
@@ -152,6 +162,10 @@ OVERHEAD_OFF_MAX_M = 0.06
 """How far from the learned place the overhead camera may stand for ``pi05_rig``, per axis. The
 reads at ``--camera_spread 3`` moved it by up to this. The warp corrects the turn and the desk
 plane, so what is left is the parallax of what stands over the desk."""
+START_OFF_MAX_RAD = 0.35  # INITIAL: the arm's own J4 stops 0.16 rad short of the start pose
+"""How far each joint may stand from the pose where every demonstration began
+(``robots.frames.HOME_JOINT_POS``). From the folded rest the policy has seen nothing, and its first
+targets are far away."""
 OVERHEAD_COVERAGE_MIN = 0.99
 """The least share of the ``pi05_rig`` view that the camera's frame must cover. The rest is black,
 which the policy never saw."""
@@ -177,7 +191,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run_seed", type=int, default=0)
     parser.add_argument("--layout_seed", type=int, default=0)
     parser.add_argument(
-        "--arm", default="", help="'sim' for the SDK simulator; default the rig's CAN interface"
+        "--arm",
+        default="",
+        help="the interface of the serve daemon, default the rig's; 'sim' runs the SDK's "
+        "simulator in this process, with no daemon",
+    )
+    parser.add_argument("--socket", default="", help="the daemon's socket; default its interface's")
+    parser.add_argument(
+        "--model", default="", help="the daemon's --dynamics file; needed unless --arm sim"
     )
     parser.add_argument("--server", default="tcp://127.0.0.1:5555")
     parser.add_argument("--worker", default="tcp://127.0.0.1:5600")
@@ -188,7 +209,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--namespace", default="/conduit")
     parser.add_argument("--max_wall_minutes", type=float, default=None)
-    parser.add_argument("--release", choices=("prompt", "now"), default="prompt")
+    parser.add_argument(
+        "--release",
+        choices=("prompt", "now"),
+        default="prompt",
+        help="with --arm sim: when to disable the motors. The daemon's arm stays held",
+    )
     parser.add_argument("--out", default="")
     return parser
 
@@ -279,6 +305,71 @@ def check_desk(rig) -> None:
         )
 
 
+def check_jaw(args, config) -> None:
+    """A daemon's arm needs the rig's ``jaw_open``. With the URDF's travel in its place the arm
+    never reads as open enough, and the loop waits in vain after each release."""
+    from maker_arm_lab.robots.frames import GRIPPER_OPEN_POS
+
+    if args.arm != "sim" and not 0.0 < (config.jaw_open or 0.0) <= GRIPPER_OPEN_POS:
+        raise EvalFailure(
+            "jaw_open",
+            f"jaw_open is {config.jaw_open} m in the rig JSON; measure one jaw's position with the "
+            f"jaws fully open (maker-arm-cli status), over 0 and up to {GRIPPER_OPEN_POS} m",
+        )
+
+
+def load_model(args):
+    """The arm's dynamics for the contact force: the daemon's own file, or the URDF's on the SDK's
+    simulator. The URDF's masses are not the real arm's, so a daemon needs ``--model``."""
+    from maker_arm_lab.core import dynamics_model as dm
+
+    if args.arm == "sim":
+        return dm.dynamics(dm.urdf_bodies())
+    if not args.model:
+        raise EvalFailure("model", "give --model, the file that the daemon runs with --dynamics")
+    try:
+        return dm.from_model(Path(args.model).expanduser())
+    except (OSError, ValueError) as err:
+        raise EvalFailure("model", str(err)) from err
+
+
+def connect_arm(args, config, dynamics):
+    """The daemon's arm, or the SDK's simulator with ``--arm sim``. It commands nothing yet."""
+    from maker_arm_lab.real.arm import DaemonArm, SdkArm
+
+    if args.arm == "sim":
+        return SdkArm.connect("sim", dynamics, params=config.tracking_params)
+    socket = str(Path(args.socket).expanduser()) if args.socket else None
+    try:
+        return DaemonArm.connect(args.arm or config.can_interface, socket)
+    except RuntimeError as err:
+        raise EvalFailure("daemon", str(err)) from err
+
+
+def check_start_pose(q) -> None:
+    """Refuse an arm that does not stand about where every demonstration began."""
+    from maker_arm_lab.robots.frames import ARM_JOINT_NAMES, HOME_JOINT_POS
+
+    off = {n: float(v) - HOME_JOINT_POS[n] for n, v in zip(ARM_JOINT_NAMES, q)}
+    far = {n: round(v, 3) for n, v in off.items() if not abs(v) <= START_OFF_MAX_RAD}
+    if far:
+        raise EvalFailure(
+            "start_pose",
+            f"these joints are over {START_OFF_MAX_RAD} rad from the start pose: {far}; walk the "
+            "arm there first (README, the start pose)",
+        )
+
+
+def start_arm(arm) -> None:
+    """Take the arm. The simulator's starts at its own zero pose and is not checked."""
+    if arm.release_command is not None:
+        check_start_pose(arm.read().q)
+    try:
+        arm.start()
+    except RuntimeError as err:
+        raise EvalFailure("daemon" if arm.release_command else "arm", str(err)) from err
+
+
 def loop_switches(args) -> dict:
     """The policy's switches, less the ones of the calls that the loop runs without."""
     return POLICIES[args.policy].switches | {CALL_SWITCHES[name]: False for name in args.without}
@@ -298,13 +389,11 @@ def check_worker_calls(serves, without) -> None:
 def build_world(args, world: dict) -> None:
     """Fill ``world`` step by step, so that a failure halfway still finds the arm to hold."""
     import policy_client
-    from maker_arm_lab.core import dynamics_model as dm
     from maker_arm_lab.core import oracle
     from maker_arm_lab.core.heap_oracle import HeapOracle
     from maker_arm_lab.core.layout import sample_run_draw
     from maker_arm_lab.core.loop import cycle_budget, episode_length_s
     from maker_arm_lab.real import camera_model
-    from maker_arm_lab.real.arm import SdkArm
     from maker_arm_lab.real.env import RealEnv
     from maker_arm_lab.real.pacing import TimedPolicy
     from maker_arm_lab.real.perceive import RealPerception, WorkerClient
@@ -314,6 +403,8 @@ def build_world(args, world: dict) -> None:
     served = POLICIES[args.policy]
     config = RigConfig.from_json(Path(args.rig).expanduser()) if args.rig else RigConfig()
     check_desk(config)
+    check_jaw(args, config)
+    dynamics = load_model(args)
     if served.rig_view:
         view = camera_model.rig_view()
         check_overhead_place(config, view)
@@ -330,15 +421,8 @@ def build_world(args, world: dict) -> None:
     world["closers"].append(client.close)
     world["worker_id"] = client.worker_id
     check_worker_calls(client.serves, args.without)
-    interface = args.arm or config.can_interface
-    arm = SdkArm.connect(
-        interface,
-        dm.dynamics(dm.urdf_bodies()),
-        params=config.tracking_params,
-        rt=None if interface == "sim" else config.rt,
-    )
-    world["arm"] = arm
-    arm.start()
+    arm = world["arm"] = connect_arm(args, config, dynamics)
+    start_arm(arm)
     overhead, wrist = open_sources(config, args.namespace, world["closers"], view)
     world["overhead"] = overhead
     env = RealEnv(
@@ -351,6 +435,7 @@ def build_world(args, world: dict) -> None:
         episode_length_s=episode_length_s(budget),
         dilation=args.dilation,
         draw=sample_run_draw(random.Random(args.layout_seed)),
+        dynamics=dynamics,
         forward_s=served.forward_s,
     )
     world["env"] = env
@@ -413,11 +498,20 @@ def real_block(args, world: dict) -> dict:
             "total_s": round(sum(env.stale_pauses), 3),
             "max_ms": round(1e3 * max(env.stale_pauses), 1) if env.stale_pauses else None,
         },
+        "arm": arm.controller,
+        "model": _model_file(args),
         "telemetry": arm.telemetry(),
         "overhead_coverage": env.overhead_coverage,
         "k_drift": getattr(world.get("overhead"), "k_drift", None),
         "rebuilds": getattr(world.get("overhead"), "rebuilds", None),
     }
+
+
+def _model_file(args) -> dict | None:
+    if not args.model:
+        return None
+    data = Path(args.model).expanduser().read_bytes()
+    return {"path": args.model, "sha256": hashlib.sha256(data).hexdigest()}
 
 
 def hold(world: dict) -> None:
@@ -433,10 +527,18 @@ def hold(world: dict) -> None:
 
 def release(arm, mode: str, stdin=None) -> None:
     """Disable the motors: at once, or on the typed word RELEASE or the end of input. A Ctrl-C
-    at the prompt keeps the arm held and asks again."""
+    at the prompt keeps the arm held and asks again. The daemon's arm stays held, and the operator
+    reads which command releases it."""
     if arm is None:
         return
-    if mode == "prompt":
+    if arm.release_command is not None:
+        print(
+            "The daemon holds the arm, and its motors heat up. Support the arm, then release it:\n"
+            f"  {arm.release_command}",
+            file=sys.stderr,
+            flush=True,
+        )
+    elif mode == "prompt":
         stdin = stdin if stdin is not None else sys.stdin
         print(
             "The arm holds. Support it, then type RELEASE to disable the motors.",
@@ -470,11 +572,13 @@ def main(argv=None) -> int:
         if episode[0]:
             episode[0] = False
             raise KeyboardInterrupt
-        note = "the arm still holds; type RELEASE to disable the motors"
+        arm, note = world.get("arm"), "the run is closing"
+        if arm is not None:
+            how = "type RELEASE" if arm.release_command is None else arm.release_command
+            note = f"the arm still holds; to disable the motors: {how}"
         # os.write, not print: a SIGINT inside a sys.stderr write (a traceback in a closer,
         # the prompt) would re-enter its buffer and raise RuntimeError past os._exit.
-        text = f"Ctrl-C: {note if world.get('arm') else 'the run is closing'}.\n"
-        os.write(2, text.encode())
+        os.write(2, f"Ctrl-C: {note}.\n".encode())
 
     previous = signal.signal(signal.SIGINT, on_sigint)
     try:

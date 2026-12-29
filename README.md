@@ -444,9 +444,16 @@ The loop reads the overhead view and its depth from Conduit (MS5 design section 
 uv run python scripts/real_episode_sheet.py --seed 20265000 --episode 0 \
     --out ~/data/maker-arm-ms5/sheets/e000.json   # SHEET_OK, then the sheet as JSON
 
+# The arm: the serve daemon of maker-arm-rs holds it, with PROFILE and MODEL of `maker-arm-cli export`
+# and the arm's gripper map. Then walk from the folded rest to the policy's start pose.
+maker-arm-cli serve --interface can0 --profile PROFILE --dynamics MODEL --gripper_map=A,B   # SERVE_READY
+echo '[{"hold": 1.0}]' > hold.json
+maker-arm-cli run --interface can0 --plan hold.json --profile PROFILE --marks walk.marks.json \
+    --home 0,-0.156,0.149,0,0,0 --park 0,-1.79,2.05,-1.03,-0.22,0 --jaw 0.0398
+
 # The heap gate client: one process runs one real episode under the MS7d served switches.
 source /opt/ros/jazzy/setup.zsh
-uv run python scripts/real_eval_heap.py --rig ~/data/maker-arm-ms5/rig.json \
+uv run python scripts/real_eval_heap.py --rig ~/data/maker-arm-ms5/rig.json --model MODEL \
     --sheet ~/data/maker-arm-ms5/sheets/e000.json --heap_k 10 --dilation 0.5 \
     --run_seed 20265100 --out ~/data/maker-arm-ms5/reads/e000.json   # EVAL_OK or EVAL_FAIL
 
@@ -471,13 +478,24 @@ uv run python scripts/conduit_latency.py photon --on_cmd '<light on>' --off_cmd 
 
 The rig's geometry and session settings are one JSON file, `real.rig.RigConfig` (`--rig`; the default is the nominal config). Five fields are placeholders a named step still measures: `overhead_pos`, `overhead_quat`, `wrist_rot` (the hand-eye rotation) and `wrist_device` wait on A2, and `tracking_params` waits on A1. `overhead_k` and `overhead_size` may stay unset, because Conduit's camera info supplies them. `wrist_k` and `wrist_size` are not calibrated yet: unset, the wrist source expects the simulated 224x224 view, so a real UVC camera needs both set, or every frame of another size is dropped and the frame-age watchdog holds the arm. `PICK_FLOOR_MARGIN_M` in `real/env.py` and the gripper motor's linear angle-to-opening map in `real/arm.py` are placeholders the same way, on A0 and A1 respectively.
 
+`real_eval_heap.py` never opens the CAN bus. It streams targets to the serve daemon (`real.arm.DaemonArm` over `maker_arm_rs.DaemonClient`), which must hold the arm already. The daemon has the joint signs, zeros, limits and caps of the arm in its profile, so the client and the policy speak URDF joint coordinates. The rig's `caps`, `calibration`, `gripper_map`, `rt` and `tracking_params` play no part there. Only one client at a time commands the daemon, so do not run the ROS 2 driver beside it. Before it sends a target the client refuses:
+
+- a run with no `--model`. The loop reads the contact force as the motor torque that the model does not explain, so give it the file that the daemon runs with `--dynamics`.
+- a rig JSON with no `jaw_open`, the position of one jaw with the jaws fully open (`maker-arm-cli status`, about 0.0398 m on the first arm). The simulator's jaws open to 0.0524 m. Up to 0.9 of the arm's travel a metre stays a metre, and the rest of the simulator's travel shrinks into the last tenth, so that fully open reads as fully open.
+- an arm with a joint over 0.35 rad from the pose where every demonstration began. The walk above goes there. Its J4 is -1.03 and not the simulator's -1.3, because the arm's own J4 stops at -1.14. On this walk the pick point stays 14 cm or more over the plane of the base (computed, not yet seen on the arm). Clear the space in front of the arm anyway.
+- a motor at 45 C or more. From 60 C on, a run ends with the arm held.
+
+`--socket` names another daemon, for example one on the simulator (`maker-arm-cli serve --interface sim --persist --socket PATH`). `--arm sim` runs the SDK's simulator in the client's own process, with no daemon.
+
 `--policy` names what the server serves, and the client refuses a server with other settings before it connects the arm. `act_s`, the default, is policy S in the simulator's nominal overhead view. `pi05_rig` learned the overhead view of a phone on a tripod at (0.65, 0, 0.95) m over the desk, looking back at x = 0.15 m, so the frame is warped to that view and the marker is drawn through it. The rig's `overhead_pos` must be within 0.06 m of that place on each axis, and the frame must cover the view. A forward of pi0.5 takes 0.12 to 0.17 s on an RTX 5090 and a refill runs up to two, so a tick that waited for one may take 0.4 s more than the 0.1 s cap. The arm holds its last row meanwhile.
 
 The loop also asks the worker for `marker` (the camera's position bias, from the gripper tag), `wrist` (a second look at the target from the wrist camera) and `lift` (the class of the part in the jaws). The worker does not serve these yet, and the client refuses it before it connects the arm unless `--without` names them. The switches `marker_bias`, `wrist_fix` and `class_views` then go off, and a part goes to the box of the class that the overhead camera read. On the simulator, with the desk 44 mm under the base, the adapted pi0.5 stowed 537 of 600 parts without all three, against 576 with them. Most of the loss is missed grasps: the jaws close 3.3 mm off sideways, not 1.7 mm (medians). Both numbers assume a camera bias of 2 mm, which no real frame has measured.
 
 A frame older than 300 ms (counted from its arrival) pauses the episode instead of ending it: the arm holds its last row, and the loop resumes once both cameras deliver a fresh frame, or holds and ends with `EVAL_FAIL reason=watchdog_frame` after a 2 s pause (`STALE_WAIT_S` in `real/env.py`). The payload's `real.stale_pauses` counts the pauses. Over the home Wi-Fi the Conduit stream drops past 300 ms about once every few minutes.
 
-`real_eval_heap.py --release` controls what happens to the motors once the token is printed: `prompt` (the default) holds the arm until the operator types `RELEASE` or closes stdin, and a Ctrl-C at the prompt only re-asks — it never releases; `now` disables at once, for the SDK simulator and tests. A Ctrl-C during the episode itself ends it (`EVAL_FAIL reason=interrupted`) and holds the arm the same way a watchdog would, through the same prompt.
+After the token the daemon still holds the arm, whatever ended the run: a finished episode, a watchdog, a Ctrl-C or a crash of the client. The motors heat up while it holds, J3 first. Support the arm and release it with the command that the client prints, `maker-arm-cli release --interface can0`. To walk it back first, use the `maker-arm-cli run` command above without `--home` and with the folded pose as `--park`.
+
+`--release` counts only with `--arm sim`: `prompt` (the default) holds the arm until the operator types `RELEASE` or closes stdin, and a Ctrl-C at the prompt only re-asks; `now` disables the motors at once.
 
 `RealEnv` is a blind scene (MS5 design section 4.3): it has no simulator truth, so its stowed/cycle metrics never fire and a payload's `real.graded` is always `false`. The payload is ungraded until the operator counts the boxes against the episode sheet.
 

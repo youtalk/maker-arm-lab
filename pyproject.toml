@@ -44,7 +44,7 @@ real = [
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu" }]
-maker-arm-rs = { git = "https://github.com/youtalk/maker-arm-rs", subdirectory = "bindings/maker-arm-py", rev = "4e6d3cef931c1ed3bfdc85dbabc9dfa802763056" }
+maker-arm-rs = { git = "https://github.com/youtalk/maker-arm-rs", subdirectory = "bindings/maker-arm-py", rev = "18a307ade6c5a5d62c25abbbd0cbf65ff8fe7ed4" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"

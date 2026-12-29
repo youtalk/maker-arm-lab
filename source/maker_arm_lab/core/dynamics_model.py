@@ -9,6 +9,8 @@ two jaws into link_007 at a fixed opening, because the loop does not model the g
 stdlib and ``maker_arm_rs`` only, so it runs unchanged on the Jetson Thor. ``from_ident``
 reads the identification's parameter file (the ``--out`` file of ``maker-arm-cli ident``, MS5
 control plan task 7) in place of the URDF: the fitted bodies, friction and armature.
+``from_model`` reads the model file of the serve daemon (``maker-arm-cli export``), which holds
+the links too.
 """
 
 from __future__ import annotations
@@ -197,3 +199,29 @@ def from_ident(path: Path, urdf: Path = VENDORED_URDF) -> maker_arm_rs.Dynamics:
     except (TypeError, ValueError) as err:
         raise ValueError(f"{path}: bodies must be [mass, com, inertia] triples ({err})") from err
     return dynamics(bodies, data["friction"], urdf, data["armature"])
+
+
+def from_model(path: Path) -> maker_arm_rs.Dynamics:
+    """The model of the serve daemon in the file at ``path`` (``serve --dynamics``, written by
+    ``maker-arm-cli export``): ``mount_rpy``, ``links``, ``bodies``, ``gravity``, ``friction``
+    and ``armature``, the last two null for none. Raises ValueError for a file that lacks a
+    field, as an ident file does, or that the SDK would refuse."""
+    data = json.loads(Path(path).read_text())
+    data = data if isinstance(data, dict) else {}  # a model file holds an object
+    fields = ("mount_rpy", "links", "bodies", "gravity", "friction", "armature")
+    missing = [k for k in fields if k not in data]
+    if missing:
+        raise ValueError(
+            f"{path}: the model file has no {', '.join(missing)}; maker-arm-cli export writes one"
+        )
+    try:
+        return maker_arm_rs.Dynamics(
+            data["mount_rpy"],
+            [tuple(link) for link in data["links"]],
+            [_freeze(m, c, i) for m, c, i in data["bodies"]],
+            data["friction"],
+            data["gravity"],
+            data["armature"],
+        )
+    except (TypeError, ValueError) as err:
+        raise ValueError(f"{path}: {err}") from err
