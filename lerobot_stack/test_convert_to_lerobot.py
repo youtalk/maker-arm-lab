@@ -866,11 +866,14 @@ CORPUS_FEATURES = {
     "task_index": INDEX,
 }
 """The F9n corpus's features (~/data/maker-arm-ms7/g/w1234567/dataset/meta/info.json): the
-ACT-C mix refuses an extra root whose features differ from it in any byte."""
+ACT-C mix refuses an extra root whose features differ from it in more than how LeRobot 0.7.1
+encodes the videos, which it records there and 0.5.1 did not."""
 CORPUS_INFO = Path.home() / "data/maker-arm-ms7/g/w1234567/dataset/meta/info.json"
 
 
 def test_the_positive_and_takeover_roots_have_the_corpus_schema_and_marker(tmp_path):
+    from lerobot.datasets.feature_utils import features_equal_for_merge
+
     shard = _two_cycles(tmp_path)
     with h5py.File(shard, "a") as f:
         obs = f["data/demo_0/obs"]
@@ -887,7 +890,8 @@ def test_the_positive_and_takeover_roots_have_the_corpus_schema_and_marker(tmp_p
         assert json.loads(CORPUS_INFO.read_text())["features"] == CORPUS_FEATURES
     for root in ("pos", "dag"):
         info = json.loads((tmp_path / root / "meta" / "info.json").read_text())
-        assert info["features"] == CORPUS_FEATURES and info["fps"] == 30, root
+        assert features_equal_for_merge(info["features"], CORPUS_FEATURES), root
+        assert info["fps"] == 30, root
         marker = json.loads((tmp_path / root / "meta" / "action_space.json").read_text())
         assert marker == {"action_space": "absolute", "gripper": "continuous"}, root
     # The recorded subtasks ride along by frame index (the prompt codes' sidecar).

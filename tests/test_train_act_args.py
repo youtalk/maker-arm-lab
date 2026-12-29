@@ -41,7 +41,6 @@ def _run(rig, **env):
     full = {
         **os.environ,
         "FAKE_ARGV": str(rig["argv"]),
-        "WANDB_ENABLE": "false",
         "STEPS": "600000",
         "SAVE_FREQ": "50000",
     }
@@ -68,6 +67,8 @@ def test_a_complete_corpus_trains_with_the_flags_forwarded(rig):
     assert "--steps=600000" in argv
     assert "--save_freq=50000" in argv
     assert "--policy.type=act" in argv
+    # lerobot's own default would sync the run to a Hugging Face Space
+    assert {"--trackio.enable=true", "--trackio.push_to_hub=false"} <= set(argv)
 
 
 @pytest.mark.parametrize("missing", ["DATASET_ROOT", "OUT"])

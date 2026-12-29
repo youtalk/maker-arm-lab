@@ -198,6 +198,28 @@ def test_a_step_records_the_servers_policy_time_and_the_round_trip():
         shutdown()
 
 
+def test_the_warm_up_waits_for_a_slow_first_forward_and_resets():
+    calls, resets = [], []
+
+    def policy(state, wrist, overhead, context=None):
+        if not calls:
+            time.sleep(0.5)
+        calls.append(None if context is None else context.shape)
+        return np.zeros((state.shape[0], *ACTION_SHAPE), dtype="float32")
+
+    endpoint, shutdown = _serve(
+        policy_fn=policy, reset_fn=lambda: resets.append(1), policy_id="fake:cold", context_dim=16
+    )
+    try:
+        client = ServerPolicy(endpoint, recv_timeout_ms=200)
+        client.warm_up()
+        assert calls == [(1, 16)] and len(resets) == 2  # the handshake's and the warm-up's
+        assert client._socket.getsockopt(zmq.RCVTIMEO) == 200
+        client.close()
+    finally:
+        shutdown()
+
+
 def test_an_error_reply_clears_the_last_policy_time():
     def policy(state, wrist, overhead, context=None):
         return np.zeros((state.shape[0], *ACTION_SHAPE), dtype="float32")

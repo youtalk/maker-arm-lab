@@ -12,7 +12,7 @@ keeps the file it names.
 unchanged. Before the first optimizer step it stops the run with ``PREFLIGHT_FAIL <what>``
 (exit 3) unless:
 
-- the weights loaded in full: lerobot 0.6.1 only prints a warning on a failed or partial load
+- the weights loaded in full: lerobot only prints a warning on a failed or partial load
   and trains on (PI05Policy.from_pretrained), and prints "All keys loaded successfully!" on a
   full one. Under ``--lora`` (peft) the check covers the base load: the adapter is wrapped on
   after it, in ``wrap_with_peft``, and prints nothing of its own. With ``--lora_from`` (a
@@ -28,12 +28,12 @@ unchanged. Before the first optimizer step it stops the run with ``PREFLIGHT_FAI
   ``train_pi05.TASK``, or with ``--prompt_codes`` the 12 of ``train_pi05.prompt``, each with a
   state of three-digit bins (the longest of [-1, 255]). 2026-10-13, the cached paligemma
   tokenizer: TASK 114 tokens, Run A's longest 124, with BOS;
-- the forward that trains is not lerobot's stock one, and its first batch carries
-  ``action_is_pad`` of shape (batch, chunk).
+- the first batch at the forward carries ``action_is_pad`` of shape (batch, chunk): lerobot's
+  pi05 loss leaves the padded actions out only if it gets that mask, and says nothing without it.
 
 It prints one ``PREFLIGHT_OK ...`` line at the first forward. The terminal token is
 TRAIN_OK, TRAIN_FAIL or PREFLIGHT_FAIL (PATCH_OK or PATCH_FAIL for ``patch``).
-Runs in the pi venv, or on Colab with lerobot[pi]==0.6.1.
+Runs in the pi venv, or on Colab with the stack of colab_train_pi05.sh.
 """
 
 import contextlib
@@ -107,7 +107,6 @@ def install(train_module, policy_cls, stats: dict, max_length: int, tasks: list[
     the first forward."""
     loads = []
     load = policy_cls.from_pretrained
-    stock = policy_cls.forward
 
     def checked_load(*args, **kwargs):
         out = io.StringIO()
@@ -138,9 +137,7 @@ def install(train_module, policy_cls, stats: dict, max_length: int, tasks: list[
         longest = longest_prompt(tokenizer, tasks, state_dim)
         if longest >= tokens:
             raise PreflightError(f"the longest prompt takes {longest} of {tokens} tokens")
-        masked = policy_cls.forward
-        if masked is stock:
-            raise PreflightError("the policy trains with lerobot's stock forward (no mask)")
+        forward = policy_cls.forward
         first = []
 
         def checked_forward(self, batch, *a, **k):
@@ -157,7 +154,7 @@ def install(train_module, policy_cls, stats: dict, max_length: int, tasks: list[
                     f" action_is_pad={want_shape} pad_share={float(pad.float().mean()):.4f}",
                     flush=True,
                 )
-            return masked(self, batch, *a, **k)
+            return forward(self, batch, *a, **k)
 
         policy_cls.forward = checked_forward
         return pre, post

@@ -72,7 +72,7 @@ def placement_corners(frames, camera, board, min_tags):
 
 def _run(args) -> tuple[str, int]:
     from maker_arm_lab.real import ros
-    from maker_arm_lab.real.camera_model import overhead_warp, project, sim_overhead
+    from maker_arm_lab.real.camera_model import overhead_warp, project, sim_view
     from maker_arm_lab.real.layouts import nominal_screen_pose
     from maker_arm_lab.real.rig import RigConfig
     from maker_arm_lab.real.tags import IPAD_BOARD, MIN_TAGS, FrameTap, calibrate
@@ -112,9 +112,9 @@ def _run(args) -> tuple[str, int]:
     res = calibrate(camera, placements, IPAD_BOARD, reference)
     # The check rows in the target view: the true and the measured corners, through the
     # simulator's overhead camera.
-    view_cam, view_pose = sim_overhead(rig.overhead_back_m)
+    view = sim_view(rig.overhead_back_m)
     d = [
-        np.subtract(project(view_cam, view_pose, t), project(view_cam, view_pose, m))
+        np.subtract(project(view.camera, view.pose, t), project(view.camera, view.pose, m))
         for t, m in res.report["check_pairs"]
     ]
     view_rms = float(np.sqrt((np.array(d) ** 2).sum(axis=1).mean()))
@@ -126,7 +126,7 @@ def _run(args) -> tuple[str, int]:
         overhead_k=None,
         overhead_size=(camera.width, camera.height),
     )
-    coverage = overhead_warp(camera, res.pose, rig.desk_z, rig.overhead_back_m).coverage
+    coverage = overhead_warp(camera, res.pose, rig.desk_z, view).coverage
     result = {
         "plane_rms_mm": res.plane_rms_mm,
         "check_rms_px": res.check_rms_px,

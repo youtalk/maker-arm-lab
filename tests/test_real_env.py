@@ -12,11 +12,14 @@ from maker_arm_lab.core import dynamics_model as dm
 from maker_arm_lab.core.eval_loop import EvalFailure
 from maker_arm_lab.core.gate import policy_state
 from maker_arm_lab.core.global_ik import GlobalIK
+from maker_arm_lab.core.loop import snapped_arm
 from maker_arm_lab.core.profile import gripper_angle, sim_profile
 from maker_arm_lab.core.quat import rpy_from_quat
 from maker_arm_lab.core.torque import pick_force
 from maker_arm_lab.real import arm as real_arm
 from maker_arm_lab.real import camera_model
+from maker_arm_lab.real.arm import pick_point
+from maker_arm_lab.real.env import RealEnv
 from maker_arm_lab.real.rig import RigConfig
 from maker_arm_lab.robots.frames import ARM_JOINT_REGEX, GRIPPER_OPEN_POS, JAW_FULL_GAP, TOOL_BODY
 from real_fakes import HOME, FakeArm, FakeClock, FakeOverhead, FakeWrist, make_env
@@ -78,12 +81,12 @@ def test_a_step_pushes_the_clamped_row_one_period_ahead_and_waits_for_the_tick()
 
 
 def test_commands_and_state_share_the_gripper_map():
-    rig = RigConfig(gripper_map=(0.03, 0.065))
+    rig = RigConfig(gripper_map=(-0.03, 0.002))
     env, arm, _ = make_env(rig=rig)
     env.step(_action(0.03))
     angle = arm.pushes[-1][2][6]
     assert angle == pytest.approx(
-        real_arm.gripper_angle_of(sim_profile(), 0.03 / JAW_FULL_GAP, (0.03, 0.065))
+        real_arm.gripper_angle_of(sim_profile(), 0.03 / JAW_FULL_GAP, (-0.03, 0.002))
     )
     assert angle != pytest.approx(gripper_angle(sim_profile(), 0.03 / JAW_FULL_GAP))
     clock = FakeClock()
@@ -108,7 +111,8 @@ def test_the_episode_truncates_at_its_length():
 
 def test_a_gripper_angle_past_its_range_keeps_the_state_fraction_in_range():
     g = sim_profile()["joints"][6]
-    for angle, want in ((g["q_hi"] + 0.5, 1.0), (g["q_lo"] - 0.5, 0.0)):
+    # the vendor profile opens toward negative angles: past q_lo is open, past q_hi closed
+    for angle, want in ((g["q_lo"] - 0.5, 1.0), (g["q_hi"] + 0.5, 0.0)):
         clock = FakeClock()
         env, _, _ = make_env(clock=clock, arm=FakeArm(clock, gripper=angle))
         assert policy_state(env.scene["robot"].data.joint_pos)[0, 6].item() == pytest.approx(want)
@@ -287,6 +291,38 @@ def test_a_tick_over_its_cap_holds_but_a_perception_tick_has_a_second():
     assert err.value.reason == "watchdog_tick" and arm.holds == 1
 
 
+def test_a_policy_with_a_long_forward_brings_its_own_cap():
+    env, arm, clock = make_env(forward_s=0.4)
+    env.ticks.note_policy(160.0)
+    clock.advance(0.45)
+    env.step(_action())
+    clock.advance(0.2)  # no forward in this one
+    with pytest.raises(EvalFailure) as err:
+        env.step(_action())
+    assert err.value.reason == "watchdog_tick" and arm.holds == 1
+
+
+def test_the_rig_view_moves_the_marker_and_the_context_row():
+    """The marker goes through the camera that the view emulates, and the camera row gives the
+    position that the policy's demonstrations gave."""
+    rows, marks, point = [], [], (0.195, 0.045, 0.01)
+    for view in (camera_model.sim_view(), camera_model.rig_view()):
+        overhead = FakeOverhead()
+        overhead.emulates = view
+        env, _, _ = make_env(overhead=overhead)
+        env.marker_points[0] = torch.tensor(point)
+        env.stamp_markers()
+        drawn = (env.obs_buf["images"]["overhead_rgb"][0].numpy() != 90).any(axis=2)
+        v, u = np.nonzero(drawn)
+        marks.append((u.mean() + 0.5, v.mean() + 0.5))
+        assert marks[-1] == pytest.approx(
+            camera_model.project(view.camera, view.pose, point), abs=1.0
+        )
+        rows.append(env.obs_buf["context"][0, :6].tolist())
+    assert abs(marks[0][1] - marks[1][1]) > 10.0
+    assert rows[0][0] - rows[1][0] == pytest.approx(0.139) and rows[0][1:] == rows[1][1:]
+
+
 def test_a_perception_tick_over_a_second_holds():
     env, arm, clock = make_env()
     env.ticks.note_perception()
@@ -344,6 +380,66 @@ def test_a_pick_point_under_the_desk_holds_the_arm():
     with pytest.raises(EvalFailure) as err:
         make_env(rig=RigConfig(desk_z=1.0))
     assert err.value.reason == "watchdog_floor"
+
+
+DROP = 0.044
+LOW = RigConfig(desk_z=-DROP)
+
+
+def test_a_lower_desk_lifts_the_arm_in_the_loops_world_and_not_on_the_wire():
+    level, _, _ = make_env()
+    env, _, _ = make_env(rig=LOW)
+    data, was = env.scene["robot"].data, level.scene["robot"].data
+    assert env.base_z == DROP and level.base_z == 0.0
+    assert torch.equal(data.joint_pos, was.joint_pos)
+    rise = (data.body_pos_w - was.body_pos_w)[0, 0].tolist()
+    assert rise == pytest.approx([0.0, 0.0, DROP], abs=1e-6)
+    wire, level_wire = env.wrist_camera_header()["pose"], level.wrist_camera_header()["pose"]
+    assert wire["pos"] == pytest.approx(level_wire["pos"]) and wire["quat"] == level_wire["quat"]
+
+
+def test_the_served_row_counts_the_targets_z_from_the_arms_base():
+    env, _, _ = make_env(rig=LOW)
+    rows = env.context_camera_box_target.copy()
+    assert np.array_equal(env.served_rows(rows), rows)  # no target yet
+    rows[0, 9:] = [0.2, 0.01, 0.005, 1.0, 0.0, 0.016, 0.005]
+    served = env.served_rows(rows)
+    assert served[0, 11] == pytest.approx(0.005 - DROP)
+    assert np.array_equal(np.delete(served, 11, 1), np.delete(rows, 11, 1))
+    level, _, _ = make_env()
+    assert level.served_rows(rows) is rows
+
+
+def test_the_floor_watchdog_follows_the_desk():
+    """The pick point 30 mm under the arm's base is under a level desk and over a lower one."""
+    ik, q = GlobalIK(), torch.tensor(HOME, dtype=torch.float64)
+    pick = pick_point(ik, HOME)
+    while pick[2] > -0.030:
+        q = snapped_arm(ik, q, (0.0, 0.0, -0.01))
+        pick = pick_point(ik, q.tolist())
+    clock = FakeClock()
+    with pytest.raises(EvalFailure) as err:
+        make_env(clock=clock, arm=FakeArm(clock, q=q.tolist()))
+    assert err.value.reason == "watchdog_floor"
+    env, arm, _ = make_env(clock=clock, arm=FakeArm(clock, q=q.tolist()), rig=LOW)
+    assert not env.holding and arm.holds == 0
+
+
+def test_a_solver_at_another_height_than_the_rigs_is_refused():
+    clock = FakeClock()
+    with pytest.raises(ValueError, match="base_z"):
+        RealEnv(
+            FakeArm(clock),
+            FakeOverhead(),
+            FakeWrist(),
+            LOW,
+            num_slots=2,
+            class_to_box=[0, 1, 2, 3],
+            episode_length_s=1.0,
+            clock=clock,
+            sleep=clock.sleep,
+            ik=GlobalIK(),
+        )
 
 
 def test_class_to_box_must_be_a_permutation_of_the_four_boxes():

@@ -20,6 +20,10 @@ of the six-brick oracle:
 
 ``--perceived`` (MS7c, a heap with desk boxes) records the target row, the frozen marker and
 the box row from ``core.perception`` at ``--noise_scales``; the teacher still acts on the truth.
+
+The knobs of ``mj/stress.py`` set the scene and the cameras that a heap run records, for example a
+rig whose cameras stand elsewhere (``--native_view``, the two offsets and ``--camera_spread``). The
+teacher reads no image, so the same seeds record the same motion in any view.
 """
 
 import argparse
@@ -55,6 +59,7 @@ from maker_arm_lab.core.batch_loop import (
 )
 from maker_arm_lab.core.heap_oracle import HeapOracle
 from maker_arm_lab.mj.env import MjLegoSortEnv
+from maker_arm_lab.mj.stress import add_stress_arguments, stress_from_args
 from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import OracleRig
 
 TASK = "MakerArm-LegoSort-Datagen-mujoco"
@@ -103,6 +108,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         help='the perception knob scales under --perceived, e.g. "pos=2,miss=0" or "all=0"; '
         "a knob not named stays at 1 (nominal)",
     )
+    add_stress_arguments(parser)
     parser.add_argument(
         "--headless", action="store_true", help="accepted for Isaac-command parity; no effect"
     )
@@ -140,6 +146,15 @@ def parse_args(argv=None) -> argparse.Namespace:
             "--perceived records a heap sorted into desk boxes: it needs --heap_k > 0 "
             "and --desk_boxes > 0"
         )
+    for name in ("obs_delay", "couple_overhead"):
+        if getattr(args, name):
+            parser.error(f"--{name} acts on the serving loop's views: the recorder has none")
+    try:
+        stress = stress_from_args(args)  # validate only: args stays JSON-serializable
+    except ValueError as err:
+        parser.error(str(err))
+    if stress.block() and args.heap_k <= 0:
+        parser.error("the stress knobs set a heap run's scene: they need --heap_k > 0")
     return args
 
 
@@ -148,6 +163,7 @@ def run(args: argparse.Namespace) -> tuple[bool, int, int]:
     os.makedirs(args.out_dir, exist_ok=True)
     draw, bl, noise = build_run(args)
     parts = heap_parts(args)
+    stress = stress_from_args(args)
     episode_length_s = args.episode_length_s
     if episode_length_s is None:
         episode_length_s = (
@@ -183,6 +199,7 @@ def run(args: argparse.Namespace) -> tuple[bool, int, int]:
         deep_tray=args.deep_tray,
         tray_refill=args.tray_refill,
         pile_pgs=args.pile_pgs,
+        stress=stress,
     )
     env.reset(seed=args.run_seed)
     induction = make_induction(args)
@@ -249,6 +266,8 @@ def run(args: argparse.Namespace) -> tuple[bool, int, int]:
         parts=parts,
         episode_length_s=episode_length_s,
     )
+    if stress.block():  # off leaves the meta byte-identical to a run without the knobs
+        meta["stress"] = stress.block()
     print("RUN_META " + json.dumps(meta), flush=True)
     counters = run_batch(env, rig, args.attempts, args.max_wall_minutes, args.end_at_done)
     stats = run_stats(

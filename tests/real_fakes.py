@@ -12,7 +12,7 @@ import zmq
 from maker_arm_lab.assets.urdf_prep import ARM_JOINT_NAMES
 from maker_arm_lab.core.profile import gripper_angle, sim_profile
 from maker_arm_lab.real.arm import ArmReading
-from maker_arm_lab.real.camera_model import Pinhole, sim_overhead
+from maker_arm_lab.real.camera_model import Pinhole, sim_overhead, sim_view
 from maker_arm_lab.real.frames import FrameBundle
 from maker_arm_lab.real.perceive import camera_block, proto
 from maker_arm_lab.real.rig import RigConfig
@@ -174,6 +174,7 @@ class FakeOverhead:
         self.frames = _Fresh(self)
         self.warp = None
         self.error = None
+        self.emulates = sim_view()
 
     def bundle(self, latest):
         camera, pose = sim_overhead()
@@ -231,21 +232,27 @@ def make_env(
     episode_length_s=60.0,
     dilation=1.0,
     class_to_box=(0, 1, 2, 3),
+    forward_s=0.0,
 ):
     from maker_arm_lab.real.env import RealEnv
 
     clock = clock or FakeClock()
     arm = arm or FakeArm(clock)
+    rig = rig or RigConfig()
+    if overhead is None:  # as the client builds it for a policy of the simulator's view
+        overhead = FakeOverhead()
+        overhead.emulates = sim_view(rig.overhead_back_m)
     env = RealEnv(
         arm,
-        overhead or FakeOverhead(),
+        overhead,
         wrist or FakeWrist(),
-        rig or RigConfig(),
+        rig,
         num_slots=num_slots,
         class_to_box=list(class_to_box),
         episode_length_s=episode_length_s,
         dilation=dilation,
         clock=clock,
         sleep=clock.sleep,
+        forward_s=forward_s,
     )
     return env, arm, clock

@@ -15,6 +15,7 @@ from maker_arm_lab.core import dagger_loop, desk_boxes, hold, layout, loop, orac
 from maker_arm_lab.core.heap_oracle import HeapOracle
 from maker_arm_lab.core.layout import sample_run_draw
 from maker_arm_lab.mj.env import MjLegoSortEnv
+from maker_arm_lab.mj.stress import Stress
 from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import OracleRig
 from test_mj_heap_env import _can_render
 from test_mj_heap_oracle import PARTS, _place, _step
@@ -188,6 +189,40 @@ def test_the_oracle_driver_stows_three_spread_parts_through_the_loop():
     assert ep["stowed_families"] == sorted(p.family for p in env.parts)
     assert payload["policy_id"] == "oracle" and payload["cycles_per_stowed"] == pytest.approx(1.0)
     assert payload["gripper"] == "binary" and payload["cycle_budget"] == 4
+
+
+def test_a_desk_under_the_arm_leaves_the_teacher_its_cycles():
+    env, rig = _env_and_rig(stress=Stress(desk_drop=0.044))
+    _place(env, SPREAD)
+    payload = _rollout(env, rig, None)
+    env.close()
+    assert payload["episodes"][0]["cycle_reasons"] == ["stowed"] * 3
+
+
+@pytest.mark.parametrize("desk_row", [False, True])
+def test_a_policy_over_a_lowered_desk_reads_the_target_in_the_base_frame(monkeypatch, desk_row):
+    class Reader(_HoldPolicy):
+        def __init__(self):
+            super().__init__()
+            self.context_dim, self.rows = 16, []
+
+        def step(self, state, wrist, overhead, context=None, anchor=None):
+            self.rows.append((context[0].copy(), env.context_target[0].copy()))
+            return super().step(state, wrist, overhead)
+
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 5)
+    env, rig = _env_and_rig(
+        context="camera_box_target", stress=Stress(desk_drop=0.04, desk_row=desk_row)
+    )
+    _place(env, SPREAD)
+    policy = Reader()
+    _rollout(env, rig, policy)
+    row, own = policy.rows[0]
+    part = float(env.scene["brick_0"].data.root_pos_w[0, 2])
+    env.close()
+    assert row[11] == pytest.approx(part - (0.0 if desk_row else 0.04), abs=1e-3)
+    assert own[2] == pytest.approx(part, abs=1e-3)  # the loop's rules keep the world's
+    np.testing.assert_allclose(np.delete(row[9:], 2), np.delete(own, 2), atol=1e-6)
 
 
 def test_a_still_policy_spends_its_budget_and_the_failure_memory_excludes_the_cell(monkeypatch):

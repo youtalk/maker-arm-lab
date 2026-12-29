@@ -160,7 +160,7 @@ def run_read(
 def _run(args) -> tuple[str, int]:
     if args.frames < 1:
         return "PERCEPTION_READ_FAIL " + json.dumps({"reason": "usage: --frames >= 1"}), 2
-    from maker_arm_lab.real.camera_model import Pinhole, Pose
+    from maker_arm_lab.real.camera_model import Pinhole, Pose, sim_view
     from maker_arm_lab.real.layouts import Layout
     from maker_arm_lab.real.perceive import WorkerClient
     from maker_arm_lab.real.rig import RigConfig
@@ -183,7 +183,7 @@ def _run(args) -> tuple[str, int]:
         Pose.from_pos_quat(rig.overhead_pos, rig.overhead_quat),
         camera,
         rig.desk_z,
-        rig.overhead_back_m,
+        sim_view(rig.overhead_back_m),
     )
     client = WorkerClient(args.worker)
     sub = ros.ConduitSubscriber(
