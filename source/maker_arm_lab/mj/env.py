@@ -108,7 +108,7 @@ from maker_arm_lab.mj.context_names import (
     CONTEXT_DIMS,
     CONTEXT_MAX_BRICKS,
     CONTEXT_PRIVILEGED_NAMES,  # noqa: F401 -- re-exported as mj_env.CONTEXT_PRIVILEGED_NAMES
-    CONTEXT_TARGET_NAMES,
+    base_frame_rows,
 )
 from maker_arm_lab.mj.depth import noisy_depth_mm
 from maker_arm_lab.mj.recorder import MAX_INT8_PART, ShardRecorder
@@ -794,16 +794,9 @@ class MjLegoSortEnv:
 
     def served_rows(self, rows: np.ndarray) -> np.ndarray:
         """Context rows that end in the target channel, as the policy and the recorder see them:
-        the target's z in the arm's base frame. With the desk level with the base, or under
-        ``desk_row``, it returns ``rows`` itself. A row of zeros names no target and stays."""
-        width = len(CONTEXT_TARGET_NAMES)
-        holds_target = rows.shape[-1] in (width, CONTEXT_DIMS["camera_box_target"])
-        if not self.base_z or self.stress.desk_row or not holds_target:
-            return rows
-        out = rows.copy()
-        target = out[..., -width:]
-        target[..., 2] -= self.base_z * target.any(axis=-1)
-        return out
+        the target's z in the arm's base frame (``base_frame_rows``), or from the desk under
+        ``desk_row``."""
+        return rows if self.stress.desk_row else base_frame_rows(rows, self.base_z)
 
     def part_box_sets(self, i: int) -> tuple[tuple[int, ...], ...] | None:
         """Env ``i``'s boxes of each part: under ``--categories`` every box of the part's

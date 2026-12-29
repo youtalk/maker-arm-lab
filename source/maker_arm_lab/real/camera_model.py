@@ -231,8 +231,10 @@ class ViewWarp:
 
 
 def overhead_warp(camera: Pinhole, pose: Pose, plane_z: float = 0.0) -> ViewWarp:
-    """The real overhead frame to the simulator's nominal overhead view, on the desk plane."""
+    """The real overhead frame to the simulator's nominal overhead view, on the desk plane. The
+    nominal camera stands over the desk as in the simulator, so it follows ``plane_z``."""
     sim, sim_pose = sim_overhead()
+    sim_pose = Pose(sim_pose.rot, sim_pose.pos + np.array([0.0, 0.0, plane_z]))
     h = plane_homography(camera, pose, sim, sim_pose, plane_z)
     return ViewWarp(h, (camera.width, camera.height))
 

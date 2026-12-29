@@ -12,11 +12,14 @@ from maker_arm_lab.core import dynamics_model as dm
 from maker_arm_lab.core.eval_loop import EvalFailure
 from maker_arm_lab.core.gate import policy_state
 from maker_arm_lab.core.global_ik import GlobalIK
+from maker_arm_lab.core.loop import snapped_arm
 from maker_arm_lab.core.profile import gripper_angle, sim_profile
 from maker_arm_lab.core.quat import rpy_from_quat
 from maker_arm_lab.core.torque import pick_force
 from maker_arm_lab.real import arm as real_arm
 from maker_arm_lab.real import camera_model
+from maker_arm_lab.real.arm import pick_point
+from maker_arm_lab.real.env import RealEnv
 from maker_arm_lab.real.rig import RigConfig
 from maker_arm_lab.robots.frames import ARM_JOINT_REGEX, GRIPPER_OPEN_POS, JAW_FULL_GAP, TOOL_BODY
 from real_fakes import HOME, FakeArm, FakeClock, FakeOverhead, FakeWrist, make_env
@@ -345,6 +348,66 @@ def test_a_pick_point_under_the_desk_holds_the_arm():
     with pytest.raises(EvalFailure) as err:
         make_env(rig=RigConfig(desk_z=1.0))
     assert err.value.reason == "watchdog_floor"
+
+
+DROP = 0.044
+LOW = RigConfig(desk_z=-DROP)
+
+
+def test_a_lower_desk_lifts_the_arm_in_the_loops_world_and_not_on_the_wire():
+    level, _, _ = make_env()
+    env, _, _ = make_env(rig=LOW)
+    data, was = env.scene["robot"].data, level.scene["robot"].data
+    assert env.base_z == DROP and level.base_z == 0.0
+    assert torch.equal(data.joint_pos, was.joint_pos)
+    rise = (data.body_pos_w - was.body_pos_w)[0, 0].tolist()
+    assert rise == pytest.approx([0.0, 0.0, DROP], abs=1e-6)
+    wire, level_wire = env.wrist_camera_header()["pose"], level.wrist_camera_header()["pose"]
+    assert wire["pos"] == pytest.approx(level_wire["pos"]) and wire["quat"] == level_wire["quat"]
+
+
+def test_the_served_row_counts_the_targets_z_from_the_arms_base():
+    env, _, _ = make_env(rig=LOW)
+    rows = env.context_camera_box_target.copy()
+    assert np.array_equal(env.served_rows(rows), rows)  # no target yet
+    rows[0, 9:] = [0.2, 0.01, 0.005, 1.0, 0.0, 0.016, 0.005]
+    served = env.served_rows(rows)
+    assert served[0, 11] == pytest.approx(0.005 - DROP)
+    assert np.array_equal(np.delete(served, 11, 1), np.delete(rows, 11, 1))
+    level, _, _ = make_env()
+    assert level.served_rows(rows) is rows
+
+
+def test_the_floor_watchdog_follows_the_desk():
+    """The pick point 30 mm under the arm's base is under a level desk and over a lower one."""
+    ik, q = GlobalIK(), torch.tensor(HOME, dtype=torch.float64)
+    pick = pick_point(ik, HOME)
+    while pick[2] > -0.030:
+        q = snapped_arm(ik, q, (0.0, 0.0, -0.01))
+        pick = pick_point(ik, q.tolist())
+    clock = FakeClock()
+    with pytest.raises(EvalFailure) as err:
+        make_env(clock=clock, arm=FakeArm(clock, q=q.tolist()))
+    assert err.value.reason == "watchdog_floor"
+    env, arm, _ = make_env(clock=clock, arm=FakeArm(clock, q=q.tolist()), rig=LOW)
+    assert not env.holding and arm.holds == 0
+
+
+def test_a_solver_at_another_height_than_the_rigs_is_refused():
+    clock = FakeClock()
+    with pytest.raises(ValueError, match="base_z"):
+        RealEnv(
+            FakeArm(clock),
+            FakeOverhead(),
+            FakeWrist(),
+            LOW,
+            num_slots=2,
+            class_to_box=[0, 1, 2, 3],
+            episode_length_s=1.0,
+            clock=clock,
+            sleep=clock.sleep,
+            ik=GlobalIK(),
+        )
 
 
 def test_class_to_box_must_be_a_permutation_of_the_four_boxes():

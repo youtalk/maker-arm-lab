@@ -12,6 +12,7 @@ import sys
 import pytest
 
 from helpers import ROOT, load_script
+from maker_arm_lab.core.eval_loop import EvalFailure
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
 from real_fakes import FakeArm, FakeClock, make_env
 from test_perceived_loop import MS7D_ON
@@ -59,7 +60,7 @@ class _Operator:
         return self.lines.pop(0) if self.lines else ""
 
 
-def _fake_world(monkeypatch, rollout, closer=None):
+def _fake_world(monkeypatch, rollout, closer=None, config=None):
     env, arm, _ = make_env()
     closed = []
 
@@ -71,7 +72,7 @@ def _fake_world(monkeypatch, rollout, closer=None):
             policy=object(),
             budget=3,
             sheet={"class_to_box": [0, 1, 2, 3]},
-            config=RigConfig(),
+            config=config or RigConfig(),
             worker_id="fake",
             closers=[lambda: closed.append(1), *([closer] if closer else [])],
         )
@@ -185,6 +186,37 @@ def test_build_world_checks_the_served_inference_before_it_keeps_the_policy():
     body = [ast.unparse(statement) for statement in build.body]
     check = body.index("check_served_inference(server)")
     assert check < body.index("world['policy'] = TimedPolicy(server, env.ticks, env.trip)")
+
+
+@pytest.mark.parametrize("desk_z", [0.03, -44.0, math.nan])
+def test_a_desk_over_the_base_or_in_mm_is_refused(desk_z):
+    with pytest.raises(EvalFailure) as err:
+        real_eval_heap.check_desk(RigConfig(desk_z=desk_z))
+    assert err.value.reason == "desk_z"
+    real_eval_heap.check_desk(RigConfig(desk_z=-0.044))
+    real_eval_heap.check_desk(RigConfig())
+
+
+def test_build_world_checks_the_desk_before_it_connects_the_arm():
+    tree = ast.parse(SCRIPT.read_text())
+    build = next(n for n in tree.body if getattr(n, "name", None) == "build_world")
+    body = [ast.unparse(statement) for statement in build.body]
+    connect = next(i for i, text in enumerate(body) if "SdkArm.connect" in text)
+    assert body.index("check_desk(config)") < connect
+
+
+@pytest.mark.parametrize("desk_z, want", [(0.0, 0.0), (-0.044, 0.044)])
+def test_the_loop_takes_the_desks_drop_out_for_the_policy(monkeypatch, capsys, desk_z, want):
+    seen = {}
+
+    def finished(env, *args, **kwargs):
+        seen.update(kwargs)
+        return {"episodes": [], "steps_run": 0}
+
+    _fake_world(monkeypatch, finished, config=RigConfig(desk_z=desk_z))
+    assert real_eval_heap.main([*ARGS, "--release", "now"]) == 0
+    assert seen["level_desk"] == want
+    capsys.readouterr()
 
 
 @pytest.mark.parametrize("args", [["--heap_k", "10"], [*ARGS[:4], "--dilation", "1.5"]])

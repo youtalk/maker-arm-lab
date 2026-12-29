@@ -5,7 +5,10 @@ Policy S's served configuration (MS7j) on ``RealEnv``: the unchanged heap loop u
 ``perceived`` with every loop rule of S minus the image classifier (``SERVED_SWITCHES``,
 ``SERVED_RIG``, ``SERVED_ORACLE`` and ``SERVED_INFERENCE``) and the knob scales at ``all=0``,
 because the noise is the rig's own. The policy server (lerobot_stack) and the perception
-worker run on this host; the arm runs ``Tracking`` in the SDK's loop.
+worker run on this host; the arm runs ``Tracking`` in the SDK's loop. Every policy so far learned
+over a desk level with the arm's base, so the loop serves it with ``level_desk`` at the drop of
+the rig's desk (``desk_z`` in the rig JSON). Measure that height: a wrong value costs parts, and
+one that is too deep presses on the desk.
 
     source /opt/ros/jazzy/setup.zsh
     uv run python scripts/real_eval_heap.py --rig ~/data/maker-arm-ms5/rig.json \\
@@ -85,6 +88,11 @@ SERVED_INFERENCE = {"n_action_steps": 50, "action_warp": 1.5}
 SERVED_ORACLE = {"wall_band_cont": True}
 """The teacher's switches: MS7e's serving lever S3, the continuous jaws' landing band in the
 grasp model's wall test (docs/ms7e-widened-task.md)."""
+
+
+DESK_DROP_MAX_M = 0.10
+"""The deepest desk under the arm's base that ``check_desk`` takes. It catches a value in mm. The
+reads of ``level_desk`` cover 0.044 m."""
 
 
 class TokenArgumentParser(argparse.ArgumentParser):
@@ -167,6 +175,17 @@ def check_served_inference(server) -> None:
         raise EvalFailure("served_inference", f"server serves {served}, need {SERVED_INFERENCE}")
 
 
+def check_desk(rig) -> None:
+    """Refuse a rig whose desk no policy can be served over. ``level_desk`` takes the desk's drop
+    under the arm's base out, so the drop has to be 0 or more and in meters."""
+    if not 0.0 <= rig.base_z <= DESK_DROP_MAX_M:
+        raise EvalFailure(
+            "desk_z",
+            f"the rig's desk_z is {rig.desk_z}; it is the desk top's z in the arm's base frame in "
+            f"m, from -{DESK_DROP_MAX_M} to 0",
+        )
+
+
 def build_world(args, world: dict) -> None:
     """Fill ``world`` step by step, so that a failure halfway still finds the arm to hold."""
     import policy_client
@@ -183,6 +202,7 @@ def build_world(args, world: dict) -> None:
     from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import OracleRig
 
     config = RigConfig.from_json(Path(args.rig).expanduser()) if args.rig else RigConfig()
+    check_desk(config)
     sheet = json.loads(Path(args.sheet).expanduser().read_text())
     budget = cycle_budget(args.heap_k)
     world.update(config=config, sheet=sheet, budget=budget, closers=[])
@@ -351,6 +371,7 @@ def _run(args, world: dict, episode: list) -> int:
                 max_wall_minutes=wall,
                 perceived=True,
                 noise_scales=perception.parse_scales("all=0"),
+                level_desk=world["config"].base_z,
                 **SERVED_SWITCHES,
             )
             payload["real"] = real_block(args, world)
