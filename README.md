@@ -450,6 +450,13 @@ uv run python scripts/real_eval_heap.py --rig ~/data/maker-arm-ms5/rig.json \
     --sheet ~/data/maker-arm-ms5/sheets/e000.json --heap_k 10 --dilation 0.5 \
     --run_seed 20265100 --out ~/data/maker-arm-ms5/reads/e000.json   # EVAL_OK or EVAL_FAIL
 
+# The same with a pi0.5 policy adapted to the rig's own cameras (lerobot_stack/colab_rig_view.sh).
+# Its server first, on the merged checkpoint with n_action_steps 25 in its config.json:
+lerobot_stack/.venv-pi/bin/python lerobot_stack/pi05_server.py --checkpoint <merged> \
+    --noise_scale 0 --still_noise_scale 1.0 --jaw_noise_abs 1 --jaw_latch 15 \
+    --retry_noise_scale 1.0                                          # SERVER_READY
+uv run python scripts/real_eval_heap.py --policy pi05_rig --rig ...  # the rest as above
+
 # P7: the Conduit stream's stamp and photon latency methods.
 uv run python scripts/conduit_latency.py stamp --seconds 300 \
     --out ~/data/maker-arm-ms5/p7/stamp.json
@@ -458,6 +465,8 @@ uv run python scripts/conduit_latency.py photon --on_cmd '<light on>' --off_cmd 
 ```
 
 The rig's geometry and session settings are one JSON file, `real.rig.RigConfig` (`--rig`; the default is the nominal config). Five fields are placeholders a named step still measures: `overhead_pos`, `overhead_quat`, `wrist_rot` (the hand-eye rotation) and `wrist_device` wait on A2, and `tracking_params` waits on A1. `overhead_k` and `overhead_size` may stay unset, because Conduit's camera info supplies them. `wrist_k` and `wrist_size` are not calibrated yet: unset, the wrist source expects the simulated 224x224 view, so a real UVC camera needs both set, or every frame of another size is dropped and the frame-age watchdog holds the arm. `PICK_FLOOR_MARGIN_M` in `real/env.py` and the gripper motor's linear angle-to-opening map in `real/arm.py` are placeholders the same way, on A0 and A1 respectively.
+
+`--policy` names what the server serves, and the client refuses a server with other settings before it connects the arm. `act_s`, the default, is policy S in the simulator's nominal overhead view. `pi05_rig` learned the overhead view of a phone on a tripod at (0.65, 0, 0.95) m over the desk, looking back at x = 0.15 m, so the frame is warped to that view and the marker is drawn through it. The rig's `overhead_pos` must be within 0.06 m of that place on each axis, and the frame must cover the view. A forward of pi0.5 takes 0.12 to 0.17 s on an RTX 5090 and a refill runs up to two, so a tick that waited for one may take 0.4 s more than the 0.1 s cap. The arm holds its last row meanwhile.
 
 A frame older than 300 ms (counted from its arrival) pauses the episode instead of ending it: the arm holds its last row, and the loop resumes once both cameras deliver a fresh frame, or holds and ends with `EVAL_FAIL reason=watchdog_frame` after a 2 s pause (`STALE_WAIT_S` in `real/env.py`). The payload's `real.stale_pauses` counts the pauses. Over the home Wi-Fi the Conduit stream drops past 300 ms about once every few minutes.
 

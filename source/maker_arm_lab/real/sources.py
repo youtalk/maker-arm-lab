@@ -29,7 +29,7 @@ import numpy as np
 from PIL import Image
 
 from maker_arm_lab.real import camera_model
-from maker_arm_lab.real.camera_model import Pinhole, Pose, ViewWarp
+from maker_arm_lab.real.camera_model import OverheadView, Pinhole, Pose, ViewWarp
 from maker_arm_lab.real.frames import CameraInfo, DepthFrame, FrameBundle, JpegFrame
 from maker_arm_lab.real.perceive import camera_block
 
@@ -70,8 +70,18 @@ def decode_jpeg(data: bytes, reduce: int = 1) -> tuple[np.ndarray, tuple[int, in
 
 
 class ConduitOverhead:
-    def __init__(self, pose: Pose, camera: Pinhole | None = None, plane_z: float = 0.0):
+    """``emulates`` is the view its frames are warped to, which the env reads for the marker and
+    the context's camera row. None: the simulator's nominal view."""
+
+    def __init__(
+        self,
+        pose: Pose,
+        camera: Pinhole | None = None,
+        plane_z: float = 0.0,
+        emulates: OverheadView | None = None,
+    ):
         self.pose, self.plane_z = pose, float(plane_z)
+        self.emulates = camera_model.sim_view() if emulates is None else emulates
         self.frames = LatestFrame()
         self.camera: Pinhole | None = None
         self.warp: ViewWarp | None = None
@@ -86,7 +96,7 @@ class ConduitOverhead:
 
     def _use(self, camera: Pinhole) -> None:
         self.camera = camera
-        self.warp = camera_model.overhead_warp(camera, self.pose, self.plane_z)
+        self.warp = camera_model.overhead_warp(camera, self.pose, self.plane_z, self.emulates)
 
     def on_info(self, info: CameraInfo) -> None:
         camera = Pinhole.from_k(info.width, info.height, info.k)

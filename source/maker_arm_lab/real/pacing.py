@@ -82,12 +82,18 @@ class TickLog:
         return tick
 
 
-def over_cap(tick: Tick) -> str | None:
-    """None, or why the tick holds the arm."""
-    cap = PERCEPTION_TICK_CAP_S if tick.perception else TICK_CAP_S
+def _forwarded(tick: Tick) -> bool:
+    return tick.policy_ms is not None and tick.policy_ms > FORWARD_MS
+
+
+def over_cap(tick: Tick, forward_s: float = 0.0) -> str | None:
+    """None, or why the tick holds the arm. ``forward_s`` is what the policy's own forward may add
+    to either cap on a tick that ran one: 0 for a policy whose forward fits in them."""
+    forward = forward_s > 0.0 and _forwarded(tick)
+    cap = (PERCEPTION_TICK_CAP_S if tick.perception else TICK_CAP_S) + forward_s * forward
     if tick.duration_s <= cap:
         return None
-    kind = "perception tick" if tick.perception else "tick"
+    kind = ("forward " if forward else "") + ("perception tick" if tick.perception else "tick")
     return f"{kind} of {1e3 * tick.duration_s:.0f} ms over {1e3 * cap:.0f} ms"
 
 
@@ -107,11 +113,7 @@ def tick_summary(ticks: Sequence[Tick]) -> dict:
     ticks, and among the plain ones the forward ticks, each p50, p99 and max in ms."""
     plain = [1e3 * t.duration_s for t in ticks if not t.perception]
     seen = [1e3 * t.duration_s for t in ticks if t.perception]
-    forward = [
-        1e3 * t.duration_s
-        for t in ticks
-        if not t.perception and t.policy_ms is not None and t.policy_ms > FORWARD_MS
-    ]
+    forward = [1e3 * t.duration_s for t in ticks if not t.perception and _forwarded(t)]
     return {
         "plain_ms": _block(plain),
         "perception_ms": _block(seen),

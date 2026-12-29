@@ -11,7 +11,7 @@ import zmq
 from maker_arm_lab.assets.urdf_prep import ARM_JOINT_NAMES
 from maker_arm_lab.core.profile import gripper_angle, sim_profile
 from maker_arm_lab.real.arm import ArmReading
-from maker_arm_lab.real.camera_model import Pinhole, sim_overhead
+from maker_arm_lab.real.camera_model import Pinhole, sim_overhead, sim_view
 from maker_arm_lab.real.frames import FrameBundle
 from maker_arm_lab.real.perceive import camera_block, proto
 from maker_arm_lab.real.rig import RigConfig
@@ -173,6 +173,7 @@ class FakeOverhead:
         self.frames = _Fresh(self)
         self.warp = None
         self.error = None
+        self.emulates = sim_view()
 
     def bundle(self, latest):
         camera, pose = sim_overhead()
@@ -199,6 +200,7 @@ def make_env(
     episode_length_s=60.0,
     dilation=1.0,
     class_to_box=(0, 1, 2, 3),
+    forward_s=0.0,
 ):
     from maker_arm_lab.real.env import RealEnv
 
@@ -215,5 +217,6 @@ def make_env(
         dilation=dilation,
         clock=clock,
         sleep=clock.sleep,
+        forward_s=forward_s,
     )
     return env, arm, clock

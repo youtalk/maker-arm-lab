@@ -291,6 +291,38 @@ def test_a_tick_over_its_cap_holds_but_a_perception_tick_has_a_second():
     assert err.value.reason == "watchdog_tick" and arm.holds == 1
 
 
+def test_a_policy_with_a_long_forward_brings_its_own_cap():
+    env, arm, clock = make_env(forward_s=0.4)
+    env.ticks.note_policy(160.0)
+    clock.advance(0.45)
+    env.step(_action())
+    clock.advance(0.2)  # no forward in this one
+    with pytest.raises(EvalFailure) as err:
+        env.step(_action())
+    assert err.value.reason == "watchdog_tick" and arm.holds == 1
+
+
+def test_the_rig_view_moves_the_marker_and_the_context_row():
+    """The marker goes through the camera that the view emulates, and the camera row gives the
+    position that the policy's demonstrations gave."""
+    rows, marks, point = [], [], (0.195, 0.045, 0.01)
+    for view in (camera_model.sim_view(), camera_model.rig_view()):
+        overhead = FakeOverhead()
+        overhead.emulates = view
+        env, _, _ = make_env(overhead=overhead)
+        env.marker_points[0] = torch.tensor(point)
+        env.stamp_markers()
+        drawn = (env.obs_buf["images"]["overhead_rgb"][0].numpy() != 90).any(axis=2)
+        v, u = np.nonzero(drawn)
+        marks.append((u.mean() + 0.5, v.mean() + 0.5))
+        assert marks[-1] == pytest.approx(
+            camera_model.project(view.camera, view.pose, point), abs=1.0
+        )
+        rows.append(env.obs_buf["context"][0, :6].tolist())
+    assert abs(marks[0][1] - marks[1][1]) > 10.0
+    assert rows[0][0] - rows[1][0] == pytest.approx(0.139) and rows[0][1:] == rows[1][1:]
+
+
 def test_a_perception_tick_over_a_second_holds():
     env, arm, clock = make_env()
     env.ticks.note_perception()

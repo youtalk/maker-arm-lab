@@ -53,6 +53,19 @@ def test_the_caps_split_by_perception():
     assert "perception" in pacing.over_cap(pacing.Tick(1.1, True, None))
 
 
+def test_a_forward_tick_gets_the_policys_allowance():
+    forward, pop = 150.0, 0.01
+    assert "tick of 200 ms over 100 ms" == pacing.over_cap(pacing.Tick(0.2, False, forward))
+    assert pacing.over_cap(pacing.Tick(0.49, False, forward), 0.4) is None
+    over = pacing.over_cap(pacing.Tick(0.51, False, forward), 0.4)
+    assert over == "forward tick of 510 ms over 500 ms"
+    assert pacing.over_cap(pacing.Tick(1.3, True, forward), 0.4) is None
+    assert "1400 ms" in pacing.over_cap(pacing.Tick(1.5, True, forward), 0.4)
+    for policy_ms in (pop, None):  # no forward ran: the caps stay
+        assert "over 100 ms" in pacing.over_cap(pacing.Tick(0.2, False, policy_ms), 0.4)
+        assert "over 1000 ms" in pacing.over_cap(pacing.Tick(1.1, True, policy_ms), 0.4)
+
+
 def test_the_summary_reads_plain_perception_and_forward_ticks_apart():
     ticks = [pacing.Tick(0.0333, False, 0.01)] * 98 + [
         pacing.Tick(0.045, False, 20.0),

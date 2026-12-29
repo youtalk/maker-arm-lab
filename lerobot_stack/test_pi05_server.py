@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -73,6 +74,19 @@ def test_the_state_is_23_wide_with_the_roll_wrapped():
     assert sent["state"].shape == (1, 23)
     assert abs(sent["state"][0, 10] - (-0.01)) < 1e-6  # wrap(roll - pi)
     np.testing.assert_array_equal(sent["overhead"], arrays["overhead"])
+
+
+def test_a_reply_carries_the_time_of_the_forward_it_waited_for():
+    """The real client reads it to tell a forward from a queue pop."""
+    model, s = FakeModel(), server()
+
+    def slow(obs):
+        time.sleep(0.02)
+        return model(obs)
+
+    s._predict = slow
+    times = [s.process([(b"a", *step(0.1))])[0][0][1]["policy_ms"] for _ in range(2)]
+    assert times[0] >= 20.0 and times[1] == 0.0
 
 
 def test_lanes_with_empty_queues_share_one_forward_and_full_ones_wait_for_none():

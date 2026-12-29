@@ -30,9 +30,10 @@ caller sets once the worker client exists (``core.loop.backend_of``).
 an opening fraction), pushes one row due one period ahead on the arm clock, waits for the next
 tick and observes. After its last row the plan holds it, so a stalled loop holds the arm where
 the last command put it, as the lockstep simulator's time stands still. ``dilation`` below 1
-stretches the period (0.5 runs 15 steps a second, MS5 design section 8). The overhead view
-emulates the simulator's nominal overhead camera (``camera_model.sim_overhead``): the
-context's camera row is that camera's pose and the marker projects through it.
+stretches the period (0.5 runs 15 steps a second, MS5 design section 8). The overhead view is the
+one the policy learned, ``overhead.emulates`` (``camera_model.OverheadView``): the marker projects
+through its camera, and the context's camera row holds the position that the policy's
+demonstrations gave with it.
 
 Every step checks the watchdogs of MS5 design section 8. One that trips calls ``trip``: the
 arm holds (``arm.hold``) and ``EvalFailure("watchdog_<reason>")`` ends the run; a step after
@@ -219,6 +220,7 @@ class RealEnv:
         sleep=time.sleep,
         ik: GlobalIK | None = None,
         dynamics=None,
+        forward_s: float = 0.0,
     ):
         if not 0.0 < dilation <= 1.0:
             raise ValueError(f"dilation must be in (0, 1], got {dilation}")
@@ -259,6 +261,7 @@ class RealEnv:
         self.oracle_actor = torch.zeros(1, dtype=torch.int16)
         self.max_episode_length = round(float(episode_length_s) * pacing.CONTROL_HZ)
         self.dilation = float(dilation)
+        self.forward_s = float(forward_s)  # what a policy forward may add to a tick's cap
         self.period = 1.0 / (pacing.CONTROL_HZ * self.dilation)
         self.profile = _profile.sim_profile()
         self._arm_term = types.SimpleNamespace(
@@ -277,9 +280,9 @@ class RealEnv:
             raise ValueError(f"the solver's base_z is {self.ik.base_z}, the rig's {self.base_z}")
         self.dynamics = dynamics if dynamics is not None else dm.dynamics(dm.urdf_bodies())
         self.scene = _Scene(int(num_slots))
-        self._sim_camera, self._sim_pose = camera_model.sim_overhead()
+        self._view = overhead.emulates
         self.context_camera = np.array(
-            [[*cameras.OVERHEAD_CAM_POS, *rpy_from_quat(cameras.OVERHEAD_CAM_ROT)]],
+            [[*self._view.row_pos, *rpy_from_quat(cameras.OVERHEAD_CAM_ROT)]],
             dtype=np.float32,
         )
         self.context_box = np.zeros((1, 3), dtype=np.float32)
@@ -357,7 +360,7 @@ class RealEnv:
         self._targets.append(target)
         tick = self.ticks.close(self.pacer.wait())
         self._steps += 1
-        late = pacing.over_cap(tick)
+        late = pacing.over_cap(tick, self.forward_s)
         if late is not None:
             self.trip("tick", late)
         self._refresh(self.arm.read())
@@ -440,13 +443,14 @@ class RealEnv:
     def stamp_markers(self) -> None:
         """Observe the latest frames again (the frame-age watchdog at the policy call; the
         sources warp on arrival, so this is a copy), then stamp the frozen marker into the
-        overhead view, projected through the nominal camera the view emulates. ``core.loop``
+        overhead view, projected through the camera the view emulates. ``core.loop``
         calls it right before every policy call. A second stamp on the same frames writes the
         same pixels."""
         self._observe_images()
         if not bool(self.marker_points[0].isfinite().all()):
             return
-        uv = camera_model.project(self._sim_camera, self._sim_pose, self.marker_points[0].tolist())
+        point = self.marker_points[0].tolist()
+        uv = camera_model.project(self._view.camera, self._view.pose, point)
         if uv is not None:
             overlay.stamp_marker(self._overhead[0], *uv)
 
