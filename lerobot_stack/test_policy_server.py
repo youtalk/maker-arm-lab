@@ -250,7 +250,7 @@ def test_n_action_steps_override_alone():
 
 
 def test_temporal_ensembling_forces_single_step():
-    # lerobot 0.5.1 requires n_action_steps == 1 with temporal ensembling
+    # lerobot requires n_action_steps == 1 with temporal ensembling
     # (ACTConfig.__post_init__ raises otherwise); the helper encodes that
     # contract so the CLI cannot express an invalid pair.
     assert resolve_inference_overrides(None, 0.01, chunk_size=100) == {

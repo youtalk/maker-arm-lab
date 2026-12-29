@@ -45,3 +45,17 @@ CONTEXT_TARGET_NAMES = (
     "target_half_height",
 )
 CONTEXT_DIMS["camera_box_target"] = CONTEXT_DIMS["camera_box"] + len(CONTEXT_TARGET_NAMES)
+
+
+def base_frame_rows(rows, base_z: float):
+    """Context rows that end in the target channel, with the target's z counted from the arm's
+    base instead of the desk ``base_z`` m under it. At 0, or with no target channel, it returns
+    ``rows`` itself. A row of zeros names no target and stays. The simulator and the rig serve
+    their rows through it."""
+    width = len(CONTEXT_TARGET_NAMES)
+    if not base_z or rows.shape[-1] not in (width, CONTEXT_DIMS["camera_box_target"]):
+        return rows
+    out = rows.copy()
+    target = out[..., -width:]
+    target[..., 2] -= base_z * target.any(axis=-1)
+    return out

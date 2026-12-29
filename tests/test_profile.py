@@ -1,3 +1,5 @@
+import math
+
 import pytest
 import torch
 
@@ -11,7 +13,7 @@ def test_sim_profile_uses_urdf_limits_for_arm_joints_only():
     for j, (lo, hi) in zip(p["joints"][:6], limits):
         assert (j["q_lo"], j["q_hi"]) == (lo, hi)
     g = p["joints"][prof.GRIPPER_INDEX]
-    assert (g["q_lo"], g["q_hi"]) == (-2.092, -0.039)
+    assert (g["q_lo"], g["q_hi"]) == pytest.approx((math.radians(-96.0), math.radians(-2.5)))
 
 
 def test_sim_profile_refuses_calibrated_direction_or_offset():
@@ -28,18 +30,21 @@ def test_arm_gains_follow_the_profile_and_motor_ratings():
     assert gains["link_003_joint"] == {
         "kp": 150.0,
         "kd": 4.5,
-        "tau_max": 12.0,
+        "tau_max": 15.0,
         "effort_limit": 17.0,
     }
     assert gains["link_004_joint"] == {"kp": 90.0, "kd": 3.0, "tau_max": 10.0, "effort_limit": 17.0}
     assert gains["link_007_joint"] == {"kp": 30.0, "kd": 2.0, "tau_max": 4.0, "effort_limit": 14.0}
 
 
-def test_gripper_angle_is_linear_between_profile_endpoints():
+def test_gripper_angle_is_linear_from_the_closed_to_the_open_limit():
     p = prof.load_profile()
-    assert prof.gripper_angle(p, 0.0) == -2.092
-    assert prof.gripper_angle(p, 1.0) == -0.039
-    assert prof.gripper_angle(p, 0.5) == pytest.approx((-2.092 - 0.039) / 2)
+    g = p["joints"][prof.GRIPPER_INDEX]
+    # the vendor profile: angle 0 is the closed jaw, and the jaw opens toward negative angles
+    assert prof.gripper_closed_limit(p) == g["q_hi"] and prof.gripper_open_limit(p) == g["q_lo"]
+    assert prof.gripper_angle(p, 0.0) == g["q_hi"]
+    assert prof.gripper_angle(p, 1.0) == g["q_lo"]
+    assert prof.gripper_angle(p, 0.5) == pytest.approx((g["q_lo"] + g["q_hi"]) / 2)
 
 
 def test_clamp_joint_targets_flags_and_clamps_out_of_range_envs():

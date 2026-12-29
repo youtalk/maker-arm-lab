@@ -1,5 +1,6 @@
 """MS5 control plan task 11: ``scripts/real_ab_read.py``, the pre-registered adoption rule on
-three motion reads, and its one token line on every exit path."""
+the motion reads of the arms (``docs/ms5-foundations.md`` section 7.8), and its one token line
+on every exit path."""
 
 import copy
 import json
@@ -15,6 +16,8 @@ SCRIPT = ROOT / "scripts" / "real_ab_read.py"
 TOKENS = ("AB_OK", "AB_FAIL")
 BARS = {"yield_free_max_mm": 0.5, "yield_push_min_mm": 2.0}
 TARGETS = {"hold_jitter": 0.002, "stop_sway": 0.005, "free_residual_rms": 0.2, "tip_sway": 0.5}
+PULSE = [0.002, 0.003, None, None, None, None]
+"""``slow_pulse`` of the reads: two swept joints, rad."""
 """In section 5's units: rad for the motor metrics, N m for the residual, mm at the tip."""
 
 
@@ -50,20 +53,22 @@ def motion_read(
     yield_push=3.0,
     tip_sway=0.25,
     hold_joints=None,
+    pulse=PULSE,
     labels=("a.npz", "b.npz"),
 ):
-    """A ``maker-arm-lab/motion-read/3`` read with the pooled tip values given (mm), the
+    """A ``maker-arm-lab/motion-read/4`` read with the pooled tip values given (mm), the
     free residual on every joint (N m), 0.001 rad on every motor joint (``hold_joints`` six
     for ``hold_jitter``), and one traj segment per label."""
     six = [0.001] * 6
     return {
-        "schema": "maker-arm-lab/motion-read/3",
+        "schema": "maker-arm-lab/motion-read/4",
         "metrics": {
             "tracking_rms": _metric(six, tracking),
             "stop_sway": _metric(six, stop),
             "hold_jitter": _metric(six if hold_joints is None else hold_joints, hold),
             "hold_drift": _metric(six, 0.05),
             "free_residual_rms": _metric(None if residual is None else [residual] * 6),
+            "slow_pulse": _metric(pulse),
             "yield_free_mm": _metric(six, yield_free),
             "yield_push_mm": _metric(six, yield_push),
             "drag_free": _metric([0.1] * 6),
@@ -81,11 +86,17 @@ def _write(path, data):
     return path
 
 
-def _ab(tmp_path, arm1, arm2, arm3, targets=None):
+def _ab(tmp_path, arm1r, arm2, arm3, targets=None, arm1=None, repeats=None):
+    """The A/B of ``dob`` (arm 2 against arm 1r) and ``mlp`` (arm 3 against arm 2), and of
+    ``ripple`` when ``arm1`` is given. ``repeats`` is arm -> its two repeat reads."""
     targets = {"targets": TARGETS, "bars": BARS} if targets is None else targets
     args = []
-    for name, data in (("arm1", arm1), ("arm2", arm2), ("arm3", arm3)):
-        args += [f"--{name}", _write(tmp_path / f"{name}.json", data)]
+    for name, data in (("arm1", arm1), ("arm1r", arm1r), ("arm2", arm2), ("arm3", arm3)):
+        if data is not None:
+            args += [f"--{name}", _write(tmp_path / f"{name}.json", data)]
+    for name, two in (repeats or {}).items():
+        files = [_write(tmp_path / f"{name}_rep{k}.json", data) for k, data in enumerate(two)]
+        args += [f"--{name}_repeats", *files]
     args += ["--targets", _write(tmp_path / "targets.json", targets)]
     out = tmp_path / "ab.json"
     code, tokens, err = _run([*args, "--out", out])
@@ -107,11 +118,11 @@ def test_the_ab_read_adopts_a_layer_that_meets_every_rule(tmp_path):
     assert code == 0 and token.startswith("AB_OK "), token
     payload = _payload(token)
     assert payload["adopted"] == {"dob": True, "mlp": True}
-    assert payload["table"]["tip_sway"] == {"arm1": 0.30, "arm2": 0.25, "arm3": 0.24}
+    assert payload["table"]["tip_sway"] == {"arm1r": 0.30, "arm2": 0.25, "arm3": 0.24}
     assert payload["table"]["free_residual_rms"]["arm3"] == pytest.approx(0.10)
     body = json.loads(out.read_text())
-    assert body["schema"] == "maker-arm-lab/ab-read/1"
-    assert body["layers"]["dob"]["against"] == "arm1"
+    assert body["schema"] == "maker-arm-lab/ab-read/2"
+    assert body["layers"]["dob"]["against"] == "arm1r" and "ripple" not in body["layers"]
     assert body["layers"]["mlp"]["against"] == "arm2"
     checks = body["layers"]["mlp"]["checks"]
     assert {c["check"] for c in checks} == {
@@ -140,13 +151,15 @@ def test_the_ab_read_rejects_a_layer_that_breaks_the_push_yield(tmp_path):
 
 def test_a_layer_must_meet_every_target_and_be_no_worse(tmp_path):
     arm1 = motion_read(tracking=0.8, tip_sway=0.25)
-    arm2 = motion_read(tracking=0.81, tip_sway=0.6)  # worse tracking, a target missed
+    # worse tracking and a worse pulse on one swept joint, and a target missed
+    arm2 = motion_read(tracking=0.81, tip_sway=0.6, pulse=[0.002, 0.0031, None, None, None, None])
     arm3 = motion_read(tracking=0.81, residual=0.15)  # not lower than arm 2's
     code, token, out = _ab(tmp_path, arm1, arm2, arm3)
     assert code == 0 and _payload(token)["adopted"] == {"dob": False, "mlp": False}
     body = json.loads(out.read_text())
     dob, mlp = _failed(body, "dob"), _failed(body, "mlp")
     assert dob[("no_worse", "tracking_rms")] == "failed"
+    assert dob[("no_worse", "slow_pulse")] == "failed" and dob[("no_worse", "stop_sway")] == "met"
     assert dob[("target", "tip_sway")] == "failed"
     assert dob[("target", "hold_jitter")] == "met"
     assert mlp[("lower", "free_residual_rms")] == "failed"
@@ -168,17 +181,17 @@ def test_a_motor_target_reads_the_largest_joint_in_rad(tmp_path):
 
 
 def test_a_missing_value_fails_its_check_and_never_passes(tmp_path):
-    arm1 = motion_read(tip_sway=None)
+    arm1 = motion_read(tip_sway=None, pulse=[None] * 6)  # no sweep in the arm before
     arm2 = motion_read()
     arm3 = motion_read(residual=None)
     code, token, out = _ab(tmp_path, arm1, arm2, arm3)
     assert code == 0 and _payload(token)["adopted"] == {"dob": False, "mlp": False}
     body = json.loads(out.read_text())
-    assert _failed(body, "dob")[("no_worse", "tip_sway")] == "missing"
+    assert _failed(body, "dob")[("no_worse", "slow_pulse")] == "missing"
     mlp = _failed(body, "mlp")
     assert mlp[("lower", "free_residual_rms")] == "missing"
     assert mlp[("target", "free_residual_rms")] == "missing"
-    assert body["table"]["tip_sway"]["arm1"] is None
+    assert body["table"]["tip_sway"]["arm1r"] is None
 
 
 def test_the_free_yield_bar_binds(tmp_path):
@@ -233,6 +246,60 @@ def test_an_argparse_error_prints_one_token(tmp_path):
     code, tokens, _ = _run(["--arm1", tmp_path / "a.json"])
     assert code == 2 and len(tokens) == 1
     assert _payload(tokens[0])["reason"] == "usage"
+
+
+def test_one_ab_judges_only_the_layers_whose_two_arms_are_given(tmp_path):
+    """The ripple A/B: arm 1 and arm 1r alone. An arm with no arm before it judges nothing."""
+    arm1 = motion_read(stop=0.3, pulse=[0.004, 0.006, None, None, None, None])
+    code, token, out = _ab(tmp_path, motion_read(), None, None, arm1=arm1)
+    assert code == 0 and _payload(token)["adopted"] == {"ripple": True}
+    body = json.loads(out.read_text())
+    assert body["layers"]["ripple"]["against"] == "arm1" and set(body["layers"]) == {"ripple"}
+    assert body["table"]["slow_pulse"] == {"arm1": 0.006, "arm1r": 0.003}
+    assert set(body["inputs"]) == {"arm1", "arm1r", "targets"}
+    (tmp_path / "ab.json").unlink()
+    code, token, _ = _ab(tmp_path, None, None, motion_read(), arm1=arm1)  # arm 1 and arm 3
+    assert code == 1 and _payload(token)["reason"] == "usage"
+
+
+def test_the_spread_of_two_repeats_is_the_no_worse_tolerance(tmp_path):
+    """Arm 2 tracks 0.03 mm worse than arm 1r. The two repeats of arm 1r differ by 0.05 mm,
+    so that is no worse; with repeats that agree, it is worse."""
+    before, arm = motion_read(tracking=0.80), motion_read(tracking=0.83)
+    wide = [motion_read(tracking=0.78), motion_read(tracking=0.83)]
+    code, token, out = _ab(tmp_path, before, arm, None, repeats={"arm1r": wide})
+    assert code == 0 and _payload(token)["adopted"] == {"dob": True}
+    body = json.loads(out.read_text())
+    (check,) = [c for c in body["layers"]["dob"]["checks"] if c["metric"] == "tracking_rms"]
+    assert check["tolerance"] == pytest.approx(0.05) and check["reason"] == "met"
+    assert len(body["inputs"]["arm1r_repeats"]) == 2
+    (tmp_path / "ab.json").unlink()
+    tight = [motion_read(tracking=0.80), motion_read(tracking=0.80)]
+    code, token, _ = _ab(tmp_path, before, arm, None, repeats={"arm1r": tight})
+    assert _payload(token)["adopted"] == {"dob": False}
+    (tmp_path / "ab.json").unlink()
+    code, token, out = _ab(tmp_path, before, arm, None)  # no repeats: no tolerance
+    assert _payload(token)["adopted"] == {"dob": False}
+    (check,) = [
+        c
+        for c in json.loads(out.read_text())["layers"]["dob"]["checks"]
+        if c["metric"] == "tracking_rms"
+    ]
+    assert check["tolerance"] == 0.0
+
+
+def test_an_arm_that_ran_the_set_more_often_still_matches(tmp_path):
+    """Earlier, earlier, later, earlier, later: arm 1r holds each label three times and arm 2
+    twice. A read with another mix of labels is refused."""
+    labels = ("a.npz", "b.npz")
+    code, token, _ = _ab(
+        tmp_path, motion_read(labels=labels * 3), motion_read(labels=labels * 2), None
+    )
+    assert code == 0 and _payload(token)["adopted"] == {"dob": True}
+    (tmp_path / "ab.json").unlink()
+    mixed = motion_read(labels=("a.npz", "a.npz", "b.npz"))
+    code, token, _ = _ab(tmp_path, motion_read(labels=labels * 3), mixed, None)
+    assert code == 1 and _payload(token)["reason"] == "trajectory_set"
 
 
 def test_the_metric_copies_match_the_motion_read():

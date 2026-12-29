@@ -17,6 +17,12 @@ them), so the loop, ``OracleRig`` and the scripts run unchanged:
   truth: the loop's metrics and the rig's episode stats read these and count no stow. The
   operator counts the boxes (MS5 design section 7.1); the loop's census gives the cycles.
 
+Heights. The world of the loop has its z = 0 on the desk top, as the simulator's does, and the
+arm's base origin stands ``base_z`` m over it (``RigConfig.desk_z``, negated). So the loop's desk
+constants hold on any mounting plate. The FK, the marker and ``context_target`` count from the
+desk. The rig JSON, ``served_rows`` and every pose on the perception worker's wire stay in the
+arm's base frame, and ``real.perceive`` lifts the worker's points by ``base_z``.
+
 The loop's perception is ``perception_backend`` (``real.perceive.RealPerception``), which the
 caller sets once the worker client exists (``core.loop.backend_of``).
 
@@ -24,10 +30,10 @@ caller sets once the worker client exists (``core.loop.backend_of``).
 an opening fraction), pushes one row due one period ahead on the arm clock, waits for the next
 tick and observes. After its last row the plan holds it, so a stalled loop holds the arm where
 the last command put it, as the lockstep simulator's time stands still. ``dilation`` below 1
-stretches the period (0.5 runs 15 steps a second, MS5 design section 8). The overhead view
-emulates the simulator's nominal overhead camera (``camera_model.sim_overhead``) moved back
-by the rig's ``overhead_back_m`` (the B2 view): the
-context's camera row is that camera's pose and the marker projects through it.
+stretches the period (0.5 runs 15 steps a second, MS5 design section 8). The overhead view is the
+one the policy learned, ``overhead.emulates`` (``camera_model.OverheadView``): the marker projects
+through its camera, and the context's camera row holds the position that the policy's
+demonstrations gave with it.
 
 Every step checks the watchdogs of MS5 design section 8. One that trips calls ``trip``: the
 arm holds (``arm.hold``) and ``EvalFailure("watchdog_<reason>")`` ends the run; a step after
@@ -86,7 +92,7 @@ from maker_arm_lab.core.global_ik import GlobalIK
 from maker_arm_lab.core.parts import Part
 from maker_arm_lab.core.perception import PARKED_CENTRE
 from maker_arm_lab.core.quat import rpy_from_quat
-from maker_arm_lab.mj.context_names import CONTEXT_CAMERA_NAMES, CONTEXT_DIMS
+from maker_arm_lab.mj.context_names import CONTEXT_CAMERA_NAMES, CONTEXT_DIMS, base_frame_rows
 from maker_arm_lab.real import camera_model, pacing
 from maker_arm_lab.real.arm import (
     contact_residual,
@@ -214,6 +220,7 @@ class RealEnv:
         sleep=time.sleep,
         ik: GlobalIK | None = None,
         dynamics=None,
+        forward_s: float = 0.0,
     ):
         if not 0.0 < dilation <= 1.0:
             raise ValueError(f"dilation must be in (0, 1], got {dilation}")
@@ -254,6 +261,7 @@ class RealEnv:
         self.oracle_actor = torch.zeros(1, dtype=torch.int16)
         self.max_episode_length = round(float(episode_length_s) * pacing.CONTROL_HZ)
         self.dilation = float(dilation)
+        self.forward_s = float(forward_s)  # what a policy forward may add to a tick's cap
         self.period = 1.0 / (pacing.CONTROL_HZ * self.dilation)
         self.profile = _profile.sim_profile()
         self._arm_term = types.SimpleNamespace(
@@ -266,12 +274,15 @@ class RealEnv:
         self.termination_manager = types.SimpleNamespace(
             active_terms=["time_out", "success"], get_term=lambda name: self._success
         )
-        self.ik = ik if ik is not None else GlobalIK()
+        self.base_z = rig.base_z
+        self.ik = ik if ik is not None else GlobalIK(base_z=self.base_z)
+        if self.ik.base_z != self.base_z:
+            raise ValueError(f"the solver's base_z is {self.ik.base_z}, the rig's {self.base_z}")
         self.dynamics = dynamics if dynamics is not None else dm.dynamics(dm.urdf_bodies())
         self.scene = _Scene(int(num_slots))
-        self._sim_camera, self._sim_pose = camera_model.sim_overhead(rig.overhead_back_m)
+        self._view = overhead.emulates
         self.context_camera = np.array(
-            [[*self._sim_pose.pos, *rpy_from_quat(cameras.OVERHEAD_CAM_ROT)]],
+            [[*self._view.row_pos, *rpy_from_quat(cameras.OVERHEAD_CAM_ROT)]],
             dtype=np.float32,
         )
         self.context_box = np.zeros((1, 3), dtype=np.float32)
@@ -349,7 +360,7 @@ class RealEnv:
         self._targets.append(target)
         tick = self.ticks.close(self.pacer.wait())
         self._steps += 1
-        late = pacing.over_cap(tick)
+        late = pacing.over_cap(tick, self.forward_s)
         if late is not None:
             self.trip("tick", late)
         self._refresh(self.arm.read())
@@ -379,8 +390,8 @@ class RealEnv:
         data.body_pos_w[0, 0] = pos.float()
         data.body_quat_w[0, 0] = torch.tensor(camera_model.matrix_quat(rot.numpy()))
         pick = pick_point(self.ik, reading.q)
-        if pick[2] < self.rig.desk_z - PICK_FLOOR_MARGIN_M:
-            self.trip("floor", f"the FK pick point is at z {pick[2]:.4f} m")
+        if pick[2] < -PICK_FLOOR_MARGIN_M:
+            self.trip("floor", f"the FK pick point is at z {pick[2]:.4f} m from the desk")
         self._overhead_latest, self._wrist_latest = self._observe_images()
 
     def _observe_images(self) -> tuple:
@@ -432,13 +443,14 @@ class RealEnv:
     def stamp_markers(self) -> None:
         """Observe the latest frames again (the frame-age watchdog at the policy call; the
         sources warp on arrival, so this is a copy), then stamp the frozen marker into the
-        overhead view, projected through the nominal camera the view emulates. ``core.loop``
+        overhead view, projected through the camera the view emulates. ``core.loop``
         calls it right before every policy call. A second stamp on the same frames writes the
         same pixels."""
         self._observe_images()
         if not bool(self.marker_points[0].isfinite().all()):
             return
-        uv = camera_model.project(self._sim_camera, self._sim_pose, self.marker_points[0].tolist())
+        point = self.marker_points[0].tolist()
+        uv = camera_model.project(self._view.camera, self._view.pose, point)
         if uv is not None:
             overlay.stamp_marker(self._overhead[0], *uv)
 
@@ -449,6 +461,11 @@ class RealEnv:
         )
         self.context_box[i] = poses[i, box]
         self.context_camera_box_target[i, 6:9] = self.context_box[i]
+
+    def served_rows(self, rows: np.ndarray) -> np.ndarray:
+        """Context rows as the policy sees them, the target's z in the arm's base frame
+        (``mj.env``'s rule)."""
+        return base_frame_rows(rows, self.base_z)
 
     def arm_torques(self, i: int) -> tuple[torch.Tensor, ...]:
         """MS7d L6 and L7 on the rig: the contact residual (``real.arm``), the model's gravity
@@ -478,10 +495,10 @@ class RealEnv:
         return self._wrist_latest.raw
 
     def wrist_camera_header(self) -> dict:
-        """The wrist camera now: FK to ``grasp_center``, back to ``link_007``, then the mount
-        (``robots.frames``) and the rig's hand-eye rotation."""
+        """The wrist camera now, in the arm's base frame: FK to ``grasp_center``, back to
+        ``link_007``, then the mount (``robots.frames``) and the rig's hand-eye rotation."""
         pos, rot = self._tool
-        link = pos - rot @ self._gc_in_wrist
+        link = pos - np.array([0.0, 0.0, self.base_z]) - rot @ self._gc_in_wrist
         cam_pos = link + rot @ np.asarray(WRIST_CAM_POS_IN_WRIST)
         cam_rot = (
             rot

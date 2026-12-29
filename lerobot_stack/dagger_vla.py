@@ -129,9 +129,14 @@ def merge(roots: list[Path], out: Path) -> None:
 
 
 def mismatches(out: Path, corpus: Path) -> list[str]:
-    """What of ``out``'s format differs from the corpus's."""
+    """What of ``out``'s format differs from the corpus's. LeRobot's own comparison of the features
+    leaves out how the videos were encoded, which 0.7.1 records there and 0.5.1 did not."""
+    from lerobot.datasets.feature_utils import features_equal_for_merge
+
     info, want = (json.loads((r / "meta/info.json").read_text()) for r in (out, corpus))
-    bad = [k for k in ("features", "fps", "codebase_version", "robot_type") if info[k] != want[k]]
+    bad = [k for k in ("fps", "codebase_version", "robot_type") if info[k] != want[k]]
+    if not features_equal_for_merge(info["features"], want["features"]):
+        bad.insert(0, "features")
     for name in ("meta/action_space.json", "meta/stats.json"):
         if (out / name).read_bytes() != (corpus / name).read_bytes():
             bad.append(name)
