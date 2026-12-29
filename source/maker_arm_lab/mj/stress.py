@@ -1,5 +1,7 @@
 """MS7j stress block: the real-arm conditions the readiness suite turns on, all off by default.
-MS7k adds two knobs at the end: ``track_lag_ms`` and ``couple_overhead``.
+MS7k adds two knobs: ``track_lag_ms`` and ``couple_overhead``. Two more record and read in the
+view of a rig whose cameras stand elsewhere: ``native_view`` and ``camera_spread``. The last two
+are a desk under the arm's base: ``desk_drop`` and ``desk_row``.
 
 ``Stress.block()`` names only the knobs off their default, so a run with every knob off writes no
 ``stress`` key and stays byte-identical to main. ``scripts/run_gate_eval.py`` keeps a stdlib copy
@@ -15,6 +17,13 @@ from maker_arm_lab.core.quat import quat_mul
 WARP_SOURCE_PX = 448
 """Under ``--warp_back``, a moved camera renders at this size, and ``ViewWarp`` with
 ``supersample=2`` takes it back to the 224 px nominal view."""
+
+SPREAD_DEG = 2.0
+SPREAD_OVERHEAD_M = 0.02
+SPREAD_WRIST_M = 0.005
+"""``--camera_spread 1``: the half ranges of the uniform turn and shift, per axis, that each
+episode adds to the pose of each camera. INITIAL: the camera calibration of the assembled arm
+measures them. The old arm's joint zeros were off by up to 5.1 degrees, so a run may want 2."""
 
 
 def offset_rotation(rot_wxyz, rx: float, ry: float, rz: float) -> tuple[float, ...]:
@@ -56,6 +65,34 @@ class Stress:
     # ``--marker_bias`` measures the shift and takes it off the parts, but not off the boxes.
     # Shifts only: the three angles of ``overhead_offset`` must be zero.
     couple_overhead: bool = False
+    # The moved cameras are the rig's own, and the rig knows their poses: the frames stay as
+    # rendered, with no warp to the nominal view, and the target marker is projected through the
+    # moved overhead camera. The context row keeps the nominal pose, which the corpus statistics
+    # cover, so only the pixels tell a policy where the camera stands.
+    native_view: bool = False
+    # Each episode turns and shifts both cameras by ``draw_spread``, on top of the offsets. The
+    # draws come from an rng of their own, so the same seeds give the same scenes at any spread.
+    camera_spread: float = 0.0
+    # m, how far the desk lies under the arm base's origin. The simulator's desk is level with it,
+    # and a real arm on its own plate stands 0.034 to 0.044 m higher. The scene keeps its frame
+    # (desk top at z = 0) and the arm rises with the overhead camera, whose pose is calibrated
+    # against the arm. The served and recorded rows stay in the arm's base frame, where the target
+    # part's z then falls by the drop.
+    desk_drop: float = 0.0
+    # Under ``desk_drop``, the target row's z counts from the desk instead, as in a corpus
+    # recorded on a level desk.
+    desk_row: bool = False
+
+    def draw_spread(self, rng) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        """One episode's (overhead, wrist) spread in the units of the offsets. With the knob off
+        it is zero and draws nothing."""
+        if not self.camera_spread:
+            return (0.0,) * 6, (0.0,) * 6
+        s = self.camera_spread
+        return tuple(
+            tuple(rng.uniform(-r, r) * s for r in (SPREAD_DEG,) * 3 + (shift,) * 3)
+            for shift in (SPREAD_OVERHEAD_M, SPREAD_WRIST_M)
+        )
 
     def block(self) -> dict:
         """The knobs off their default as JSON values, ``{}`` when all are off."""
@@ -67,7 +104,10 @@ class Stress:
         return out
 
     def overhead_camera_on(self) -> bool:
-        return bool(self.overhead_offset) or self.overhead_fov_delta != 0.0
+        return bool(self.overhead_offset or self.overhead_fov_delta or self.camera_spread)
+
+    def wrist_camera_on(self) -> bool:
+        return bool(self.wrist_offset or self.wrist_fov_delta or self.camera_spread)
 
     def perceived_shift(self) -> tuple[float, float, float]:
         """m, world (x, y, z): what ``couple_overhead`` adds to every perceived overhead
@@ -127,6 +167,24 @@ def add_stress_arguments(parser) -> None:
         action="store_true",
         help="MS7k: the overhead shift also moves every perceived position by -d",
     )
+    parser.add_argument(
+        "--native_view",
+        action="store_true",
+        help="the moved cameras are the rig's own: no warp back, the marker in the moved view",
+    )
+    parser.add_argument(
+        "--camera_spread",
+        type=float,
+        default=0.0,
+        help=f"each episode moves both cameras by up to this many times {SPREAD_DEG:g} deg, "
+        f"{SPREAD_OVERHEAD_M:g} m (overhead) and {SPREAD_WRIST_M:g} m (wrist) an axis",
+    )
+    parser.add_argument(
+        "--desk_drop", type=float, default=0.0, help="m, the desk under the arm base's origin"
+    )
+    parser.add_argument(
+        "--desk_row", action="store_true", help="--desk_drop: the target row's z from the desk"
+    )
 
 
 def _offset(text: str, name: str) -> tuple[float, ...]:
@@ -155,35 +213,51 @@ def stress_from_args(args) -> Stress:
                 ("hard_light", False),
                 ("track_lag_ms", 0.0),
                 ("couple_overhead", False),
+                ("native_view", False),
+                ("camera_spread", 0.0),
+                ("desk_drop", 0.0),
+                ("desk_row", False),
             )
         },
         overhead_offset=_offset(getattr(args, "overhead_offset", ""), "overhead_offset"),
         wrist_offset=_offset(getattr(args, "wrist_offset", ""), "wrist_offset"),
     )
     fov = stress.overhead_fov_delta != 0.0 or stress.wrist_fov_delta != 0.0
-    if fov and not stress.warp_back:
+    if fov and not (stress.warp_back or stress.native_view):
         raise ValueError(
-            "a fov delta needs --warp_back: the real path always warps to the sim view"
+            "a fov delta needs --warp_back, the real path to the sim view, or --native_view"
         )
     if stress.warp_back and not (stress.overhead_offset or stress.wrist_offset or fov):
         raise ValueError("--warp_back needs a camera offset or a fov delta")
+    if stress.warp_back and (stress.native_view or stress.camera_spread):
+        raise ValueError("--warp_back refuses --native_view and --camera_spread")
+    if stress.native_view and not (stress.overhead_camera_on() or stress.wrist_camera_on()):
+        raise ValueError("--native_view needs a camera offset, a fov delta or --camera_spread")
     if not 0 <= stress.jpeg_quality <= 100:
         raise ValueError("--jpeg_quality must lie in 0 to 100")
     floats = (stress.sparse_gap, stress.overhead_fov_delta, stress.wrist_fov_delta)
     floats += (stress.blur_sigma, stress.exposure_stops, *stress.overhead_offset)
-    floats += (stress.track_lag_ms,)
+    floats += (stress.track_lag_ms, stress.camera_spread, stress.desk_drop)
     if not all(math.isfinite(v) for v in floats + stress.wrist_offset):
         raise ValueError("the stress knobs must be finite")
     if stress.sparse_gap < 0 or stress.blur_sigma < 0 or stress.obs_delay < 0:
         raise ValueError("--sparse_gap, --blur_sigma and --obs_delay must not be negative")
     if stress.track_lag_ms < 0:
         raise ValueError("--track_lag_ms must not be negative")
+    if stress.camera_spread < 0:
+        raise ValueError("--camera_spread must not be negative")
+    if stress.desk_drop < 0:
+        raise ValueError("--desk_drop must not be negative")
+    if stress.desk_row and not stress.desk_drop:
+        raise ValueError("--desk_row needs --desk_drop")
     if stress.couple_overhead:
         o = stress.overhead_offset
         if not o or any(o[:3]) or not any(o[3:]):
             raise ValueError("--couple_overhead needs an --overhead_offset shift and no angle")
         if stress.warp_back:
             raise ValueError("--couple_overhead refuses --warp_back: the error is uncorrected")
+        if stress.native_view or stress.camera_spread:
+            raise ValueError("--couple_overhead refuses --native_view and --camera_spread")
         if not getattr(args, "perceived", False):
             raise ValueError("--couple_overhead moves the perceived state: it needs --perceived")
         if getattr(args, "classifier", ""):

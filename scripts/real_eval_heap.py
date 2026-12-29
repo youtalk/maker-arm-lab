@@ -1,11 +1,20 @@
 """The heap gate client on the real arm (MS5 design sections 4.2, 7 and 8): one process runs
 one real episode.
 
-Policy S's served configuration (MS7j) on ``RealEnv``: the unchanged heap loop under
-``perceived`` with every loop rule of S minus the image classifier (``SERVED_SWITCHES``,
-``SERVED_RIG``, ``SERVED_ORACLE`` and ``SERVED_INFERENCE``) and the knob scales at ``all=0``,
-because the noise is the rig's own. The policy server (lerobot_stack) and the perception
-worker run on this host; the arm runs ``Tracking`` in the SDK's loop.
+``RealEnv`` under the unchanged heap loop with ``perceived``, every loop rule of policy S (MS7j)
+minus the image classifier (``SERVED_SWITCHES``, ``SERVED_RIG`` and ``SERVED_ORACLE``) and the
+knob scales at ``all=0``, because the noise is the rig's own. The policy server (lerobot_stack)
+and the perception worker run on this host; the arm runs ``Tracking`` in the SDK's loop.
+``--policy`` names what the server serves (``POLICIES``), and the client refuses a server with
+other settings before it connects the arm:
+
+- ``act_s`` (the default): policy S, in the simulator's nominal overhead view;
+- ``pi05_rig``: a pi0.5 policy adapted to the rig's own cameras
+  (``lerobot_stack/colab_rig_view.sh``), in the overhead view that it learned.
+
+Every policy so far learned over a desk level with the arm's base, so the loop serves it with
+``level_desk`` at the drop of the rig's desk (``desk_z`` in the rig JSON). Measure that height: a
+wrong value costs parts, and one that is too deep presses on the desk.
 
     source /opt/ros/jazzy/setup.zsh
     uv run python scripts/real_eval_heap.py --rig ~/data/maker-arm-ms5/rig.json \\
@@ -22,13 +31,14 @@ operator's box count grades the episode, and the payload says ``real.graded: fal
 """
 
 import argparse
+import gc
 import json
 import os
 import random
 import signal
 import sys
 import traceback
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,9 +92,60 @@ SERVED_RIG = {"release_lean": True, "carry_via": True, "passenger_check": True}
 SERVED_INFERENCE = {"n_action_steps": 50, "action_warp": 1.5}
 """What the policy server must serve with: start it with ``--n_action_steps 50 --action_warp
 1.5``. The client refuses any other server."""
+SERVED_PI05_INFERENCE = {
+    "n_action_steps": 25,
+    "action_warp": 1.0,
+    "num_inference_steps": 10,
+    "noise_scale": 0.0,
+    "jaw_noise_abs": 1.0,
+    "still_noise_scale": 1.0,
+    "still_rad": 0.15,
+    "still_open": 0.9,
+    "retry_noise_scale": 1.0,
+    "jaw_latch": 15,
+}
+"""The same for ``pi05_rig``, as ``lerobot_stack/colab_rig_view.sh`` read it: a merged checkpoint
+whose ``config.json`` has ``n_action_steps`` 25, behind ``pi05_server.py --noise_scale 0
+--still_noise_scale 1.0 --jaw_noise_abs 1 --jaw_latch 15 --retry_noise_scale 1.0``."""
+SERVED_PI05_SWITCHES = {**SERVED_SWITCHES, "retry_noise_at": 20, "guard_margin": 0.020}
+"""S's switches and the two that the pi0.5 reads add (MS7h)."""
+PI05_FORWARD_S = 0.4
+"""What a refill of the pi0.5 queue may add to a tick. It runs up to two forwards, because a still
+chunk is drawn again, and one took at most 166 ms on an idle RTX 5090
+(docs/ms7k-pi05-accuracy-sim2real.md, section 7). The arm holds its last row meanwhile, as through
+a perception call."""
 SERVED_ORACLE = {"wall_band_cont": True}
 """The teacher's switches: MS7e's serving lever S3, the continuous jaws' landing band in the
 grasp model's wall test (docs/ms7e-widened-task.md)."""
+
+
+@dataclass(frozen=True)
+class Served:
+    """How the client serves one policy."""
+
+    inference: dict
+    switches: dict
+    rig_view: bool = False
+    """It learned the overhead view of the rig (``camera_model.rig_view``), not the simulator's."""
+    forward_s: float = 0.0
+    """What its forward may add to a tick's cap (``pacing.over_cap``)."""
+
+
+POLICIES = {
+    "act_s": Served(SERVED_INFERENCE, SERVED_SWITCHES),
+    "pi05_rig": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, True, PI05_FORWARD_S),
+}
+
+DESK_DROP_MAX_M = 0.10
+"""The deepest desk under the arm's base that ``check_desk`` takes. It catches a value in mm. The
+reads of ``level_desk`` cover 0.044 m."""
+OVERHEAD_OFF_MAX_M = 0.06
+"""How far from the learned place the overhead camera may stand for ``pi05_rig``, per axis. The
+reads at ``--camera_spread 3`` moved it by up to this. The warp corrects the turn and the desk
+plane, so what is left is the parallax of what stands over the desk."""
+OVERHEAD_COVERAGE_MIN = 0.99
+"""The least share of the ``pi05_rig`` view that the camera's frame must cover. The rest is black,
+which the policy never saw."""
 
 
 class TokenArgumentParser(argparse.ArgumentParser):
@@ -95,6 +156,9 @@ class TokenArgumentParser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = TokenArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--policy", choices=sorted(POLICIES), default="act_s", help="what the server serves"
+    )
     parser.add_argument("--rig", default="", help="rig JSON (real.rig.RigConfig); default nominal")
     parser.add_argument("--sheet", required=True, help="the episode sheet (real_episode_sheet.py)")
     parser.add_argument("--heap_k", type=int, required=True, help="parts poured into the tray")
@@ -125,7 +189,7 @@ def parse_args(argv=None):
     return args
 
 
-def open_sources(rig, namespace: str, closers: list):
+def open_sources(rig, namespace: str, closers: list, view):
     from maker_arm_lab.core.cameras import WRIST_FOV_DEG
     from maker_arm_lab.real.camera_model import Pinhole, Pose, quat_matrix, wrist_warp
     from maker_arm_lab.real.ros import ConduitSubscriber
@@ -135,7 +199,7 @@ def open_sources(rig, namespace: str, closers: list):
         None if rig.overhead_k is None else Pinhole.from_ros_k(*rig.overhead_size, rig.overhead_k)
     )
     pose = Pose.from_pos_quat(rig.overhead_pos, rig.overhead_quat)
-    overhead = ConduitOverhead(pose, camera, rig.desk_z, rig.overhead_back_m)
+    overhead = ConduitOverhead(pose, camera, rig.desk_z, view)
     subscriber = ConduitSubscriber(
         namespace,
         on_jpeg=overhead.on_jpeg,
@@ -155,18 +219,47 @@ def open_sources(rig, namespace: str, closers: list):
     return overhead, wrist
 
 
-def check_served_inference(server) -> None:
-    """Refuse a policy server that serves with other chunking or warp than S, or that runs an
-    MS7j or MS7k emulation knob (``infer_delay``, ``rtc``, ``infer_delay_jitter``): the real arm
-    has its own inference delay."""
-    emulated = ("infer_delay", "rtc", "infer_delay_jitter")
-    served = {
-        "n_action_steps": server.n_action_steps,
-        "action_warp": server.inference.get("action_warp", 1.0),
-        **{k: server.inference[k] for k in emulated if k in server.inference},
-    }
-    if served != SERVED_INFERENCE:
-        raise EvalFailure("served_inference", f"server serves {served}, need {SERVED_INFERENCE}")
+def check_served_inference(server, need: dict = SERVED_INFERENCE) -> None:
+    """Refuse a policy server whose inference settings are not ``need``: other chunking, warp or
+    noise, or a setting that ``need`` does not name. An MS7j or MS7k emulation knob
+    (``infer_delay``, ``rtc``, ``infer_delay_jitter``) is one of these: the real arm has its own
+    inference delay. A setting at None is off."""
+    served = {"action_warp": 1.0, **server.inference, "n_action_steps": server.n_action_steps}
+    served = {k: v for k, v in served.items() if k != "chunk_size" and v is not None}
+    if served != need:
+        raise EvalFailure("served_inference", f"server serves {served}, need {need}")
+
+
+def check_overhead_place(rig, view) -> None:
+    """Refuse a rig whose overhead camera does not stand about where ``view``'s does."""
+    want = [*view.pose.pos[:2], view.pose.pos[2] + rig.desk_z]
+    if not all(abs(p - w) <= OVERHEAD_OFF_MAX_M for p, w in zip(rig.overhead_pos, want)):
+        raise EvalFailure(
+            "overhead_view",
+            f"the rig's overhead_pos is {list(rig.overhead_pos)}; the policy learned a camera at "
+            f"{[round(float(w), 3) for w in want]} m in the arm's base frame, and each axis may be "
+            f"{OVERHEAD_OFF_MAX_M} off",
+        )
+
+
+def check_overhead_coverage(coverage: float) -> None:
+    if not coverage >= OVERHEAD_COVERAGE_MIN:
+        raise EvalFailure(
+            "overhead_view",
+            f"the overhead frame covers {coverage:.3f} of the view that the policy learned, need "
+            f"{OVERHEAD_COVERAGE_MIN}",
+        )
+
+
+def check_desk(rig) -> None:
+    """Refuse a rig whose desk no policy can be served over. ``level_desk`` takes the desk's drop
+    under the arm's base out, so the drop has to be 0 or more and in meters."""
+    if not 0.0 <= rig.base_z <= DESK_DROP_MAX_M:
+        raise EvalFailure(
+            "desk_z",
+            f"the rig's desk_z is {rig.desk_z}; it is the desk top's z in the arm's base frame in "
+            f"m, from -{DESK_DROP_MAX_M} to 0",
+        )
 
 
 def build_world(args, world: dict) -> None:
@@ -177,6 +270,7 @@ def build_world(args, world: dict) -> None:
     from maker_arm_lab.core.heap_oracle import HeapOracle
     from maker_arm_lab.core.layout import sample_run_draw
     from maker_arm_lab.core.loop import cycle_budget, episode_length_s
+    from maker_arm_lab.real import camera_model
     from maker_arm_lab.real.arm import SdkArm
     from maker_arm_lab.real.env import RealEnv
     from maker_arm_lab.real.pacing import TimedPolicy
@@ -184,10 +278,21 @@ def build_world(args, world: dict) -> None:
     from maker_arm_lab.real.rig import RigConfig
     from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import OracleRig
 
+    served = POLICIES[args.policy]
     config = RigConfig.from_json(Path(args.rig).expanduser()) if args.rig else RigConfig()
+    check_desk(config)
+    if served.rig_view:
+        view = camera_model.rig_view()
+        check_overhead_place(config, view)
+    else:
+        view = camera_model.sim_view(config.overhead_back_m)
     sheet = json.loads(Path(args.sheet).expanduser().read_text())
     budget = cycle_budget(args.heap_k)
     world.update(config=config, sheet=sheet, budget=budget, closers=[])
+    server = policy_client.ServerPolicy(args.server, recv_timeout_ms=POLICY_TIMEOUT_MS)
+    world["closers"].append(server.close)
+    check_served_inference(server, served.inference)
+    server.warm_up()
     interface = args.arm or config.can_interface
     arm = SdkArm.connect(
         interface,
@@ -197,7 +302,7 @@ def build_world(args, world: dict) -> None:
     )
     world["arm"] = arm
     arm.start()
-    overhead, wrist = open_sources(config, args.namespace, world["closers"])
+    overhead, wrist = open_sources(config, args.namespace, world["closers"], view)
     world["overhead"] = overhead
     env = RealEnv(
         arm,
@@ -209,8 +314,11 @@ def build_world(args, world: dict) -> None:
         episode_length_s=episode_length_s(budget),
         dilation=args.dilation,
         draw=sample_run_draw(random.Random(args.layout_seed)),
+        forward_s=served.forward_s,
     )
     world["env"] = env
+    if served.rig_view:
+        check_overhead_coverage(env.overhead_coverage)
     client = WorkerClient(args.worker)
     world["closers"].append(client.close)
     world["worker_id"] = client.worker_id
@@ -234,10 +342,12 @@ def build_world(args, world: dict) -> None:
     world["rig"] = OracleRig(
         env, env.cfg.bin_layout, oracle.OracleNoise(), rng, oracle_factory=factory, **SERVED_RIG
     )
-    server = policy_client.ServerPolicy(args.server, recv_timeout_ms=POLICY_TIMEOUT_MS)
-    world["closers"].append(server.close)
-    check_served_inference(server)
     world["policy"] = TimedPolicy(server, env.ticks, env.trip)
+    # A full collection over the modules and the env built above takes about 0.09 s, most of a
+    # tick's cap. Run it now and keep them out of the later ones.
+    gc.collect()
+    gc.freeze()
+    env.pacer.restart()  # the build since the env is no tick's work
 
 
 def default_wall_minutes(budget: int, dilation: float) -> float:
@@ -253,6 +363,7 @@ def real_block(args, world: dict) -> dict:
     env, arm = world["env"], world["arm"]
     return {
         "graded": False,
+        "policy": args.policy,
         "dilation": args.dilation,
         "heap_k": args.heap_k,
         "slots": env.cfg.num_bricks,
@@ -354,7 +465,8 @@ def _run(args, world: dict, episode: list) -> int:
                 max_wall_minutes=wall,
                 perceived=True,
                 noise_scales=perception.parse_scales("all=0"),
-                **SERVED_SWITCHES,
+                level_desk=world["config"].base_z,
+                **POLICIES[args.policy].switches,
             )
             payload["real"] = real_block(args, world)
             token, code = "EVAL_OK " + json.dumps(payload), 0

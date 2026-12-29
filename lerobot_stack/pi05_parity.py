@@ -9,8 +9,8 @@
 frame, and saves the postprocessed actions (frames, 50, 7). Run it once in each venv, then
 ``compare`` the two files: the p99 of the absolute difference per action column must stay under
 0.01 rad for the joints and 0.0005 m for the jaw. It imports only pi05_server and LeRobot's
-public API, so it runs under 0.5.1 and 0.6.1. Each command prints one PARITY_OK or PARITY_FAIL
-line and exits through os._exit.
+public API, so it runs under 0.5.1, 0.6.1 and 0.7.1. Each command prints one PARITY_OK or
+PARITY_FAIL line and exits through os._exit.
 """
 
 import argparse

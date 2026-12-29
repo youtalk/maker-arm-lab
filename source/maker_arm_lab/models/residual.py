@@ -8,10 +8,10 @@ history + 1 .. k, oldest first, then the six arm motors' temperatures at tick k:
 + 6`` values. It is never the position error: the residual must be a function of the arm's
 state, not of what the controller asked for, or it would learn to cancel the tracking. The
 target is the measured torque less ``dynamics.inverse(q, dq, ddq)`` (the rigid body and the
-armature) less ``dynamics.friction(dq)``, on the free-motion rows the identification fits
-(``ident.fit.free_motion_ticks`` and ``free_motion_rows``, the same selector and the same
-``hold_model``, so the residual is what the model misses on exactly the rows it was fitted
-to). Under a hold model row k is the hold that follows tick k, which is the hold the SDK's
+armature) less ``dynamics.friction(dq)``, on the free-motion rows the identification fits.
+Those rows come from the samples file of ``maker-arm-cli samples``, which applies the same
+selector and the same hold model as ``maker-arm-cli ident``, so the residual is what the model
+misses on exactly the rows it was fitted to. Under a hold model row k is the hold that follows tick k, which is the hold the SDK's
 ``tau_res`` of tick k acts over; its input is still the raw readings up to tick k, as the SDK
 sees them.
 
@@ -43,7 +43,6 @@ import torch
 from torch import nn
 
 from maker_arm_lab.core.profile import load_profile
-from maker_arm_lab.ident import fit
 
 ARM_DOF = 6
 BLOCK = 2 * ARM_DOF
@@ -87,78 +86,120 @@ def history_of(n_in: int) -> int:
     return h
 
 
-def _segment_ids(t: np.ndarray, segments) -> np.ndarray:
-    """(N,) per tick the index of the last segment that holds it, -1 outside every one."""
-    ids = np.full(t.shape[0], -1, dtype=np.int64)
-    for i, seg in enumerate(segments):
-        ids[(t >= seg["start_t"]) & (t <= seg["end_t"])] = i
-    return ids
+def read_samples(path: Path) -> tuple[int | None, list[dict]]:
+    """The hold model of a ``maker-arm-cli samples`` file (its header line) and its runs in file
+    order. A run is the consecutive rows of one ``run`` name: ``run``, the ticks ``t`` (n,),
+    ``q``, ``dq`` and the six arm motors' ``temp`` (n, 6), ``regular`` (n - 1,: the step from
+    tick i to i + 1) and ``segment`` (n,: the last segment that holds the tick, -1 outside every
+    one). Then the hold rows ``hold_q``, ``hold_dq``, ``hold_ddq``, ``hold_tau`` (m, 6) and
+    ``use`` (m,): the rows of the leading ticks that have a hold after them. A null is NaN.
+    ValueError for a file whose first line is not a header."""
+    path = Path(path)
+    with path.open() as f:
+        first = f.readline()
+        header = json.loads(first) if first.strip() else {}
+        if "header" not in header:
+            raise ValueError(f"{path}: line 1 is not the header of a maker-arm-cli samples file")
+        rows = [json.loads(line) for line in f if line.strip()]
+    runs = []
+    for name, group in itertools.groupby(rows, key=lambda row: row["run"]):
+        g = list(group)
+        m = next((i for i, row in enumerate(g) if row["hold"] is None), len(g))
+        held = [row["hold"] for row in g[:m]]
+        runs.append(
+            {
+                "run": name,
+                "t": _column(g, "t"),
+                "q": _column(g, "q"),
+                "dq": _column(g, "dq"),
+                "temp": _column(g, "temp")[:, :ARM_DOF],
+                "regular": np.array([row["regular"] for row in g[:-1]], dtype=bool),
+                "segment": np.array(
+                    [-1 if row["segment"] is None else row["segment"] for row in g], dtype=np.int64
+                ),
+                **{f"hold_{key}": _column(held, key) for key in ("q", "dq", "ddq", "tau")},
+                "use": np.array([row["use"] for row in g[:m]], dtype=bool),
+            }
+        )
+    return header["header"]["hold_steps"], runs
+
+
+def _column(rows: list[dict], key: str) -> np.ndarray:
+    """``key`` of every row as float64; numpy reads a null as NaN."""
+    return np.array([row[key] for row in rows], dtype=np.float64)
 
 
 def build_dataset(
-    logs: Sequence[Path],
+    samples: Sequence[Path],
     dynamics,
     history: int,
-    hold_steps: int | None = fit.HOLD_STEPS,
     info: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """X (N, 12 history + 6) and Y (N, 6) over the free-motion rows of ``logs`` (see the module
-    docstring), the logs in order and each in time. A row is kept only when its whole history
-    window lies in one run of regular ticks inside one segment: a window across a tick gap or
-    a segment boundary is not the motion the SDK would have seen (it restarts its history at
-    a gap). The step rule is ``fit``'s (within half a period of the median), stricter than the
-    SDK's ``GAP_S`` (20 ms), so the lab drops some rows the SDK still evaluates. ``info``, if given, receives the counts: per log and in total the ``candidates``
-    (the rows ``fit`` uses), the ``rows`` kept, and the rows dropped for ``no_history`` (too
-    close to the log's start), ``straddled`` (a gap or a boundary) and ``non_finite`` (a
-    non-finite input or target), and ``t`` (N,) the time of each kept row's tick."""
+    """X (N, 12 history + 6) and Y (N, 6) over the rows of ``samples`` that ``maker-arm-cli
+    samples`` marks for use (see the module docstring), the files in order and each run in
+    time. A row is kept only when its whole history window lies in one run of regular ticks
+    inside one segment: a window across a tick gap or a segment boundary is not the motion the
+    SDK would have seen (it restarts its history at a gap). The step rule is the CLI's (within
+    half a period of the median), stricter than the SDK's ``GAP_S`` (20 ms), so the lab drops
+    some rows the SDK still evaluates. Every file must hold the same hold model (ValueError).
+    ``info``, if given, receives the counts: per run and in total the ``candidates`` (the rows
+    marked for use), the ``rows`` kept, and the rows dropped for ``no_history`` (too close to
+    the run's start), ``straddled`` (a gap or a boundary) and ``non_finite`` (a non-finite
+    input or target), and ``t`` (N,) the time of each kept row's tick."""
     history = int(history)
     if history < 1:
         raise ValueError(f"history must be at least 1, got {history}")
-    xs, ys, ts, per_log = [], [], [], []
-    for path in logs:
-        ticks = fit.free_motion_ticks(path, columns=("temp",))
-        q, dq, ddq, tau, use = fit.free_motion_rows(ticks, hold_steps)
-        rows = np.arange(use.shape[0])
-        # a run of ticks: no irregular step and no change of segment between its neighbours
-        seg = _segment_ids(ticks["t"], ticks["segments"])
-        cut = ~ticks["regular"] | (np.diff(seg) != 0)
-        run = np.concatenate([[0], np.cumsum(cut)])
-        early = rows < history - 1
-        first = np.maximum(rows - history + 1, 0)
-        same = run[rows] == run[first]
-        keep = use & ~early & same
-        idx = rows[keep]
-        tq, tdq = ticks["q"], ticks["dq"]
-        blocks = []
-        for h in range(history):
-            at = idx - history + 1 + h
-            blocks += [tq[at], tdq[at]]
-        temp = np.asarray(ticks["temp"], dtype=np.float64)[:, :ARM_DOF]
-        x = np.concatenate([*blocks, temp[idx]], axis=1).reshape(idx.size, n_inputs(history))
-        model = np.full((idx.size, ARM_DOF), np.nan)
-        for i, k in enumerate(idx):
-            a, v, acc = q[k], dq[k], ddq[k]
-            if np.isfinite(a).all() and np.isfinite(v).all() and np.isfinite(acc).all():
-                model[i] = np.add(
-                    dynamics.inverse(a.tolist(), v.tolist(), acc.tolist()),
-                    dynamics.friction(v.tolist()),
-                )
-        y = tau[idx] - model
-        finite = np.isfinite(x).all(axis=1) & np.isfinite(y).all(axis=1)
-        xs.append(x[finite])
-        ys.append(y[finite])
-        ts.append(ticks["t"][idx][finite])
-        per_log.append(
-            {
-                "log": str(path),
-                "ticks": int(ticks["t"].shape[0]),
-                "candidates": int(use.sum()),
-                "no_history": int((use & early).sum()),
-                "straddled": int((use & ~early & ~same).sum()),
-                "non_finite": int((~finite).sum()),
-                "rows": int(finite.sum()),
-            }
-        )
+    xs, ys, ts, per_log, models = [], [], [], [], []
+    for path in samples:
+        hold_steps, runs = read_samples(path)
+        models.append(hold_steps)
+        if models[0] != hold_steps:
+            raise ValueError(f"the samples files hold different hold models: {models}")
+        for r in runs:
+            q, dq, ddq = r["hold_q"], r["hold_dq"], r["hold_ddq"]
+            tau, use = r["hold_tau"], r["use"]
+            rows = np.arange(use.shape[0])
+            # a run of ticks: no irregular step and no change of segment between its neighbours
+            seg = r["segment"]
+            cut = ~r["regular"] | (np.diff(seg) != 0)
+            piece = np.concatenate([[0], np.cumsum(cut)])
+            early = rows < history - 1
+            first = np.maximum(rows - history + 1, 0)
+            same = piece[rows] == piece[first]
+            keep = use & ~early & same
+            idx = rows[keep]
+            tq, tdq = r["q"], r["dq"]
+            blocks = []
+            for h in range(history):
+                at = idx - history + 1 + h
+                blocks += [tq[at], tdq[at]]
+            temp = r["temp"]
+            x = np.concatenate([*blocks, temp[idx]], axis=1).reshape(idx.size, n_inputs(history))
+            model = np.full((idx.size, ARM_DOF), np.nan)
+            for i, k in enumerate(idx):
+                a, v, acc = q[k], dq[k], ddq[k]
+                if np.isfinite(a).all() and np.isfinite(v).all() and np.isfinite(acc).all():
+                    model[i] = np.add(
+                        dynamics.inverse(a.tolist(), v.tolist(), acc.tolist()),
+                        dynamics.friction(v.tolist()),
+                    )
+            y = tau[idx] - model
+            finite = np.isfinite(x).all(axis=1) & np.isfinite(y).all(axis=1)
+            xs.append(x[finite])
+            ys.append(y[finite])
+            ts.append(r["t"][idx][finite])
+            per_log.append(
+                {
+                    "run": r["run"],
+                    "samples": str(path),
+                    "ticks": int(r["t"].shape[0]),
+                    "candidates": int(use.sum()),
+                    "no_history": int((use & early).sum()),
+                    "straddled": int((use & ~early & ~same).sum()),
+                    "non_finite": int((~finite).sum()),
+                    "rows": int(finite.sum()),
+                }
+            )
     width = n_inputs(history)
     X = np.concatenate(xs) if xs else np.zeros((0, width))
     Y = np.concatenate(ys) if ys else np.zeros((0, ARM_DOF))
@@ -169,7 +210,7 @@ def build_dataset(
         info.update(
             {
                 "history": history,
-                "hold_steps": hold_steps,
+                "hold_steps": models[0] if models else None,
                 "per_log": per_log,
                 "t": np.concatenate(ts) if ts else np.zeros(0),
             }

@@ -36,6 +36,7 @@ class _StubEnv:
     def __init__(self):
         self.ticks = TickLog()
         self.holds = 0
+        self.base_z = 0.0
         self.marker_points = torch.full((1, 3), math.nan)
 
     def trip(self, reason, detail):
@@ -155,6 +156,20 @@ def test_the_marker_keeps_the_mean_of_look_minus_fk_and_corrects_the_centres(rig
     assert marker.estimate == pytest.approx((0.01, 0.02, 0.0))
     assert marker.correct(state).detections[0].centre == pytest.approx((0.19, -0.02, SIZE[2] / 2))
     assert math.isnan(marker.error_mm())
+
+
+def test_the_workers_heights_are_lifted_from_the_arms_base_to_the_desk(rig_parts):
+    """The worker works in the base frame, where the parts on a lower desk lie at negative z."""
+    low = det(0.20, 0.01)
+    low["centre"][2] -= 0.044
+    _, env, backend = rig_parts(detections=[low], marker=[0.203, 0.004, 0.1 - 0.044 - 0.002])
+    env.base_z = 0.044
+    perceiver = backend.perceiver(1, 0, {})
+    marker = backend.marker(perceiver, 1, 0)
+    state = perceiver.perceive(backend.overhead(env, _Rig(), 0))
+    assert state.detections[0].centre == pytest.approx((0.20, 0.01, SIZE[2] / 2))
+    marker.look((0.2, 0.0, 0.1))
+    assert marker.estimate == pytest.approx((0.003, 0.004, -0.002))
 
 
 def test_a_marker_miss_leaves_the_estimate(rig_parts):

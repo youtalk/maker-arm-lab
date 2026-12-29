@@ -72,6 +72,9 @@ class RigConfig:
     tracking_params: dict = field(default_factory=lambda: {"tau_th": [2.0] * 6})  # INITIAL: A1
     tray_lean_deg: float = 30.0
     desk_z: float = 0.0
+    """m: the desk top's z in the arm's base frame, measured on the rig. It is negative where the
+    base stands over the desk, as on a mounting plate. ``RealEnv`` counts heights from it, and
+    ``scripts/real_eval_heap.py`` takes it out for the policy (``core.loop.LevelDesk``)."""
     tray_centre: tuple[float, float] = (0.195, 0.0)  # INITIAL: task 9 measures it
     tray_interior: tuple[float, float] = (0.13, 0.20)  # INITIAL: task 9 measures it
     tray_floor_z: float = 0.0  # INITIAL: task 9 measures it
@@ -94,6 +97,11 @@ class RigConfig:
     """The gripper's motor angle to jaw gap line, ``gap = a * angle + b`` in m, from the
     caliper (``scripts/real_gripper_map.py``). None keeps the provisional map of
     ``core.profile`` (``real.arm.jaw_fraction``)."""
+
+    @property
+    def base_z(self) -> float:
+        """m: the height of the arm's base origin over the desk top, ``mj.env``'s ``base_z``."""
+        return 0.0 - self.desk_z
 
     @classmethod
     def from_json(cls, path) -> RigConfig:

@@ -3,15 +3,16 @@
 
     python merge_lora.py --adapter DIR --out DIR
 
-DIR is a LeRobot 0.6.1 ``pretrained_model`` folder of a PEFT run: adapter_config.json,
+DIR is a LeRobot ``pretrained_model`` folder of a PEFT run: adapter_config.json,
 adapter_model.safetensors, config.json (use_peft true) and the policy_pre/postprocessor files
-with their state files. The base policy comes from the adapter config's
-``base_model_name_or_path``. One fixed batch (seed 0, fixed noise) runs through the adapter
-model and then the merged model. The merge and the check run in float32 on --device, and OUT
-keeps the run's dtype and device. OUT gets config.json with use_peft false, model.safetensors,
-the processor files and a copy of action_space.json. It prints one MERGE_OK or MERGE_FAIL line
-and exits through os._exit. A max_abs_diff above 1e-3 is MERGE_FAIL and OUT is not written.
-peft and lerobot are imported in main's path, so the module imports in any venv.
+with their state files (from LeRobot 0.7 on, also the tokenizer folder that they name). The base
+policy comes from the adapter config's ``base_model_name_or_path``. One fixed batch (seed 0, fixed
+noise) runs through the adapter model and then the merged model. The merge and the check run in
+float32 on --device, and OUT keeps the run's dtype and device. OUT gets config.json with use_peft
+false, model.safetensors, the processor files, that folder and a copy of action_space.json. It
+prints one MERGE_OK or MERGE_FAIL line and exits through os._exit. A max_abs_diff above 1e-3 is
+MERGE_FAIL and OUT is not written. peft and lerobot are imported in main's path, so the module
+imports in any venv.
 """
 
 import argparse
@@ -70,7 +71,7 @@ def merge(adapter: str, out: str, device: str = "cpu") -> tuple[bool, dict]:
     # chunk past MAX_DIFF (0.008 on the first real save). OUT keeps the run's dtype, so the
     # server casts the float32 weights as it casts the base's. from_pretrained loads onto
     # config.device, and the run's config says cuda.
-    run_dtype, run_config.dtype = run_config.dtype, "float32"
+    run_dtype, run_config.dtype = run_config.dtype, torch.float32
     run_device, run_config.device = run_config.device, device
     base = PI05Policy.from_pretrained(peft_config.base_model_name_or_path, config=run_config)
     model = PeftModel.from_pretrained(base, adapter, config=peft_config).to(device).eval()
@@ -88,6 +89,8 @@ def merge(adapter: str, out: str, device: str = "cpu") -> tuple[bool, dict]:
     merged.save_pretrained(out)
     for path in processors:
         shutil.copy(path, Path(out) / path.name)
+    if (src / "tokenizer").is_dir():  # LeRobot 0.7's preprocessor names this folder
+        shutil.copytree(src / "tokenizer", Path(out) / "tokenizer", dirs_exist_ok=True)
     (Path(out) / "action_space.json").write_text(json.dumps(marker))
     return True, info
 
