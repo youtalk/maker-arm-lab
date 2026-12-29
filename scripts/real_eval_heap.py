@@ -347,7 +347,8 @@ def connect_arm(args, config, dynamics):
 
 
 def check_start_pose(q) -> None:
-    """Refuse an arm that does not stand about where every demonstration began."""
+    """Refuse an arm that does not stand about where every demonstration began. ``q``: rad, the
+    true joint angles."""
     from maker_arm_lab.robots.frames import ARM_JOINT_NAMES, HOME_JOINT_POS
 
     off = {n: float(v) - HOME_JOINT_POS[n] for n, v in zip(ARM_JOINT_NAMES, q)}
@@ -360,10 +361,11 @@ def check_start_pose(q) -> None:
         )
 
 
-def start_arm(arm) -> None:
-    """Take the arm. The simulator's starts at its own zero pose and is not checked."""
+def start_arm(arm, zeros) -> None:
+    """Take the arm. ``zeros`` are the rig's ``joint_zeros``. The simulator's arm starts at its own
+    zero pose and is not checked."""
     if arm.release_command is not None:
-        check_start_pose(arm.read().q)
+        check_start_pose([q + zero for q, zero in zip(arm.read().q, zeros)])
     try:
         arm.start()
     except RuntimeError as err:
@@ -422,7 +424,7 @@ def build_world(args, world: dict) -> None:
     world["worker_id"] = client.worker_id
     check_worker_calls(client.serves, args.without)
     arm = world["arm"] = connect_arm(args, config, dynamics)
-    start_arm(arm)
+    start_arm(arm, config.zeros)
     overhead, wrist = open_sources(config, args.namespace, world["closers"], view)
     world["overhead"] = overhead
     env = RealEnv(

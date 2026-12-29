@@ -7,7 +7,8 @@
 and the gripper tag's centre in the camera frame at that pose (``scripts/real_tag_log.py``'s
 ``cam_pos``), at least 8 pairs at varied poses. ``real.tags.register_base`` starts from the
 rig's provisional overhead pose. ``--rig_out`` is the input rig with ``overhead_pos``,
-``overhead_quat`` and ``tag_offset``; the input rig is never written. Prints exactly one
+``overhead_quat`` and ``tag_offset``; the input rig is never written. The rig's ``joint_zeros``
+are added to every ``q``, which is the angles that the arm reports. Prints exactly one
 ``REGISTER_OK {rms_mm, max_mm, shift_mm, yaw_deg, tilt_deg}`` or ``REGISTER_FAIL {reason}`` line
 and leaves through ``os._exit``. The shift, yaw and tilt are the change against the
 provisional pose.
@@ -62,7 +63,7 @@ def _run(args) -> tuple[str, int]:
 
     rig = RigConfig.from_json(Path(args.rig).expanduser())
     guess = Pose.from_pos_quat(rig.overhead_pos, rig.overhead_quat)
-    q = np.array([p["q"] for p in pairs], dtype=np.float64)
+    q = np.array([p["q"] for p in pairs], dtype=np.float64) + np.array(rig.zeros)
     tag_cam = np.array([p["tag_cam"] for p in pairs], dtype=np.float64)
     pose, off, rms, per, converged = register_base(q, tag_cam, GlobalIK(), guess)
     if not converged:

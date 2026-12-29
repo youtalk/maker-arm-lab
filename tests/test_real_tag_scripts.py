@@ -57,6 +57,43 @@ def test_register_base_refuses_seven_pairs(tmp_path):
     assert not (tmp_path / "out.json").exists()
 
 
+def test_register_base_adds_the_rigs_joint_zeros(tmp_path):
+    """Pairs of an arm whose reported angles are off by its zeros: with them the camera comes
+    out within 0.1 mm, without them the fit leaves over 5 mm."""
+    import numpy as np
+
+    from maker_arm_lab.core.global_ik import GlobalIK
+    from maker_arm_lab.real.camera_model import Pose
+    from maker_arm_lab.robots.frames import ARM_JOINT_NAMES, HOME_JOINT_POS
+
+    zeros = (0.0, -0.0236, -0.0883, -0.0632, 0.0309, 0.0)
+    ik, rng = GlobalIK(), np.random.default_rng(0)
+    camera = Pose.from_pos_quat(RigConfig().overhead_pos, RigConfig().overhead_quat)
+    home = np.array([HOME_JOINT_POS[n] for n in ARM_JOINT_NAMES])
+    pairs = []
+    for true in home + rng.uniform(-0.4, 0.4, (16, 6)):
+        pos, rot = (v.numpy() for v in ik.fk(true))
+        tag = camera.rot.T @ (pos + rot @ np.array([0.0, 0.05, 0.03]) - camera.pos)
+        pairs.append({"q": (true - zeros).tolist(), "tag_cam": tag.tolist()})
+    (tmp_path / "pairs.json").write_text(json.dumps(pairs))
+    rms = {}
+    for name, joint_zeros in (("with", zeros), ("without", None)):
+        config = RigConfig(joint_zeros=joint_zeros)
+        (tmp_path / f"{name}.json").write_text(config.to_json())
+        code, lines = _run(
+            "real_register_base.py",
+            "--rig", str(tmp_path / f"{name}.json"),
+            "--pairs", str(tmp_path / "pairs.json"),
+            "--rig_out", str(tmp_path / f"{name}_out.json"),
+            "--report", str(tmp_path / f"{name}_report.json"),
+        )  # fmt: skip
+        assert code == 0, lines
+        rms[name] = json.loads(lines[-1].split(" ", 1)[1])["rms_mm"]
+    assert rms["with"] < 0.1 and rms["without"] > 5.0
+    out = RigConfig.from_json(tmp_path / "with_out.json")
+    assert out.zeros == zeros and out.overhead_pos == pytest.approx(camera.pos.tolist(), abs=1e-4)
+
+
 def _screen_session(monkeypatch, info_size, screen):
     """A fake Conduit stream of ``info_size`` and fake tag reads that put the screen at
     ``screen`` (a base-frame ``Pose``); no OpenCV and no ROS."""

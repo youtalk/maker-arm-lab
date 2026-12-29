@@ -33,6 +33,20 @@ def test_anything_but_two_boxes_a_side_is_refused():
         rig.label_boxes([(0.1, 0.2, 0.0), (0.2, 0.2, 0.0), (0.15, 0.19, 0.0), (0.1, -0.2, 0.0)])
 
 
+def test_joint_zeros_are_six_small_angles_in_radians(tmp_path):
+    path = tmp_path / "rig.json"
+    zeros = [0.0, -0.0236, -0.0883, -0.0632, 0.0309, 0.0]
+    path.write_text(json.dumps({"joint_zeros": zeros}))
+    config = rig.RigConfig.from_json(path)
+    assert config.zeros == tuple(zeros) and rig.RigConfig().zeros == (0.0,) * 6
+    assert json.loads(config.to_json())["joint_zeros"] == zeros
+    in_degrees = [0.0, -1.351, -5.058, -3.62, 1.772, 0.0]
+    for bad in (in_degrees, zeros[:5], [*zeros[:5], math.nan], [*zeros[:5], None], "000000", 0.1):
+        path.write_text(json.dumps({"joint_zeros": bad}))
+        with pytest.raises(ValueError, match="joint_zeros"):
+            rig.RigConfig.from_json(path)
+
+
 def test_a_box_yaw_folds_into_a_quarter_turn():
     assert rig.fold_box_yaw(math.radians(80.0)) == pytest.approx(math.radians(-10.0))
     assert rig.fold_box_yaw(math.radians(-50.0)) == pytest.approx(math.radians(40.0))

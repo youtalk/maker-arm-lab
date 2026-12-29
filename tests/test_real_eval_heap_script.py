@@ -377,13 +377,17 @@ class _HeldArm(FakeArm):
 
 def test_an_arm_away_from_the_start_pose_is_refused_before_it_is_taken():
     arm = _HeldArm(FakeClock())
-    real_eval_heap.start_arm(arm)
+    real_eval_heap.start_arm(arm, (0.0,) * 6)
     assert arm.started
     for q in ([0.0, -0.156, 0.149, 0.0, 0.0, 0.0], [math.nan, *HOME[1:]]):
         arm = _HeldArm(FakeClock(), q=q)
         with pytest.raises(EvalFailure) as err:
-            real_eval_heap.start_arm(arm)
+            real_eval_heap.start_arm(arm, (0.0,) * 6)
         assert err.value.reason == "start_pose" and not arm.started
+    # The rig's zeros count: this arm reports 0.3 rad off and stands 0.4 rad off.
+    with pytest.raises(EvalFailure):
+        real_eval_heap.start_arm(_HeldArm(FakeClock(), q=[*HOME[:2], HOME[2] + 0.3, *HOME[3:]]),
+                                 (0.0, 0.0, 0.1, 0.0, 0.0, 0.0))  # fmt: skip
     # The arm's own J4 cannot reach the simulator's start pose.
     real_eval_heap.check_start_pose([*HOME[:3], -1.03, *HOME[4:]])
 

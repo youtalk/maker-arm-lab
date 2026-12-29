@@ -158,6 +158,32 @@ def test_arm_torques_read_a_push_at_the_pick_point():
     assert pick_force(jac, residual).numpy() == pytest.approx(push, abs=1e-6)
 
 
+ZEROS = (0.0, -0.0236, -0.0883, -0.0632, 0.0309, 0.0)
+"""rad: true less reported, about the first arm's."""
+
+
+def test_the_joint_zeros_leave_the_loop_with_the_true_angles_and_the_arm_with_its_own():
+    clock = FakeClock()
+    reported = [q - zero for q, zero in zip(HOME, ZEROS)]
+    arm = FakeArm(clock, q=reported)
+    env, _, _ = make_env(clock=clock, arm=arm, rig=RigConfig(joint_zeros=ZEROS))
+    want, _, _ = make_env()
+    data = env.scene["robot"].data
+    assert data.joint_pos[0, :6].tolist() == pytest.approx(HOME, abs=1e-6)
+    assert torch.allclose(data.body_pos_w, want.scene["robot"].data.body_pos_w, atol=1e-6)
+    env.step(_action())
+    assert arm.pushes[-1][2][:6] == pytest.approx(reported, abs=1e-6)
+    assert data.joint_pos[0, :6].tolist() == pytest.approx(HOME, abs=1e-6)
+    # The model was fitted on reported angles, and the force acts at the true pick point.
+    dynamics = dm.dynamics(dm.urdf_bodies())
+    push = np.array([0.0, 0.0, -10.0])
+    jac = real_arm.pick_jacobian(env.ik, HOME)
+    arm.tau = tuple(np.array(dynamics.gravity(reported)) - jac.T @ push)
+    env.step(_action())
+    residual, _, _, jac = env.arm_torques(0)
+    assert pick_force(jac, residual).numpy() == pytest.approx(push, abs=1e-4)
+
+
 def test_the_wrist_camera_sits_on_its_mount():
     env, _, _ = make_env()
     header = env.wrist_camera_header()
