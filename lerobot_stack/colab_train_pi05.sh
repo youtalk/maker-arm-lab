@@ -532,9 +532,11 @@ python3 -c "$stack" > /dev/null 2>&1 || {
     pip install -q torch==2.11.0+cu126 torchvision==0.26.0+cu126 \
         --index-url https://download.pytorch.org/whl/cu126 \
         && pip install -q "lerobot[pi,peft,training]==0.7.1" transformers==5.22.2 peft==0.22.0 \
-        && { pip uninstall -q -y torchao > /dev/null 2>&1 || true; }
-    # the Colab image ships torchao 0.10.0, older than peft supports; nothing here uses it, and
-    # Machine A's venv has none, so the install removes it once a runtime
+        && { pip uninstall -q -y torchao torchaudio > /dev/null 2>&1 || true; }
+    # The Colab image ships torchao 0.10.0, older than peft supports, and a torchaudio built for
+    # CUDA 13.0 (2026-12-28), which transformers imports when it is there and which raises on a
+    # torch of another CUDA. Nothing here uses either, and Machine A's venv has neither, so the
+    # install removes both once a runtime.
 } || fail "cannot install the lerobot $LEROBOT stack"
 python3 -c "$stack" || fail "the lerobot $LEROBOT stack is not the pinned one (see the line above)"
 if [ -n "${TOKENIZER:-}" ]; then

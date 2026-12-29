@@ -788,7 +788,8 @@ TORCH = "torch==2.11.0+cu126 torchvision==0.26.0+cu126"
 STACK = [
     f"install -q {TORCH} --index-url https://download.pytorch.org/whl/cu126",
     "install -q lerobot[pi,peft,training]==0.7.1 transformers==5.22.2 peft==0.22.0",
-    "uninstall -q -y torchao",  # the image's torchao 0.10.0, older than peft supports
+    # the image's torchao 0.10.0 is older than peft supports, its torchaudio is of another CUDA
+    "uninstall -q -y torchao torchaudio",
 ]
 
 
