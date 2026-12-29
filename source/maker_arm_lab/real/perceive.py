@@ -21,6 +21,9 @@ here those reads take the rig's frames, not the simulator's truth:
   classifies the newest wrist frame for the third view (``env.wrist_frame(latest=True)``,
   age-checked, so a stale frame holds the arm), not the frame the lift call used.
 
+The worker works in the arm's base frame. The loop counts heights from the desk, ``env.base_z``
+under the base, so ``perceive`` and ``RealMarker.look`` add it to the z of every point.
+
 No noise is drawn: the knob scales the loop passes are not read, and the caller runs the loop
 at ``all=0`` so that ``core.torque.ForceSensor`` adds none either. The truth metrics
 (``Detection.sim_index`` against the truth, ``MarkerBias.error_mm``) have no truth to read: a
@@ -170,7 +173,7 @@ class RealPerceiver:
                 self.backend.env.trip("perception", str(err))
             detections.append(
                 Detection(
-                    centre=tuple(float(v) for v in d["centre"]),
+                    centre=self.backend.over_desk(d["centre"]),
                     quat=tuple(float(v) for v in d["quat"]),
                     size=tuple(float(v) for v in d["size"]),
                     cls=d["cls"],
@@ -216,7 +219,8 @@ class RealMarker:
         if not _finite(point, 3):
             self.backend.env.trip("perception", f"marker point {point!r}")
             return
-        self._sum = tuple(s + (float(v) - float(p)) for s, v, p in zip(self._sum, point, fk_point))
+        point = self.backend.over_desk(point)
+        self._sum = tuple(s + (v - float(p)) for s, v, p in zip(self._sum, point, fk_point))
         self.looks += 1
 
     correct = MarkerBias.correct
@@ -264,6 +268,11 @@ class RealPerception:
 
     def __init__(self, env, client: WorkerClient, num_slots: int):
         self.env, self.client, self.num_slots = env, client, int(num_slots)
+
+    def over_desk(self, point) -> tuple[float, float, float]:
+        """A point of the arm's base frame with its z counted from the desk."""
+        x, y, z = (float(v) for v in point)
+        return x, y, z + self.env.base_z
 
     def perceiver(self, run_seed: int, i: int, scales: dict, class_names=()) -> RealPerceiver:
         return RealPerceiver(self)

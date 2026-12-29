@@ -5,7 +5,9 @@ import ast
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-ROS_TOP = {"rclpy", "sensor_msgs", "std_msgs", "builtin_interfaces"}
+ROS_TOP = {
+    "rclpy", "sensor_msgs", "std_msgs", "builtin_interfaces", "control_msgs", "trajectory_msgs"
+}  # fmt: skip
 ROS_PY = REPO / "source" / "maker_arm_lab" / "real" / "ros.py"
 
 

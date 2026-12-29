@@ -10,10 +10,11 @@ import torch
 
 from helpers import load_script
 from maker_arm_lab.core import loop, oracle, perception
+from maker_arm_lab.core.global_ik import GlobalIK
 from maker_arm_lab.core.heap_oracle import HeapOracle
 from maker_arm_lab.core.parts import BASE_CLASSES, make_part
 from maker_arm_lab.real.perceive import RealPerception, WorkerClient
-from maker_arm_lab.real.rig import episode_sheet
+from maker_arm_lab.real.rig import RigConfig, episode_sheet
 from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import OracleRig
 from real_fakes import FakeWorker, make_env
 from test_perceived_loop import (
@@ -34,10 +35,13 @@ SPREAD = [(0.195, -0.045, 0.3), (0.195, 0.0, -0.8), (0.195, 0.045, 1.2)]
 SHEET = episode_sheet(20265000, 0)
 
 
-def _detections():
+DROP = 0.044
+
+
+def _detections(desk_z=0.0):
     return [
         {
-            "centre": [x, y, SIZE[2] / 2],
+            "centre": [x, y, SIZE[2] / 2 + desk_z],
             "quat": [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)],
             "size": list(SIZE),
             "cls": "wide",
@@ -60,14 +64,19 @@ def workers():
         worker.close()
 
 
-def _real_rollout(monkeypatch, workers, poison=False, detections=None):
+def _real_rollout(
+    monkeypatch, workers, poison=False, detections=None, desk_z=0.0, policy=None, switches=SERVED
+):
     torch.manual_seed(0)
     monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 60)
     env, arm, _ = make_env(
-        class_to_box=SHEET["class_to_box"], episode_length_s=loop.episode_length_s(BUDGET)
+        class_to_box=SHEET["class_to_box"],
+        episode_length_s=loop.episode_length_s(BUDGET),
+        rig=RigConfig(desk_z=desk_z),
     )
     worker = workers(
-        boxes=SHEET["box_poses"], detections=_detections() if detections is None else detections
+        boxes=SHEET["box_poses"],
+        detections=_detections(desk_z) if detections is None else detections,
     )
     client = WorkerClient(worker.endpoint)
     env.perception_backend = RealPerception(env, client, env.cfg.num_bricks)
@@ -116,7 +125,7 @@ def _real_rollout(monkeypatch, workers, poison=False, detections=None):
     payload = loop.rollout(
         target,
         rig,
-        _Still(),
+        policy or _Still(),
         run_seed=1,
         layout_seed=0,
         permutation=(0, 1, 2, 3),
@@ -124,7 +133,8 @@ def _real_rollout(monkeypatch, workers, poison=False, detections=None):
         max_wall_minutes=5.0,
         perceived=True,
         noise_scales=perception.parse_scales("all=0"),
-        **SERVED,
+        level_desk=env.base_z,
+        **switches,
     )
     client.close()
     return payload, served, env, arm, worker
@@ -142,6 +152,22 @@ def test_the_heap_loop_runs_on_the_rig_to_its_cycle_budget(monkeypatch, workers)
     assert sum(t.perception for t in env.ticks.ticks) >= BUDGET
 
 
+def test_the_loop_runs_on_the_rig_with_the_switches_of_pi05(monkeypatch, workers):
+    retries = []
+
+    class Pi05(_Still):
+        def step(self, *args, retry=None, **kwargs):
+            retries.append(retry)
+            return super().step(*args, **kwargs)
+
+    switches = real_eval_heap.POLICIES["pi05_rig"].switches
+    payload, served, *_ = _real_rollout(monkeypatch, workers, policy=Pi05(), switches=switches)
+    assert payload["episodes"][0]["done_reason"] == "cycle_budget"
+    assert payload["inference"]["loop"]["retry_noise_at"] == 20
+    assert payload["inference"]["loop"]["guard_margin"] == 0.020
+    assert len(retries) == len(served) and all(r.shape == (1,) for r in retries)
+
+
 def test_each_cycle_serves_its_detection_its_marker_and_its_class_box(monkeypatch, workers):
     _, served, _, _, _ = _real_rollout(monkeypatch, workers)
     wide_box = SHEET["box_poses"][SHEET["class_to_box"][BASE_CLASSES.index("wide")]]
@@ -152,6 +178,44 @@ def test_each_cycle_serves_its_detection_its_marker_and_its_class_box(monkeypatc
         assert tuple(round(v, 4) for v in marker.tolist()) in centres
         assert np.allclose(row[:3], marker.numpy(), atol=1e-6)
         assert np.allclose(box, wide_box, atol=1e-6)
+
+
+class _Reader(_Still):
+    """Keeps what the policy reads, and lowers the tool from home, where the lift has no room."""
+
+    def __init__(self):
+        super().__init__()
+        self.ik, self.rows, self.states = GlobalIK(), [], []
+
+    def step(self, state, wrist, overhead, context=None, anchor=None, replan=None):
+        self.rows.append(context[0].copy())
+        self.states.append(state[0].copy())
+        action = super().step(state, wrist, overhead, context, anchor, replan)
+        if len(self.rows) <= 40:
+            action[0, :6] = loop.snapped_arm(self.ik, action[0, :6], (0.0, 0.0, -0.003)).numpy()
+        return action
+
+
+def test_over_a_lower_desk_the_policy_reads_the_level_desks_targets(monkeypatch, workers):
+    reader = _Reader()
+    payload, served, env, arm, _ = _real_rollout(monkeypatch, workers, policy=reader, desk_z=-DROP)
+    assert payload["inference"]["loop"]["level_desk"] == DROP
+    assert payload["level_desk_unsolved"] == 0
+    # The worker's points lie under the arm's base, and the loop's marker on the desk's parts.
+    centres = {tuple(round(v, 4) for v in d["centre"]) for d in _detections()}
+    markers = {
+        tuple(round(v, 4) for v in marker.tolist())
+        for _, _, marker, _ in served
+        if not marker.isnan().any()
+    }
+    assert markers and markers <= centres
+    rows = np.array([row for row in reader.rows if row[9:].any()])
+    assert len(rows) and rows[:, 11] == pytest.approx(SIZE[2] / 2, abs=1e-6)
+    # The policy reads the tool as high over its own desk as the arm holds it over the real one.
+    q = torch.tensor(reader.states[-1][:6], dtype=torch.float64)
+    seen = float(loop.commanded_pick(GlobalIK(), q)[2])
+    held = float(loop.commanded_pick(env.ik, torch.tensor(arm.q, dtype=torch.float64))[2])
+    assert seen == pytest.approx(held, abs=1e-3)
 
 
 def test_no_decision_on_the_rig_reads_a_truth_accessor(monkeypatch, workers):

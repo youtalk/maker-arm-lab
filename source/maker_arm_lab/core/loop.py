@@ -274,6 +274,13 @@ ran to its budget. Every other guard step is served as before. The census rows t
 ``release_handoff``, whether this rule asked for the cycle's handoff; the ``inference`` block
 records the switch only when on.
 
+``level_desk`` M (m; 0 is off) serves a policy trained over a desk level with the arm's base on an
+arm whose desk lies M under it (``LevelDesk``). The policy reads the target's z M higher and the
+joints that would hold the tool M higher, and the loop takes M off the tool height of its joint
+targets. So the policy sees and commands the tool as over its own desk, and the wrist camera's
+view of the parts is the one it knows. M is the height that the rig believes. The ``inference``
+block records it only when on.
+
 ``record_all`` (MS7i, with a policy, desk boxes, the continuous gripper, a served target row
 and an env built with ``record_all``) records every frame of the episode, the policy's, a
 handoff's and a rake's too, not only a takeover's. On each step it computes each live env's
@@ -1112,6 +1119,68 @@ def snapped_arm(ik, q, shift):
     target = GraspTarget(position, pose.tilt, pose.jaw_heading, pose.lean_azimuth)
     sol = ik.solve(target, seed=q, restarts=0)
     return None if sol is None else sol.q
+
+
+LEVEL_DESK_STEP = 0.002
+"""m: the most ``level_desk``'s lift changes in one control step, ``SNAP_Z_STEP``'s value."""
+
+
+class LevelDesk:
+    """``level_desk``: the arm of a policy that knows a desk level with the arm's base, over a
+    desk ``drop`` m under it. The policy reads the joints of the same tool attitude ``lift`` m
+    higher (``state``), and its targets go to the arm ``lift`` m lower (``command``).
+
+    An episode starts at the home pose with no lift, the state that every episode of a corpus
+    starts from. The lift then grows by ``LEVEL_DESK_STEP`` a step up to the drop, and it waits or
+    shrinks where the lifted pose has no solution: at home the wrist pitch meets its stop. Where
+    no lift near the last one has a solution, the last joint offset stands in, and ``unsolved``
+    counts it."""
+
+    def __init__(self, ik, drop: float, num_envs: int) -> None:
+        self.ik, self.drop, self.unsolved = ik, drop, 0
+        self.lift = [0.0] * num_envs
+        self._offsets = torch.zeros(2, num_envs, 6, dtype=torch.float64)
+
+    def _offset(self, q: torch.Tensor, dz: float) -> torch.Tensor | None:
+        if not dz:
+            return torch.zeros(6, dtype=torch.float64)
+        moved = snapped_arm(self.ik, q, (0.0, 0.0, dz))
+        return None if moved is None else moved - q
+
+    def state(self, joints: torch.Tensor) -> torch.Tensor:
+        """(N, 6 or more) measured joints as the policy reads them. It moves the lift."""
+        out = joints.clone()
+        for i, row in enumerate(joints):
+            q, last = row[:6].to(torch.float64), self.lift[i]
+            for lift in (min(last + LEVEL_DESK_STEP, self.drop), last, last - LEVEL_DESK_STEP):
+                self.lift[i] = max(lift, 0.0)
+                offset = self._offset(q, self.lift[i])
+                if offset is not None:
+                    self._offsets[0, i] = offset
+                    break
+            else:
+                self.unsolved += 1
+            out[i, :6] = (q + self._offsets[0, i]).to(out.dtype)
+        return out
+
+    def command(self, joints: torch.Tensor) -> torch.Tensor:
+        """(N, 6 or more) the policy's joint targets as the arm's, at the last state's lift."""
+        out = joints.clone()
+        for i, row in enumerate(joints):
+            q = row[:6].to(torch.float64)
+            offset = self._offset(q, -self.lift[i])
+            if offset is not None:
+                self._offsets[1, i] = offset
+            else:
+                self.unsolved += 1
+            out[i, :6] = (q + self._offsets[1, i]).to(out.dtype)
+        return out
+
+    def rows(self, context):
+        """(N, 16) context rows as the policy reads them: a live target's z ``drop`` higher."""
+        out = context.copy()
+        out[:, -5] += self.drop * out[:, -7:].any(axis=1)
+        return out
 
 
 def failure_reason(
@@ -2433,6 +2502,7 @@ def rollout(
     pi05_prompt: bool = False,
     release_handoff: bool = False,
     obs_delay: int = 0,
+    level_desk: float = 0.0,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
 
@@ -2500,6 +2570,8 @@ def rollout(
     ``retry``, the per-env retry flags.
     ``guard_margin`` (MS7h) is the module docstring's, in meters; it is finite and 0 or more, and
     off ``GUARD_BOX_MARGIN_M`` it needs ``carry_guard``.
+    ``level_desk`` is the module docstring's, in meters; it is 0 or more and needs a policy that
+    reads no context or the ``camera_box_target`` row.
     ``record_all`` (MS7i) is the module docstring's; it needs a policy, desk boxes, the
     continuous gripper, a served target row and the env's recorder with ``record_all``.
     ``pi05_prompt`` (MS7i) is the module docstring's; it needs a policy and a served target row,
@@ -2543,6 +2615,7 @@ def rollout(
     if scripted_rake and policy is None:
         raise EvalFailure("scripted_rake", "the scripted rake serves a policy; the driver rakes")
     ctx_target = getattr(env, "context_target", None)
+    served_rows = getattr(env, "served_rows", None)  # the rows in the arm's base frame
     # MS7a desk boxes: one destination box per part, and the served box part follows the target.
     per_part = torch.as_tensor(env.destination_bins).dim() == 2
     class_names = getattr(env, "class_names", BASE_CLASSES)  # the active class list (MS7e)
@@ -2717,6 +2790,16 @@ def rollout(
             "needs a policy, desk boxes, the continuous gripper, a served target row and the "
             "env's recorder with record_all",
         )
+    if level_desk and not (
+        0.0 < level_desk < math.inf
+        and policy is not None
+        and context_mode in ("none", "camera_box_target")
+    ):
+        raise EvalFailure(
+            "level_desk",
+            "is a drop of 0 m or more and needs a policy on the target row or on no context",
+        )
+    level = LevelDesk(rig.ik, level_desk, num_envs) if level_desk else None
     if pi05_prompt and (policy is None or ctx_target is None):
         raise EvalFailure("pi05_prompt", "sends a policy each env's subtask: needs a served row")
     limits = robot.data.joint_pos_limits[:, arm_ids, :].to("cpu")
@@ -2844,6 +2927,8 @@ def rollout(
         switches["guard_margin"] = float(guard_margin)
     if release_handoff:
         switches["release_handoff"] = True
+    if level_desk:
+        switches["level_desk"] = float(level_desk)
     if clear_first:
         switches["clear_first"] = True
     if overhang_guard:
@@ -3206,6 +3291,11 @@ def rollout(
             wrist = env.obs_buf["images"]["wrist_rgb"].to("cpu").numpy()
             overhead = env.obs_buf["images"]["overhead_rgb"].to("cpu").numpy()
             context = env.obs_buf["context"].to("cpu").numpy() if served_width else None
+            if context is not None and served_rows is not None:
+                context = served_rows(context)
+            if level is not None:
+                state = level.state(torch.from_numpy(state)).numpy()
+                context = None if context is None else level.rows(context)
             extra = {"replan": replan.numpy().copy()} if replan_on_switch else {}
             if retry_noise_at:  # each env's retry mode, which lasts to its cycle's end
                 retrying = [st.cycle is not None and st.cycle.retry_at is not None for st in states]
@@ -3215,6 +3305,8 @@ def rollout(
             policy_action = torch.from_numpy(
                 policy.step(state, wrist, overhead, context=context, **extra)
             )
+            if level is not None:
+                policy_action = level.command(policy_action)
             replan.zero_()
             if triggers is not None:
                 grip_open = grip_open_flags(policy_action[:, 6], gripper_mode, close_below)
@@ -3942,6 +4034,8 @@ def rollout(
             **{name: sum(st.counts[name] for st in states) for name in TORQUE_COUNTS},
             "approach_force": force_summary([f for st in states for f in st.forces]),
         }
+    if level is not None:
+        payload["level_desk_unsolved"] = level.unsolved
     return payload
 
 

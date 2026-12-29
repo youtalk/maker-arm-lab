@@ -2,6 +2,7 @@
 and the box emptying (H2), on the MuJoCo heap env, cameras off."""
 
 import dataclasses
+import json
 import math
 import random
 from collections import Counter
@@ -347,6 +348,35 @@ def test_the_recorder_refuses_book_miss(capsys):
         )
     assert exit_info.value.code == 2
     assert "--book_miss is not built on this commit" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "flags, reason",
+    [
+        (["--obs_delay", "2"], "--obs_delay acts on the serving loop's views"),
+        (["--native_view"], "--native_view needs a camera offset"),
+        (["--camera_spread", "1", "--heap_k", "0"], "they need --heap_k > 0"),
+    ],
+)
+def test_the_recorder_reports_a_bad_stress_flag_with_its_token(flags, reason, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        load_script("mj_generate_batch").main(["--out_dir", "/tmp/x", "--heap_k", "3", *flags])
+    assert exit_info.value.code == 2
+    out = capsys.readouterr().out
+    assert out.startswith("BATCH_FAIL usage: ") and reason in out
+
+
+def test_the_recorder_names_the_stress_knobs_in_its_meta(tmp_path):
+    # No cameras, no part: the env, the meta and the sidecar run, the teacher does one episode.
+    flags = "--attempts 1 --num_envs 1 --heap_k 1 --tray --desk_boxes 4 --cycle_budget 1"
+    batch = load_script("mj_generate_batch")
+    metas = []
+    for name, extra in (("off", []), ("on", ["--sparse_gap", "0.035", "--camera_spread", "1"])):
+        argv = [*flags.split(), "--no_cameras", "--probe", "--out_dir", str(tmp_path)]
+        assert batch.main([*argv, "--shard_name", name, *extra]) == 0
+        metas.append(json.loads((tmp_path / f"{name}.meta.json").read_text()))
+    assert "stress" not in json.dumps(metas[0])
+    assert '"stress": {"sparse_gap": 0.035, "camera_spread": 1.0}' in json.dumps(metas[1])
 
 
 def test_a_heap_of_150_compiles_with_the_camera_clip_of_a_heap_of_50():

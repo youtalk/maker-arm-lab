@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ACT training wrapper (design spec section 5, acceptance gate): LeRobot 0.5.1
+# ACT training wrapper (design spec section 5, acceptance gate): LeRobot
 # directly, ACT preset hyperparameters, no validation split (the gate is an
 # in-sim rollout evaluation; held-out data would buy nothing the eval doesn't
 # measure). MS1 only puts the STEPS=100 smoke through this script -- training
@@ -8,23 +8,23 @@
 # push_to_hub=false: this host has no hub login and the policy is local-only.
 # env=null (the default): lerobot-train skips env eval when cfg.env is None,
 # so no --eval_freq juggling is needed.
-# wandb: enabled by default in `online` mode, which requires a one-time
-# `.venv/bin/wandb login` on this host -- without it wandb.init prompts for an
-# API key on a TTY and fails outright without one, so an unattended run dies at
-# startup rather than training silently un-logged. Set WANDB_MODE=offline to
-# log to "$OUT"/wandb/ with no account (sync later with `wandb sync`), or
-# WANDB_ENABLE=false to turn logging off entirely.
+# Tracking: Trackio, which replaced wandb in LeRobot 0.7. It is on by default and stays on this
+# host (`.venv/bin/trackio show --project maker-arm-lab`). LeRobot's own default would sync the
+# run to a private Hugging Face Space of the logged-in account: TRACKIO_PUSH=true asks for that.
+# TRACKIO_ENABLE=false turns tracking off.
 # CAVEAT carried over from openyam-lab's M3, and NOT re-established on this
 # arm: in-distribution loss and the rollout gate rate were decoupled there (a
 # checkpoint that halved serving-path action error scored worse on the gate),
 # so these curves are a liveness/throughput/ETA instrument, not a
 # checkpoint-selection one. MS1 runs no rollout gate at all, so nothing in this
 # milestone re-tests it; the milestone that trains for real is what would.
-# disable_artifact=true: log_policy() would upload the full checkpoint at every
-# --save_freq -- 10 of them at the default 100k steps, and MS1's own train smoke
-# measured this policy at 51,599,239 learnable parameters for a 197 MB
-# model.safetensors, so that is ~2 GB of uploads per run. They are already on
-# local disk under "$OUT", which is where any later gate eval reads them from.
+# LeRobot keeps the checkpoints out of Trackio by default (trackio.disable_artifact). MS1's own
+# train smoke measured this policy at 51,599,239 learnable parameters for a 197 MB
+# model.safetensors, so the 10 saves of the default 100k steps would be ~2 GB of copies. They
+# are already on local disk under "$OUT", which is where any later gate eval reads them from.
+# The l1_loss of these curves is not comparable with that of the runs on LeRobot 0.5.1 (every
+# milestone up to MS7k): ACT now averages it over the actions that are not padding, and 0.5.1
+# divided the same sum by all of them. So its weight against the KL term grew with the padding.
 # SAVE_FREQ: MS2 trains 600k steps with a checkpoint every 50k (the selection ladder
 # reads 300k..600k), so the cadence is a knob; 10000 stays the default for smokes.
 # tolerance_s=0.01: carried over unchanged from openyam-lab, where a v3.0
@@ -41,9 +41,9 @@ set -euo pipefail
 
 # Token contract: TRAIN_OK on a run that completed, TRAIN_FAIL on every other
 # exit. An EXIT trap is the mechanism, rather than an echo at the end of the
-# script, because `set -e` and the WANDB_ENTITY guard below both leave through
-# paths a trailing echo would never reach -- the same "not every exit path is
-# tokenised" defect found in scripted_grasp_check.py and policy_server.py.
+# script, because `set -e` leaves through paths a trailing echo would never
+# reach -- the same "not every exit path is tokenised" defect found in
+# scripted_grasp_check.py and policy_server.py.
 # lerobot-train is therefore deliberately NOT exec'd: a process replaced by
 # exec never runs its traps. The cost is that this shell stays as the child's
 # parent, so a SIGTERM addressed to this PID alone would orphan lerobot-train;
@@ -120,7 +120,7 @@ PY
 # marker written next to the checkpoints and adds the measured joint position back for
 # "delta", so the wire and the real arm keep receiving absolute joint targets. The marker
 # itself is written by emit_train_token(), the EXIT trap, once lerobot-train has returned --
-# not here. LeRobot 0.5.1's TrainPipelineConfig.validate() raises FileExistsError whenever
+# not here. LeRobot's TrainPipelineConfig.validate() raises FileExistsError whenever
 # output_dir already exists and resume is false, and this script never resumes, so creating
 # $OUT before the launch would make every real run fail at startup. Writing from the trap also
 # means a swept run that dies mid-training, or one stopped by a group SIGTERM, still leaves its
@@ -143,39 +143,6 @@ if mode != gripper:
     sys.exit(f"train_act.sh: gripper mismatch: {root} holds {mode} actions, GRIPPER_MODE={gripper}")
 PY
 
-WANDB_ENABLE="${WANDB_ENABLE:-true}"
-WANDB_PROJECT="${WANDB_PROJECT:-maker-arm-lab}"
-WANDB_MODE="${WANDB_MODE:-online}"
-# youtalk-openyam-lab is deliberately kept: it is the owner's personal wandb
-# entity, named after the project it was created for. It is the entity all of
-# this lab's runs live under, so renaming it here would split the history
-# rather than tidy it.
-# `-` and not `:-`, so that an explicitly empty WANDB_ENTITY= reaches the guard
-# below instead of being silently replaced by this default. openyam-lab used
-# `:-` here, which made that guard unreachable while its comment claimed the
-# opposite; verified on this host by running the script with WANDB_ENTITY= and
-# watching lerobot-train start under the default entity anyway.
-WANDB_ENTITY="${WANDB_ENTITY-youtalk-openyam-lab}"
-
-# The entity is named explicitly because lerobot's WandBConfig.entity defaults
-# to None and this wandb account has no default entity -- an online run
-# without one dies several frames deep inside wandb with "entityName required
-# for model query (user has no default)". WANDB_ENTITY= (empty) still reaches
-# that path, so fail here instead, where the message says what to set.
-WANDB_FLAGS=(
-    --wandb.enable="$WANDB_ENABLE"
-    --wandb.project="$WANDB_PROJECT"
-    --wandb.mode="$WANDB_MODE"
-    --wandb.disable_artifact=true
-)
-if [ -n "$WANDB_ENTITY" ]; then
-    WANDB_FLAGS+=(--wandb.entity="$WANDB_ENTITY")
-elif [ "$WANDB_ENABLE" = true ] && [ "$WANDB_MODE" = online ]; then
-    echo "train_act.sh: set WANDB_ENTITY=<your wandb entity> for an online run" >&2
-    echo "  (or WANDB_MODE=offline / WANDB_ENABLE=false to train without it)" >&2
-    exit 1
-fi
-
 TRAIN_LAUNCHED=1
 .venv/bin/lerobot-train \
     --dataset.repo_id=youtalk/maker-arm-legosort \
@@ -191,4 +158,6 @@ TRAIN_LAUNCHED=1
     --save_freq="$SAVE_FREQ" \
     --log_freq=100 \
     --tolerance_s=0.01 \
-    "${WANDB_FLAGS[@]}"
+    --trackio.enable="${TRACKIO_ENABLE:-true}" \
+    --trackio.project="${TRACKIO_PROJECT:-maker-arm-lab}" \
+    --trackio.push_to_hub="${TRACKIO_PUSH:-false}"

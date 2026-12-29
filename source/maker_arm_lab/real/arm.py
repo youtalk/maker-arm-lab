@@ -53,16 +53,15 @@ def jaw_fraction(
     Without ``gripper_map`` it inverts ``core.profile.gripper_angle``'s provisional linear
     map (INITIAL: the gripper map script replaces it). With ``gripper_map = (a, b)``, the
     caliper line ``gap = a * angle + b`` (m, the full gap between the jaws), the fraction is
-    the gap over the gap at the open limit, the profile gripper's ``q_hi`` put through the
-    same line. ValueError if that gap is not positive."""
-    g = profile["joints"][_profile.GRIPPER_INDEX]
-    lo, hi = float(g["q_lo"]), float(g["q_hi"])
+    the gap over the gap at the open limit (``core.profile.gripper_open_limit``) put through
+    the same line. ValueError if that gap is not positive."""
+    closed, opened = _profile.gripper_closed_limit(profile), _profile.gripper_open_limit(profile)
     if gripper_map is None:
-        return min(1.0, max(0.0, (float(angle) - lo) / (hi - lo)))
+        return min(1.0, max(0.0, (float(angle) - closed) / (opened - closed)))
     a, b = float(gripper_map[0]), float(gripper_map[1])
-    full = a * hi + b
+    full = a * opened + b
     if not full > 0.0:
-        raise ValueError(f"the gripper map gives a gap of {full} m at the open limit {hi} rad")
+        raise ValueError(f"the gripper map gives a gap of {full} m at the open limit {opened} rad")
     return min(1.0, max(0.0, (a * float(angle) + b) / full))
 
 
@@ -72,15 +71,15 @@ def gripper_angle_of(
     """The gripper motor angle that commands jaw opening ``fraction`` (clipped to [0, 1]): the
     inverse of ``jaw_fraction``. Without ``gripper_map`` it is ``core.profile.gripper_angle``.
     With ``(a, b)``, ``angle = (fraction * full_gap - b) / a``, ``full_gap`` the gap at the
-    profile gripper's ``q_hi``, clamped to the gripper's soft limits. ValueError if the map
-    is flat (a = 0) or gives no positive gap at the open limit."""
+    open limit, clamped to the gripper's soft limits. ValueError if the map is flat (a = 0)
+    or gives no positive gap at the open limit."""
     f = min(1.0, max(0.0, float(fraction)))
     if gripper_map is None:
         return _profile.gripper_angle(profile, f)
     g = profile["joints"][_profile.GRIPPER_INDEX]
     lo, hi = float(g["q_lo"]), float(g["q_hi"])
     a, b = float(gripper_map[0]), float(gripper_map[1])
-    full = a * hi + b
+    full = a * _profile.gripper_open_limit(profile) + b
     if a == 0.0 or not full > 0.0:
         raise ValueError(f"the gripper map ({a}, {b}) cannot be inverted to a command")
     return min(hi, max(lo, (f * full - b) / a))

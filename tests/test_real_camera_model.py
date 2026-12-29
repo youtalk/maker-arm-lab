@@ -3,13 +3,21 @@
 import copy
 import math
 import random
+import re
+import types
 
 import numpy as np
 import pytest
 
+from helpers import ROOT
 from maker_arm_lab.core import cameras, overlay
 from maker_arm_lab.core.cameras import WRIST_FOV_DEG
+from maker_arm_lab.mj.env import MjLegoSortEnv
+from maker_arm_lab.mj.scene import overhead_camera_pose
+from maker_arm_lab.mj.stress import Stress
 from maker_arm_lab.real.camera_model import (
+    RIG_OVERHEAD_FOV_DELTA,
+    RIG_OVERHEAD_OFFSET,
     Pinhole,
     Pose,
     ViewWarp,
@@ -18,6 +26,7 @@ from maker_arm_lab.real.camera_model import (
     plane_homography,
     project,
     quat_matrix,
+    rig_view,
     rotation_homography,
     sim_overhead,
     wrist_warp,
@@ -169,6 +178,69 @@ def test_the_warp_lands_a_desk_dot_where_the_simulator_sees_it():
     v = float((weight * (rows + 0.5)).sum() / weight.sum())
     su, sv = project(*sim_overhead(), point)
     assert abs(u - su) <= 1.5 and abs(v - sv) <= 1.5
+
+
+def test_a_lower_desk_under_the_same_camera_height_gives_the_same_view():
+    """The policy's view follows the desk: a desk 44 mm lower, with the camera at the same height
+    over it, reads as the level one."""
+    real, real_pose = _real_camera()
+    lower = Pose(real_pose.rot, real_pose.pos - np.array([0.0, 0.0, 0.044]))
+    level, low = overhead_warp(real, real_pose).h, overhead_warp(real, lower, -0.044).h
+    assert low / low[2, 2] == pytest.approx(level / level[2, 2])
+
+
+def test_the_rig_view_is_the_camera_the_simulator_recorded_the_demonstrations_with():
+    """The offsets are the script's, and the simulator's own code puts its camera there."""
+    text = (ROOT / "lerobot_stack" / "colab_rig_view.sh").read_text()
+    offset = re.search(r"--overhead_offset=(\S+)", text)[1]
+    assert tuple(float(v) for v in offset.split(",")) == RIG_OVERHEAD_OFFSET
+    assert float(re.search(r"--overhead_fov_delta=([-\d.]+)", text)[1]) == RIG_OVERHEAD_FOV_DELTA
+
+    stress = Stress(
+        overhead_offset=RIG_OVERHEAD_OFFSET,
+        overhead_fov_delta=RIG_OVERHEAD_FOV_DELTA,
+        native_view=True,
+    )
+    draw = {"overhead_cam_dpos": (0.0,) * 3, "overhead_cam_drot_deg": (0.0,) * 3}
+    nominal = overhead_camera_pose(draw, cameras.OVERHEAD_B2_BACK_M)  # --release_lean's
+    model = types.SimpleNamespace(cam_pos={}, cam_quat={}, cam_fovy={})
+    env = types.SimpleNamespace(stress=stress, cameras=True, models=[model], episode_draws=[draw])
+    env._camera_rng, env._cam_overhead = random.Random(0), 0
+    env._overhead_pose = lambda i: nominal
+    MjLegoSortEnv._stress_cameras(env, 0)
+
+    view = rig_view()
+    assert view.pose.pos == pytest.approx(model.cam_pos[0]) and view.row_pos == tuple(nominal[0])
+    half_turn = quat_matrix(cameras.ROS_TO_MUJOCO_CAM)
+    assert np.allclose(view.pose.rot @ half_turn, quat_matrix(model.cam_quat[0]))
+    assert view.camera == Pinhole.sim(model.cam_fovy[0])
+
+
+def test_the_rig_view_looks_back_over_the_desk_from_the_tripod():
+    view = rig_view()
+    assert view.pose.pos == pytest.approx((0.65, 0.0, 0.95), abs=1e-3)
+    assert project(view.camera, view.pose, (0.15, 0.0, 0.0)) == pytest.approx((112, 112), abs=0.2)
+    base, far = (project(view.camera, view.pose, (x, 0.0, 0.0)) for x in (0.05, 0.25))
+    assert base[1] > 112 > far[1]  # the base is at the bottom, as in the nominal view
+    assert project(view.camera, view.pose, (0.15, 0.1, 0.0))[0] < 112  # and +y to the left
+
+
+def test_the_warp_to_the_rig_view_takes_out_the_phones_turn_and_place():
+    """A phone that stands 5 cm off, tilted and rolled: the desk lands where the policy learned
+    it, a part's top within a pixel or two, and the frame covers the whole view."""
+    view = rig_view()
+    phone = Pinhole(1440, 1920, 1420.0, 1420.0, 720.0, 960.0)
+    pose = Pose(
+        view.pose.rot @ _rz(6.0) @ _rx(3.0), view.pose.pos + np.array([0.03, -0.03, -0.044 + 0.03])
+    )
+    warp = overhead_warp(phone, pose, -0.044, view)
+    assert warp.coverage == 1.0
+    for x, y, height, tolerance in ((0.2, 0.05, 0.0, 1e-6), (0.2, -0.1, 0.03, 0.7)):
+        u, v = project(view.camera, view.pose, (x, y, height))
+        source = warp.h @ np.array([u, v, 1.0])
+        seen = project(phone, pose, (x, y, height - 0.044))
+        # the phone has about 4.9 of its pixels to one of the view
+        assert np.hypot(*(source[:2] / source[2] - seen)) / 4.87 <= tolerance
 
 
 def test_a_half_resolution_decode_warps_to_the_same_view():
