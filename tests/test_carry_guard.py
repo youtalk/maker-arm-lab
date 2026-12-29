@@ -568,7 +568,7 @@ def test_the_client_hands_the_guard_margin_to_the_rollout(monkeypatch, capsys):
 
 
 def test_the_supervisor_forwards_the_guard_margin_and_splits_the_cache_on_it(tmp_path):
-    assert ge.LOOP_MARGINS == {"guard_margin": loop.GUARD_BOX_MARGIN_M}
+    assert ge.LOOP_MARGINS["guard_margin"] == loop.GUARD_BOX_MARGIN_M
     draw = ge.make_eval_draws(1, 1)[0]
     argv = _gate_argv(tmp_path) + ["--gripper", "continuous", "--perceived", "--carry_guard"]
     plain = ge._build_cfg(ge._parse_args(argv))
@@ -652,7 +652,7 @@ def test_the_supervisor_forwards_the_switch_and_its_cache_key_records_it(tmp_pat
         "carry_guard": True,
         "rake_cap": 0,
         "retry_noise_at": 0,
-        "guard_margin": 0.010,
+        **ge.LOOP_MARGINS,
     }
     served = {"n_action_steps": 50, "temporal_ensemble_coeff": None}
     path = tmp_path / "eval_000.json"

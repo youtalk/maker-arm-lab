@@ -386,6 +386,13 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         f"{GUARD_BOX_MARGIN_M}",
     )
     parser.add_argument(
+        "--level_desk",
+        type=float,
+        default=0.0,
+        help="serve a policy trained over a desk level with the arm's base over a desk this many "
+        "meters under it (loop.LevelDesk), for example with --desk_drop; 0 is off",
+    )
+    parser.add_argument(
         "--release_handoff",
         action="store_true",
         help="MS7i R3A-1, with --carry_guard: a guard step with the pick point inside the served "
@@ -468,6 +475,8 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         parser.error("--guard_margin must be a finite margin of 0 m or more")
     if args.guard_margin != GUARD_BOX_MARGIN_M and not args.carry_guard:
         parser.error("--guard_margin needs --carry_guard")
+    if not 0.0 <= args.level_desk < math.inf or (args.level_desk and args.oracle_driver):
+        parser.error("--level_desk is a drop of 0 m or more and serves a policy, not the oracle")
     if args.release_handoff and not args.carry_guard:
         parser.error("--release_handoff needs --carry_guard")
     if args.classifier and not (args.perceived and args.categories):
@@ -737,6 +746,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             record_all=args.record_all,
             pi05_prompt=args.pi05_prompt,
             release_handoff=args.release_handoff,
+            level_desk=args.level_desk,
             obs_delay=stress.obs_delay,
         )
         payload["parts_split"] = args.parts_split

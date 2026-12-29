@@ -1005,7 +1005,7 @@ def test_a_loop_switch_reaches_the_heap_client_once_keys_the_cache_and_needs_its
     assert ge._eval_command(cfg, draw).count(f"--{name}") == 1
     assert f"--{name}" not in ge._eval_command(plain, draw)
     off = {n: False for n in ge.LOOP_SWITCHES} | {"rake_cap": 0, "retry_noise_at": 0}
-    off |= {"guard_margin": 0.010, "noise_scales": ""}
+    off |= {**ge.LOOP_MARGINS, "noise_scales": ""}
     if "--perceived" in read:
         off |= {"perceived": True, "noise_scales": ge.noise_scales_key("")}
     assert ge.loop_switches(plain.client_flags) == off
@@ -1175,7 +1175,7 @@ def test_the_ms7d_switches_and_knobs_reach_the_heap_client_and_key_the_cache(tmp
             name: True,
             "rake_cap": 0,
             "retry_noise_at": 0,
-            "guard_margin": 0.010,
+            **ge.LOOP_MARGINS,
         }
         assert (
             hit(cfg, base | {name: True})
