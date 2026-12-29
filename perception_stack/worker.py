@@ -5,7 +5,8 @@ the tray floor and prompts SAM 2.1, in one batch on a crop of the RGB frame, wit
 ``rules.PROMPT_GRID_M`` square of each blob, so touching parts in one blob each get a prompt. It
 keeps the distinct masks (``rules.distinct_masks``), turns each into a detection with ``rules``
 and drops a mask larger than any base-class part (a prompt in a gap returns the background). ``boxes`` finds the dark box outlines with ``rules``
-alone. ``marker``, ``wrist`` and ``lift`` reply ``unsupported``: no loop runs in MS5.
+alone. ``marker``, ``wrist`` and ``lift`` reply ``unsupported``. ``scripts/real_eval_heap.py
+--without marker,wrist,lift`` runs the loop without them.
 
     perception_stack/.venv/bin/python perception_stack/worker.py --rig rig.json
 
@@ -44,6 +45,8 @@ CROP_MARGIN_PX = 20
 BOX_BANDS = ((0.05, 0.21, 0.18, 0.22), (0.05, 0.21, -0.22, -0.18))
 """(x_min, x_max, y_min, y_max) of the two box side bands (MS5 design section 4.1)."""
 WORKER_ID = "perception-worker-1"
+SERVES = ("parts", "boxes")
+"""The image calls that ``Worker.handle`` answers, as the ``hello_ack`` lists them."""
 
 
 class Segmenter:
@@ -113,6 +116,7 @@ class Worker:
                     "type": "hello_ack",
                     "protocol": proto.PROTOCOL_VERSION,
                     "worker_id": WORKER_ID,
+                    "serves": list(SERVES),
                 }, {}
             if kind == "shutdown":
                 return {"type": "shutdown_ack"}, {}

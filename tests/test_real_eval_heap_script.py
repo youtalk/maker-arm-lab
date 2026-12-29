@@ -242,6 +242,39 @@ def test_the_policy_flag_picks_the_loops_switches(monkeypatch, capsys):
     assert [p["real"]["policy"] for p in payloads] == ["act_s", "pi05_rig"]
 
 
+def test_without_turns_off_the_switches_of_the_calls_the_worker_lacks(monkeypatch, capsys):
+    seen = []
+
+    def finished(env, *args, **kwargs):
+        seen.append(kwargs)
+        return {"episodes": [], "steps_run": 0}
+
+    for flags in ([], ["--without", "lift"], ["--without", "marker,wrist,lift"]):
+        _fake_world(monkeypatch, finished)
+        assert real_eval_heap.main([*ARGS, *flags, "--release", "now"]) == 0
+    full, no_lift, bare = seen
+    assert no_lift == {**full, "class_views": False}
+    assert bare == {**full, "marker_bias": False, "wrist_fix": False, "class_views": False}
+    payloads = [json.loads(t.split(" ", 1)[1]) for t in _tokens(capsys.readouterr().out)]
+    assert [p["real"]["without"] for p in payloads] == [[], ["lift"], ["marker", "wrist", "lift"]]
+
+
+def test_a_worker_that_lacks_a_needed_call_is_refused():
+    check = real_eval_heap.check_worker_calls
+    bare = ("parts", "boxes")
+    check((*bare, "marker", "wrist", "lift"), [])
+    check(bare, ["marker", "wrist", "lift"])
+    for serves, without in (
+        (bare, []),
+        (bare, ["marker", "wrist"]),
+        (("parts",), ["lift"]),
+        ((), []),
+    ):
+        with pytest.raises(EvalFailure) as err:
+            check(serves, without)
+        assert err.value.reason == "worker_calls"
+
+
 @pytest.mark.parametrize("desk_z", [0.0, -0.044])
 def test_the_overhead_camera_must_stand_about_where_the_policy_learned_it(desk_z):
     view, check = camera_model.rig_view(), real_eval_heap.check_overhead_place
@@ -276,6 +309,7 @@ def test_build_world_checks_and_warms_the_server_before_it_connects_the_arm():
     check = body.index("check_served_inference(server, served.inference)")
     connect = next(i for i, text in enumerate(body) if "SdkArm.connect" in text)
     assert check < body.index("server.warm_up()") < connect
+    assert body.index("check_worker_calls(client.serves, args.without)") < connect
     assert body[-4:] == [
         "world['policy'] = TimedPolicy(server, env.ticks, env.trip)",
         "gc.collect()",
@@ -315,7 +349,10 @@ def test_the_loop_takes_the_desks_drop_out_for_the_policy(monkeypatch, capsys, d
     capsys.readouterr()
 
 
-@pytest.mark.parametrize("args", [["--heap_k", "10"], [*ARGS[:4], "--dilation", "1.5"]])
+@pytest.mark.parametrize(
+    "args",
+    [["--heap_k", "10"], [*ARGS[:4], "--dilation", "1.5"], [*ARGS, "--without", "marker,parts"]],
+)
 def test_a_usage_error_prints_the_fail_token(args):
     code, lines = _run(*args)
     assert code == 2 and lines[-1].startswith("EVAL_FAIL ") and "usage" in lines[-1]

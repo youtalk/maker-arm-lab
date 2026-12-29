@@ -92,6 +92,7 @@ def test_the_backend_has_every_member_the_loop_calls():
 def test_the_client_says_hello(rig_parts):
     _, _, backend = rig_parts()
     assert backend.client.worker_id == "fake"
+    assert backend.client.serves == ("parts", "boxes", "marker", "wrist", "lift")
 
 
 def test_reset_episode_perceives_and_labels_the_boxes(rig_parts):
@@ -224,6 +225,16 @@ def test_the_lift_class_and_the_third_view_come_from_the_wrist_frame(rig_parts):
     assert backend.perceiver(1, 0, {}).classify("tall", part=0) == "tall"
     worker.lift_cls = None
     assert backend.lift_class(env, 0) == (None, -1) and views.view(0, "wide") == "wide"
+
+
+def test_without_the_lift_read_no_lift_call_goes_out_and_no_class_comes_back(rig_parts):
+    worker, env, backend = rig_parts(serves=("parts", "boxes"))
+    with pytest.raises(EvalFailure):
+        backend.lift_class(env, 0)
+    assert env.holds == 1 and worker.kinds() == ["hello", "lift"]
+    off = RealPerception(env, backend.client, 4, read_lift=False)
+    assert off.lift_class(env, 0) == (None, -1)
+    assert env.holds == 1 and worker.kinds() == ["hello", "lift"]
 
 
 def test_the_third_view_classifies_a_newer_wrist_frame_than_the_lift():

@@ -65,7 +65,15 @@ def workers():
 
 
 def _real_rollout(
-    monkeypatch, workers, poison=False, detections=None, desk_z=0.0, policy=None, switches=SERVED
+    monkeypatch,
+    workers,
+    poison=False,
+    detections=None,
+    desk_z=0.0,
+    policy=None,
+    switches=SERVED,
+    read_lift=True,
+    **worker_kwargs,
 ):
     torch.manual_seed(0)
     monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 60)
@@ -77,9 +85,10 @@ def _real_rollout(
     worker = workers(
         boxes=SHEET["box_poses"],
         detections=_detections(desk_z) if detections is None else detections,
+        **worker_kwargs,
     )
     client = WorkerClient(worker.endpoint)
-    env.perception_backend = RealPerception(env, client, env.cfg.num_bricks)
+    env.perception_backend = RealPerception(env, client, env.cfg.num_bricks, read_lift)
     rng = random.Random(1)
 
     def factory(i, bl, draw):
@@ -166,6 +175,21 @@ def test_the_loop_runs_on_the_rig_with_the_switches_of_pi05(monkeypatch, workers
     assert payload["inference"]["loop"]["retry_noise_at"] == 20
     assert payload["inference"]["loop"]["guard_margin"] == 0.020
     assert len(retries) == len(served) and all(r.shape == (1,) for r in retries)
+
+
+def test_the_loop_runs_on_a_worker_that_serves_only_parts_and_boxes(monkeypatch, workers):
+    args = real_eval_heap.parse_args(
+        ["--sheet", "s", "--heap_k", "3", "--dilation", "1", "--without", "marker,wrist,lift"]
+    )
+    payload, _, _, arm, worker = _real_rollout(
+        monkeypatch,
+        workers,
+        switches=real_eval_heap.loop_switches(args),
+        read_lift=False,
+        serves=("parts", "boxes"),
+    )
+    assert payload["episodes"][0]["done_reason"] == "cycle_budget"
+    assert set(worker.kinds()) == {"hello", "parts", "boxes"} and arm.holds == 0
 
 
 def test_each_cycle_serves_its_detection_its_marker_and_its_class_box(monkeypatch, workers):

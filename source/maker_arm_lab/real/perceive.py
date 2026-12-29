@@ -19,7 +19,8 @@ here those reads take the rig's frames, not the simulator's truth:
 - ``lift_class`` classifies the part between the jaws in the wrist frame observed at the
   step; the perceiver's ``classify`` returns that class as it is. ``RealClassViews.view``
   classifies the newest wrist frame for the third view (``env.wrist_frame(latest=True)``,
-  age-checked, so a stale frame holds the arm), not the frame the lift call used.
+  age-checked, so a stale frame holds the arm), not the frame the lift call used. With
+  ``read_lift`` off there is no call and no class, so the box of the selection stays.
 
 The worker works in the arm's base frame. The loop counts heights from the desk, ``env.base_z``
 under the base, so ``perceive`` and ``RealMarker.look`` add it to the z of every point.
@@ -101,6 +102,8 @@ class WorkerClient:
         self._socket.connect(endpoint)
         header, _ = self.call("hello", {"protocol": proto.PROTOCOL_VERSION})
         self.worker_id = str(header.get("worker_id", ""))
+        self.serves = tuple(header.get("serves", ()))
+        """The image calls that the worker answers."""
 
     def call(self, kind: str, header: dict | None = None, arrays: dict | None = None):
         proto.send_message(self._socket, {"type": kind, **(header or {})}, arrays)
@@ -266,8 +269,9 @@ class RealClassViews:
 class RealPerception:
     """The loop's perception backend on a rig (``core.loop.backend_of``)."""
 
-    def __init__(self, env, client: WorkerClient, num_slots: int):
+    def __init__(self, env, client: WorkerClient, num_slots: int, read_lift: bool = True):
         self.env, self.client, self.num_slots = env, client, int(num_slots)
+        self.read_lift = read_lift
 
     def over_desk(self, point) -> tuple[float, float, float]:
         """A point of the arm's base frame with its z counted from the desk."""
@@ -298,6 +302,8 @@ class RealPerception:
         return x, y, math.nan, False
 
     def lift_class(self, env, i: int):
+        if not self.read_lift:
+            return None, -1
         return self.classify_wrist(env, env.wrist_frame())
 
     def classify_wrist(self, env, frame):

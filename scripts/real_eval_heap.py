@@ -16,6 +16,10 @@ Every policy so far learned over a desk level with the arm's base, so the loop s
 ``level_desk`` at the drop of the rig's desk (``desk_z`` in the rig JSON). Measure that height: a
 wrong value costs parts, and one that is too deep presses on the desk.
 
+The loop asks the worker for the calls ``parts``, ``boxes``, ``marker``, ``wrist`` and ``lift``.
+``--without`` names the ones to run without (``CALL_SWITCHES``), and the client refuses a worker
+that lacks one of the others before it connects the arm.
+
     source /opt/ros/jazzy/setup.zsh
     uv run python scripts/real_eval_heap.py --rig ~/data/maker-arm-ms5/rig.json \\
         --sheet ~/data/maker-arm-ms5/sheets/e000.json --heap_k 10 --dilation 0.5 \\
@@ -114,6 +118,11 @@ PI05_FORWARD_S = 0.4
 chunk is drawn again, and one took at most 166 ms on an idle RTX 5090
 (docs/ms7k-pi05-accuracy-sim2real.md, section 7). The arm holds its last row meanwhile, as through
 a perception call."""
+CALL_SWITCHES = {"marker": "marker_bias", "wrist": "wrist_fix", "lift": "class_views"}
+"""The worker's calls that the loop can run without, and the switch that goes off with each. With
+no ``lift`` the class at lift reads as a miss too, so a part goes to the box of its overhead class.
+On the simulator pi0.5 without all three stowed 537 of 600 parts against 576 with them, on the desk
+44 mm under the base: the jaws close 3.3 mm off sideways, not 1.7 mm (medians)."""
 SERVED_ORACLE = {"wall_band_cont": True}
 """The teacher's switches: MS7e's serving lever S3, the continuous jaws' landing band in the
 grasp model's wall test (docs/ms7e-widened-task.md)."""
@@ -172,6 +181,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--server", default="tcp://127.0.0.1:5555")
     parser.add_argument("--worker", default="tcp://127.0.0.1:5600")
+    parser.add_argument(
+        "--without",
+        default="",
+        help=f"the worker calls to run without, comma separated: {', '.join(CALL_SWITCHES)}",
+    )
     parser.add_argument("--namespace", default="/conduit")
     parser.add_argument("--max_wall_minutes", type=float, default=None)
     parser.add_argument("--release", choices=("prompt", "now"), default="prompt")
@@ -186,6 +200,9 @@ def parse_args(argv=None):
         parser.error(f"--heap_k must be positive, got {args.heap_k}")
     if not 0.0 < args.dilation <= 1.0:
         parser.error(f"--dilation must be in (0, 1], got {args.dilation}")
+    args.without = [name for name in args.without.split(",") if name]
+    if not set(args.without) <= set(CALL_SWITCHES):
+        parser.error(f"--without takes {', '.join(CALL_SWITCHES)}, got {','.join(args.without)}")
     return args
 
 
@@ -262,6 +279,22 @@ def check_desk(rig) -> None:
         )
 
 
+def loop_switches(args) -> dict:
+    """The policy's switches, less the ones of the calls that the loop runs without."""
+    return POLICIES[args.policy].switches | {CALL_SWITCHES[name]: False for name in args.without}
+
+
+def check_worker_calls(serves, without) -> None:
+    """Refuse a worker that lacks a call the loop makes: the first one would hold the arm."""
+    lacks = {"parts", "boxes", *CALL_SWITCHES} - set(without) - set(serves)
+    if lacks:
+        raise EvalFailure(
+            "worker_calls",
+            f"the worker serves {sorted(serves)} and the loop also needs {sorted(lacks)}; "
+            f"--without can leave out {', '.join(CALL_SWITCHES)}",
+        )
+
+
 def build_world(args, world: dict) -> None:
     """Fill ``world`` step by step, so that a failure halfway still finds the arm to hold."""
     import policy_client
@@ -293,6 +326,10 @@ def build_world(args, world: dict) -> None:
     world["closers"].append(server.close)
     check_served_inference(server, served.inference)
     server.warm_up()
+    client = WorkerClient(args.worker)
+    world["closers"].append(client.close)
+    world["worker_id"] = client.worker_id
+    check_worker_calls(client.serves, args.without)
     interface = args.arm or config.can_interface
     arm = SdkArm.connect(
         interface,
@@ -319,10 +356,9 @@ def build_world(args, world: dict) -> None:
     world["env"] = env
     if served.rig_view:
         check_overhead_coverage(env.overhead_coverage)
-    client = WorkerClient(args.worker)
-    world["closers"].append(client.close)
-    world["worker_id"] = client.worker_id
-    env.perception_backend = RealPerception(env, client, env.cfg.num_bricks)
+    env.perception_backend = RealPerception(
+        env, client, env.cfg.num_bricks, read_lift="lift" not in args.without
+    )
     rng = random.Random(args.run_seed)
 
     def factory(i, bl, episode_draw):
@@ -370,6 +406,7 @@ def real_block(args, world: dict) -> dict:
         "sheet": world["sheet"],
         "rig": asdict(world["config"]),
         "worker_id": world.get("worker_id"),
+        "without": args.without,
         "ticks": tick_summary(env.ticks.ticks),
         "stale_pauses": {
             "n": len(env.stale_pauses),
@@ -466,7 +503,7 @@ def _run(args, world: dict, episode: list) -> int:
                 perceived=True,
                 noise_scales=perception.parse_scales("all=0"),
                 level_desk=world["config"].base_z,
-                **POLICIES[args.policy].switches,
+                **loop_switches(args),
             )
             payload["real"] = real_block(args, world)
             token, code = "EVAL_OK " + json.dumps(payload), 0

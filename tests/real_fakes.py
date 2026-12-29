@@ -41,13 +41,22 @@ class FakeClock:
 class FakeWorker:
     """An in-process perception worker on a loopback port. It answers each request from what
     the test set (``wrist="prior"`` echoes the prior with yaw 0) and keeps every request.
-    ``delay_s`` delays every reply but the hello's. Setting ``malformed_reply`` true after
+    ``delay_s`` delays every reply but the hello's. A call outside ``serves`` gets the real
+    worker's ``unsupported`` error. Setting ``malformed_reply`` true after
     construction makes every reply but the hello's an unparseable frame, for the client's
     frame-level error path."""
 
     def __init__(
-        self, boxes=(), detections=(), marker=None, wrist="prior", lift_cls="wide", delay_s=0.0
+        self,
+        boxes=(),
+        detections=(),
+        marker=None,
+        wrist="prior",
+        lift_cls="wide",
+        delay_s=0.0,
+        serves=("parts", "boxes", "marker", "wrist", "lift"),
     ):
+        self.serves = list(serves)
         self.boxes = [list(b) for b in boxes]
         self.detections = list(detections)
         self.marker, self.wrist, self.lift_cls, self.delay_s = marker, wrist, lift_cls, delay_s
@@ -61,7 +70,14 @@ class FakeWorker:
 
     def _reply(self, kind: str, header: dict) -> dict:
         if kind == "hello":
-            return {"type": "hello_ack", "protocol": proto.PROTOCOL_VERSION, "worker_id": "fake"}
+            return {
+                "type": "hello_ack",
+                "protocol": proto.PROTOCOL_VERSION,
+                "worker_id": "fake",
+                "serves": self.serves,
+            }
+        if kind not in self.serves:
+            return {"type": "error", "error": "unsupported", "message": f"{kind!r}"}
         if kind == "boxes":
             return {"type": "boxes", "poses": self.boxes}
         if kind == "parts":
