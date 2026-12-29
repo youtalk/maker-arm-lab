@@ -493,3 +493,26 @@ def test_a_sparse_reset_leaves_ten_upright_parts_apart_in_the_tray(deep):
     for a, b in itertools.combinations(xy, 2):
         assert float((a - b).norm()) >= 0.035 - 0.003
     env.close()
+
+
+def test_a_desk_drop_lifts_the_arm_over_the_same_heap():
+    def build(drop):
+        e = MjLegoSortEnv(1, _draw(), parts=PARTS[:3], cameras=False, stress=Stress(desk_drop=drop))
+        e.reset(seed=3)
+        return e
+
+    level, low = build(0.0), build(0.04)
+    tool = level.handles.tool_body
+    lift = low.datas[0].xpos[tool] - level.datas[0].xpos[tool]
+    np.testing.assert_allclose(lift, (0.0, 0.0, 0.04), atol=1e-9)
+    for b in range(3):
+        name = f"brick_{b}"
+        assert torch.equal(low.scene[name].data.root_pos_w, level.scene[name].data.root_pos_w)
+    np.testing.assert_array_equal(low.context_camera, level.context_camera)  # the base frame's
+    row = np.arange(1.0, 8.0, dtype=np.float32)
+    assert level.served_rows(row) is row and not low.served_rows(np.zeros(7)).any()
+    np.testing.assert_allclose(low.served_rows(row) - row, (0, 0, -0.04, 0, 0, 0, 0), atol=1e-6)
+    level.close()
+    low.close()
+    with pytest.raises(ValueError, match="desk_drop needs parts"):
+        MjLegoSortEnv(1, _draw(), cameras=False, stress=Stress(desk_drop=0.04))

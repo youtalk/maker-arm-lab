@@ -1916,6 +1916,7 @@ STRESS_EXAMPLES = [
     ["--track_lag_ms=33", "--overhead_offset=0,0,0,0.01,0,0", "--couple_overhead", "--perceived"],
     ["--native_view", "--wrist_offset=0,0,180,0,0,0", "--overhead_fov_delta=-18"],
     ["--camera_spread", "1.5"],
+    ["--desk_drop=0.04", "--desk_row"],
 ]
 
 

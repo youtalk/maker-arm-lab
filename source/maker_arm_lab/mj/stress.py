@@ -1,6 +1,7 @@
 """MS7j stress block: the real-arm conditions the readiness suite turns on, all off by default.
-MS7k adds two knobs: ``track_lag_ms`` and ``couple_overhead``. Two more at the end record and read
-in the view of a rig whose cameras stand elsewhere: ``native_view`` and ``camera_spread``.
+MS7k adds two knobs: ``track_lag_ms`` and ``couple_overhead``. Two more record and read in the
+view of a rig whose cameras stand elsewhere: ``native_view`` and ``camera_spread``. The last two
+are a desk under the arm's base: ``desk_drop`` and ``desk_row``.
 
 ``Stress.block()`` names only the knobs off their default, so a run with every knob off writes no
 ``stress`` key and stays byte-identical to main. ``scripts/run_gate_eval.py`` keeps a stdlib copy
@@ -72,6 +73,15 @@ class Stress:
     # Each episode turns and shifts both cameras by ``draw_spread``, on top of the offsets. The
     # draws come from an rng of their own, so the same seeds give the same scenes at any spread.
     camera_spread: float = 0.0
+    # m, how far the desk lies under the arm base's origin. The simulator's desk is level with it,
+    # and a real arm on its own plate stands 0.034 to 0.044 m higher. The scene keeps its frame
+    # (desk top at z = 0) and the arm rises with the overhead camera, whose pose is calibrated
+    # against the arm. The served and recorded rows stay in the arm's base frame, where the target
+    # part's z then falls by the drop.
+    desk_drop: float = 0.0
+    # Under ``desk_drop``, the target row's z counts from the desk instead, as in a corpus
+    # recorded on a level desk.
+    desk_row: bool = False
 
     def draw_spread(self, rng) -> tuple[tuple[float, ...], tuple[float, ...]]:
         """One episode's (overhead, wrist) spread in the units of the offsets. With the knob off
@@ -169,6 +179,12 @@ def add_stress_arguments(parser) -> None:
         help=f"each episode moves both cameras by up to this many times {SPREAD_DEG:g} deg, "
         f"{SPREAD_OVERHEAD_M:g} m (overhead) and {SPREAD_WRIST_M:g} m (wrist) an axis",
     )
+    parser.add_argument(
+        "--desk_drop", type=float, default=0.0, help="m, the desk under the arm base's origin"
+    )
+    parser.add_argument(
+        "--desk_row", action="store_true", help="--desk_drop: the target row's z from the desk"
+    )
 
 
 def _offset(text: str, name: str) -> tuple[float, ...]:
@@ -199,6 +215,8 @@ def stress_from_args(args) -> Stress:
                 ("couple_overhead", False),
                 ("native_view", False),
                 ("camera_spread", 0.0),
+                ("desk_drop", 0.0),
+                ("desk_row", False),
             )
         },
         overhead_offset=_offset(getattr(args, "overhead_offset", ""), "overhead_offset"),
@@ -219,7 +237,7 @@ def stress_from_args(args) -> Stress:
         raise ValueError("--jpeg_quality must lie in 0 to 100")
     floats = (stress.sparse_gap, stress.overhead_fov_delta, stress.wrist_fov_delta)
     floats += (stress.blur_sigma, stress.exposure_stops, *stress.overhead_offset)
-    floats += (stress.track_lag_ms, stress.camera_spread)
+    floats += (stress.track_lag_ms, stress.camera_spread, stress.desk_drop)
     if not all(math.isfinite(v) for v in floats + stress.wrist_offset):
         raise ValueError("the stress knobs must be finite")
     if stress.sparse_gap < 0 or stress.blur_sigma < 0 or stress.obs_delay < 0:
@@ -228,6 +246,10 @@ def stress_from_args(args) -> Stress:
         raise ValueError("--track_lag_ms must not be negative")
     if stress.camera_spread < 0:
         raise ValueError("--camera_spread must not be negative")
+    if stress.desk_drop < 0:
+        raise ValueError("--desk_drop must not be negative")
+    if stress.desk_row and not stress.desk_drop:
+        raise ValueError("--desk_row needs --desk_drop")
     if stress.couple_overhead:
         o = stress.overhead_offset
         if not o or any(o[:3]) or not any(o[3:]):

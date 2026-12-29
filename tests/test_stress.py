@@ -82,6 +82,9 @@ def test_the_block_names_only_the_knobs_that_are_on():
         ["--camera_spread", "1", "--frame_jitter"],
         ["--couple_overhead", "--perceived", "--overhead_offset", "0,0,0,0.01,0,0"]
         + ["--camera_spread", "1"],
+        ["--desk_drop=-0.01"],
+        ["--desk_drop", "nan"],
+        ["--desk_row"],  # a level desk
     ],
 )
 def test_bad_combinations_are_refused(flags):
@@ -122,6 +125,12 @@ def test_the_rig_view_knobs_are_recorded_only_when_on():
     assert s.block() == {"overhead_fov_delta": -18.0, "native_view": True, "camera_spread": 2.0}
     assert s.overhead_camera_on() and s.wrist_camera_on()
     assert not Stress().overhead_camera_on() and not Stress().wrist_camera_on()
+
+
+def test_the_desk_knobs_are_recorded_only_when_on():
+    assert stress_from_args(parse(["--desk_drop=0.04"])).block() == {"desk_drop": 0.04}
+    s = stress_from_args(parse(["--desk_drop", "0.04", "--desk_row"]))
+    assert s.block() == {"desk_drop": 0.04, "desk_row": True}
 
 
 def test_the_spread_scales_with_the_knob_and_draws_nothing_when_off():

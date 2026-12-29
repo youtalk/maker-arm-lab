@@ -2543,6 +2543,7 @@ def rollout(
     if scripted_rake and policy is None:
         raise EvalFailure("scripted_rake", "the scripted rake serves a policy; the driver rakes")
     ctx_target = getattr(env, "context_target", None)
+    served_rows = getattr(env, "served_rows", None)  # the rows in the arm's base frame
     # MS7a desk boxes: one destination box per part, and the served box part follows the target.
     per_part = torch.as_tensor(env.destination_bins).dim() == 2
     class_names = getattr(env, "class_names", BASE_CLASSES)  # the active class list (MS7e)
@@ -3206,6 +3207,8 @@ def rollout(
             wrist = env.obs_buf["images"]["wrist_rgb"].to("cpu").numpy()
             overhead = env.obs_buf["images"]["overhead_rgb"].to("cpu").numpy()
             context = env.obs_buf["context"].to("cpu").numpy() if served_width else None
+            if context is not None and served_rows is not None:
+                context = served_rows(context)
             extra = {"replan": replan.numpy().copy()} if replan_on_switch else {}
             if retry_noise_at:  # each env's retry mode, which lasts to its cycle's end
                 retrying = [st.cycle is not None and st.cycle.retry_at is not None for st in states]
