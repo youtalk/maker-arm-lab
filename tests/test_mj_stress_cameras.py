@@ -342,3 +342,21 @@ def test_the_spread_moves_both_cameras_each_episode_and_leaves_the_scene_alone()
         far = np.abs(moved[:, camera])
         assert 0.0 < far.min() and np.linalg.norm(far, axis=1).max() <= 2.0 * shift * math.sqrt(3)
         assert len(np.unique(moved[:, camera], axis=0)) == 4  # a draw per env and per reset
+
+
+@needs_gl
+def test_a_desk_drop_keeps_the_arm_in_the_overhead_view_and_moves_the_desk():
+    def shot(drop):
+        e = MjLegoSortEnv(1, _draw(), parts=PARTS[:3], cameras=True, stress=Stress(desk_drop=drop))
+        e.reset(seed=3)
+        d, c, tool = e.datas[0], e._cam_overhead, e.handles.tool_body
+        camera = d.cam_xpos[c] - d.xpos[tool]
+        wrist = d.cam_xpos[e._cam_wrist] - d.xpos[tool]
+        out = camera, wrist, e._overhead[0].copy()
+        e.close()
+        return out
+
+    (over, wrist, level), (over_low, wrist_low, low) = shot(0.0), shot(0.04)
+    np.testing.assert_allclose(over_low, over, atol=1e-9)
+    np.testing.assert_allclose(wrist_low, wrist, atol=1e-9)
+    assert _mean_diff(level, low) > 1.0

@@ -386,10 +386,11 @@ LOOP_SETTINGS = ("rake_cap", "retry_noise_at")
 """The heap loop's integer settings, recorded and matched like the switches; 0 is off.
 ``retry_noise_at`` (MS7h) reaches the client through --client_flags, as --replan_on_switch does,
 and is recorded only when on."""
-LOOP_MARGINS = {"guard_margin": 0.010}
+LOOP_MARGINS = {"guard_margin": 0.010, "level_desk": 0.0}
 """The heap loop's float settings and their defaults, recorded only off the default and matched
 like the switches. ``guard_margin`` (MS7h) reaches the client through --client_flags; its default
-is ``core.loop.GUARD_BOX_MARGIN_M``, copied and pinned by the test."""
+is ``core.loop.GUARD_BOX_MARGIN_M``, copied and pinned by the test. ``level_desk`` is 0 when
+off."""
 PERCEPTION_KNOBS = (
     "pos",
     "heading",
@@ -451,10 +452,12 @@ STRESS_KNOBS = (
     "couple_overhead",
     "native_view",
     "camera_spread",
+    "desk_drop",
+    "desk_row",
 )
-"""``maker_arm_lab.mj.stress.STRESS_KNOBS`` (MS7j, MS7k and the rig view), copied and pinned by
-the test. The knobs reach the MuJoCo heap client through --client_flags and are recorded as
-``payload["stress"]`` only when some knob is on. Pass a negative offset as
+"""``maker_arm_lab.mj.stress.STRESS_KNOBS`` (MS7j, MS7k, the rig view and the desk), copied and
+pinned by the test. The knobs reach the MuJoCo heap client through --client_flags and are
+recorded as ``payload["stress"]`` only when some knob is on. Pass a negative offset as
 ``--overhead_offset=-3,0,0,0,0,0``."""
 
 
@@ -464,7 +467,7 @@ def stress_block(client_flags) -> dict:
     ``main`` turns into GATE_ERROR."""
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     for name in STRESS_KNOBS:
-        if name in ("warp_back", "hard_light", "couple_overhead", "native_view"):
+        if name in ("warp_back", "hard_light", "couple_overhead", "native_view", "desk_row"):
             parser.add_argument(f"--{name}", action="store_true")
         elif name.endswith("_offset"):
             parser.add_argument(f"--{name}", default="")

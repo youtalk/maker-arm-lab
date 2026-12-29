@@ -541,3 +541,19 @@ def test_the_steepest_jaw_roll_stands_the_plane_up_at_the_release_attitude():
 
     # From a jaw axis that already stands up, the helper asks for nothing.
     assert steepest_jaw_roll(stood, tool) == pytest.approx(0.0, abs=1e-9)
+
+
+def test_a_lifted_base_lifts_the_world_positions_and_not_the_joints(ik, home):
+    up = GlobalIK(base_z=0.04)
+    lift = torch.tensor([0.0, 0.0, 0.04], dtype=torch.float64)
+    for read in (
+        lambda k: k.fk(home)[0],
+        lambda k: k.fk_batch(home)[0],
+        lambda k: k.pose_of(home).position,
+    ):
+        assert torch.allclose(read(up) - read(ik), lift, atol=1e-12)
+    level, raised = _target_from(ik, home), _target_from(up, home)
+    assert raised.position[2] == pytest.approx(level.position[2] + 0.04)
+    assert torch.allclose(up.solve(raised, seed=home).q, ik.solve(level, seed=home).q, atol=1e-9)
+    paths = [k.solve_path([t] * 2, home) for k, t in ((up, raised), (ik, level))]
+    assert torch.allclose(paths[0][-1].q, paths[1][-1].q, atol=1e-9)

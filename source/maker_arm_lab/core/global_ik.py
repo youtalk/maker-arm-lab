@@ -276,9 +276,13 @@ class GlobalIK:
     converts between the lab's tensors and dataclasses and the plain Python data the binding
     takes. The restart spread is still drawn here, with torch's generator under the fixed
     seed, so a solve tries the same seeds MS1 and MS2 tried. Everything is float64.
+
+    ``base_z`` is the height of the arm's base origin in the world, m. The solver works in the
+    base frame, and every position that enters or leaves this class is in the world.
     """
 
-    def __init__(self, urdf: Path = VENDORED_URDF) -> None:
+    def __init__(self, urdf: Path = VENDORED_URDF, base_z: float = 0.0) -> None:
+        self.base_z = base_z
         limits = arm_joint_limits(urdf)
         self.lower = torch.tensor([lo for lo, _ in limits], dtype=torch.float64)
         self.upper = torch.tensor([hi for _, hi in limits], dtype=torch.float64)
@@ -296,18 +300,29 @@ class GlobalIK:
         """(N, 6) joint coordinates -> (N, 3) positions and (N, 3, 3) rotations."""
         q = torch.as_tensor(q, dtype=torch.float64).reshape(-1, ARM_DOF)
         pos, rot = self._kin.fk_batch(q.tolist())
-        return torch.tensor(pos, dtype=torch.float64), torch.tensor(rot, dtype=torch.float64)
+        return self._world(pos), torch.tensor(rot, dtype=torch.float64)
 
     def fk(self, q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(6,) joint coordinates -> (3,) position and (3, 3) rotation of `grasp_center`."""
         pos, rot = self._kin.fk(_joints(q))
-        return torch.tensor(pos, dtype=torch.float64), torch.tensor(rot, dtype=torch.float64)
+        return self._world(pos), torch.tensor(rot, dtype=torch.float64)
+
+    def _world(self, position) -> torch.Tensor:
+        """(..., 3) base frame positions in the world."""
+        out = torch.tensor(position, dtype=torch.float64)
+        out[..., 2] += self.base_z
+        return out
+
+    def _target(self, target: GraspTarget) -> tuple:
+        """The world target as the solver's tuple, in the base frame."""
+        x, y, z = (float(v) for v in target.position)
+        return (x, y, z - self.base_z), target.tilt, target.jaw_heading, target.lean_azimuth
 
     def pose_of(self, q: torch.Tensor) -> GraspPose:
         """The four commanded quantities, read off a joint vector."""
         position, tilt, jaw_heading, lean_azimuth = self._kin.pose_of(_joints(q))
         return GraspPose(
-            position=torch.tensor(position, dtype=torch.float64),
+            position=self._world(position),
             tilt=tilt,
             jaw_heading=jaw_heading,
             lean_azimuth=lean_azimuth,
@@ -346,7 +361,7 @@ class GlobalIK:
         honest answer for a pose the arm cannot reach in this task's six constraints.
         """
         found = self._kin.solve(
-            _target(target),
+            self._target(target),
             self._seeds(seed, restarts),
             q_prev=None if q_prev is None else _joints(q_prev),
             max_step=max_step,
@@ -373,22 +388,16 @@ class GlobalIK:
         speed-up and not a weaker search.
         """
         path = self._kin.solve_path(
-            [_target(t) for t in targets], _joints(seed), self._seeds(None, restarts), max_step
+            [self._target(t) for t in targets],
+            _joints(seed),
+            self._seeds(None, restarts),
+            max_step,
         )
         return None if path is None else [_solution(s) for s in path]
 
 
 def _joints(q: torch.Tensor) -> list[float]:
     return torch.as_tensor(q, dtype=torch.float64).reshape(ARM_DOF).tolist()
-
-
-def _target(target: GraspTarget) -> tuple:
-    return (
-        tuple(float(v) for v in target.position),
-        target.tilt,
-        target.jaw_heading,
-        target.lean_azimuth,
-    )
 
 
 def _solution(found: dict) -> IKSolution:

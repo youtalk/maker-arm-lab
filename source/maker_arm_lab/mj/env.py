@@ -57,6 +57,10 @@ MuJoCo-only members (the Isaac env has none of these; core/ reads them through g
         box that set_context_box() serves in place of desk_box_poses; its owner writes row i
         at each episode start and then calls set_context_box(i, ...) again, because the
         reset serves box 0 before that
+    a desk under the arm (``Stress.desk_drop``, heap mode): env.base_z, the height of the arm's
+        base origin over the desk top. The world keeps the desk top at z = 0, so every position
+        here and in the loop is a world one, env.context_target included. env.served_rows(rows)
+        takes a context row to the frame that the policy and the recorder see
     arm torques (MS7d L6 and L7, core.torque): env.arm_torques(i) -> (constraint (6,),
         gravity (6,), actuator (6,), pick Jacobian (3, 6)) float64 tensors of env i's arm
 
@@ -104,6 +108,7 @@ from maker_arm_lab.mj.context_names import (
     CONTEXT_DIMS,
     CONTEXT_MAX_BRICKS,
     CONTEXT_PRIVILEGED_NAMES,  # noqa: F401 -- re-exported as mj_env.CONTEXT_PRIVILEGED_NAMES
+    CONTEXT_TARGET_NAMES,
 )
 from maker_arm_lab.mj.depth import noisy_depth_mm
 from maker_arm_lab.mj.recorder import MAX_INT8_PART, ShardRecorder
@@ -453,6 +458,11 @@ class MjLegoSortEnv:
         self.run_draw = dict(draw)
         self.episode_draws = [self.run_draw] * num_envs
         self.bin_layouts: list[layout.BinLayout] = [bl] * num_envs
+        # MS7j: the stress knobs. Tasks 6 to 9 act on them, this only holds them.
+        self.stress = stress or Stress()
+        if self.stress.desk_drop and parts is None:
+            raise ValueError("desk_drop needs parts: the six-brick rows stay in the desk's frame")
+        self.base_z = self.stress.desk_drop
         base_model, self.handles = scene.build_model(
             draw,
             num_bricks,
@@ -465,6 +475,7 @@ class MjLegoSortEnv:
             camera_back=self.camera_back,
             round_physics=round_physics,
             tray_wall_height=self.tray_wall_height,
+            base_z=self.base_z,
         )
         # The part each part geom belongs to: a jaw on a collision stud (round_physics) holds
         # that part as surely as a jaw on its collider.
@@ -474,8 +485,6 @@ class MjLegoSortEnv:
         # MS7f --pile_pgs: the step solves a large pile with PGS (_pick_solver) and returns to
         # the model's own solver after it; the reset's drop and settle keep the model's.
         self.pile_pgs = pile_pgs
-        # MS7j: the stress knobs. Tasks 6 to 9 act on them, this only holds them.
-        self.stress = stress or Stress()
         self._own_solver = (base_model.opt.solver, base_model.opt.iterations)
         # A parked part's colliders and gravity come back from these (``_unpark``).
         self._contype = base_model.geom_contype.copy()
@@ -651,7 +660,7 @@ class MjLegoSortEnv:
                     depth=self._depth[i] if heap and self.cameras else None,
                     target_part=int(self.target_part[i]) if heap else -1,
                     context_box=self.context_box[i] if heap else None,
-                    context_target=self.context_target[i] if heap else None,
+                    context_target=self.served_rows(self.context_target[i]) if heap else None,
                     **extra,
                 )
         step_limit = GRIPPER_RATE_M_PER_S / CONTROL_HZ
@@ -783,6 +792,19 @@ class MjLegoSortEnv:
         self.context_camera_box[i, 6:] = self.context_box[i]
         self.context_camera_box_target[i, 6:9] = self.context_box[i]
 
+    def served_rows(self, rows: np.ndarray) -> np.ndarray:
+        """Context rows that end in the target channel, as the policy and the recorder see them:
+        the target's z in the arm's base frame. With the desk level with the base, or under
+        ``desk_row``, it returns ``rows`` itself. A row of zeros names no target and stays."""
+        width = len(CONTEXT_TARGET_NAMES)
+        holds_target = rows.shape[-1] in (width, CONTEXT_DIMS["camera_box_target"])
+        if not self.base_z or self.stress.desk_row or not holds_target:
+            return rows
+        out = rows.copy()
+        target = out[..., -width:]
+        target[..., 2] -= self.base_z * target.any(axis=-1)
+        return out
+
     def part_box_sets(self, i: int) -> tuple[tuple[int, ...], ...] | None:
         """Env ``i``'s boxes of each part: under ``--categories`` every box of the part's
         category, the first one first (MS7f design section 6.2), the teacher's ``box_sets``.
@@ -862,7 +884,7 @@ class MjLegoSortEnv:
             else:
                 continue
             if self.stress.overhead_camera_on() and not self.stress.native_view:
-                pos, rot = scene.overhead_camera_pose(self.episode_draws[i], self.camera_back)
+                pos, rot = self._overhead_pose(i)
                 uv = camera_model.project(
                     camera_model.Pinhole.sim(cameras.OVERHEAD_FOV_DEG),
                     camera_model.Pose.from_pos_quat(pos, rot),
@@ -884,7 +906,7 @@ class MjLegoSortEnv:
         """Draw env ``i``'s per-frame overhead camera jitter (MS4 lever 1) on top of the
         episode's camera draw: 3 position and 3 angle draws from the reset rng."""
         m, d = self.models[i], self.datas[i]
-        pos, rot = scene.overhead_camera_pose(self.episode_draws[i], self.camera_back)
+        pos, rot = self._overhead_pose(i)
         jm, jd = FRAME_CAM_JITTER_M, FRAME_CAM_JITTER_DEG
         dpos = [self._rng.uniform(-jm, jm) for _ in range(3)]
         drot = [self._rng.uniform(-jd, jd) for _ in range(3)]
@@ -955,6 +977,10 @@ class MjLegoSortEnv:
 
     # -- internals -----------------------------------------------------------------
 
+    def _overhead_pose(self, i: int) -> tuple[list[float], tuple[float, ...]]:
+        """Env ``i``'s nominal overhead camera in the world: the episode's draw."""
+        return scene.overhead_camera_pose(self.episode_draws[i], self.camera_back, self.base_z)
+
     def _stress_cameras(self, i: int) -> None:
         """Apply the MS7j camera knobs to env ``i``'s nominal cameras: the episode's draw with
         ``camera_back``, so the offsets follow every episode's pose. Under ``--warp_back`` it
@@ -972,7 +998,7 @@ class MjLegoSortEnv:
         spread = s.draw_spread(self._camera_rng)
         if s.overhead_camera_on():
             o = np.add(s.overhead_offset or (0.0,) * 6, spread[0])
-            pos, rot = scene.overhead_camera_pose(draw, self.camera_back)
+            pos, rot = self._overhead_pose(i)
             moved = (np.add(pos, o[3:]), offset_rotation(rot, *o[:3]))
             fovy = cameras.OVERHEAD_FOV_DEG + s.overhead_fov_delta
             h = camera_model.plane_homography(
@@ -1029,7 +1055,7 @@ class MjLegoSortEnv:
             if not self.desk_boxes:  # desk boxes build no bins
                 scene.apply_bins(m, bl, heap=self.parts is not None)
             scene.apply_lighting(m, ep)
-            scene.apply_cameras(m, ep, self.camera_back)
+            scene.apply_cameras(m, ep, self.camera_back, self.base_z)
         if self.stress.hard_light:
             scene.apply_hard_light(m, self.episode_draws[i])
         self._stress_cameras(i)
