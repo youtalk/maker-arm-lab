@@ -10,10 +10,9 @@ here those reads take the rig's frames, not the simulator's truth:
   loop's slots, the first ``num_slots`` in the worker's order.
 - ``RealPerceiver.reset_episode`` perceives the boxes and labels them
   (``real.rig.label_boxes``); anything but two boxes a side holds the arm.
-- ``RealMarker`` looks for the gripper tag in the frame the last perceive call sent and keeps
-  the running mean of look minus FK point, as ``perception.MarkerBias`` does. The worker's
-  ``point`` is the FK pick point as the tag shows it (the tag pose plus the offset A2
-  measures, ``perception_protocol``), not the tag's centre.
+- ``RealMarker`` finds the gripper tag in the frame the last perceive call sent, in this
+  process, and keeps the running mean of look minus FK point, as ``perception.MarkerBias`` does.
+  It compares the tag's centre, in x and y only, and only while the arm stands still.
 - ``wrist_look`` returns the frozen marker point, the selection's perceived centre, as the
   look's prior; ``RealWrist.look`` finds the target near it in the wrist frame.
 - ``lift_class`` classifies the part between the jaws in the wrist frame observed at the
@@ -45,15 +44,20 @@ import zmq
 
 from maker_arm_lab.core import desk_boxes
 from maker_arm_lab.core.perception import Detection, MarkerBias, PerceivedState
+from maker_arm_lab.real import tags
+from maker_arm_lab.real.camera_model import Pinhole, Pose
 from maker_arm_lab.real.rig import fold_box_yaw, label_boxes
 
 PERCEPTION_STACK = Path(__file__).resolve().parents[3] / "perception_stack"
 WORKER_TIMEOUT_MS = 2000
 """A worker call with no reply within this holds the arm. The perception tick cap (1 s) does
 not cut a call short: ``RealEnv.step`` checks it only after the tick's calls return, so a
-hung worker blocks the loop for up to this long per call (and a tick can carry parts,
-marker, wrist and lift calls) while the arm plays its last ``Tracking`` row, which holds
-still but is not the SDK's hold."""
+hung worker blocks the loop for up to this long per call (and a tick can carry parts, wrist and
+lift calls) while the arm plays its last ``Tracking`` row, which holds still but is not the SDK's
+hold."""
+MARKER_MAX_M = 0.030
+"""m: a gripper tag that reads further than this from its FK point ends the run. The phone or the
+base has moved, or the rig is another arm's, and the parts are as far off as the tag."""
 
 
 def _load_protocol():
@@ -194,12 +198,18 @@ class RealMarker:
     """``perception.MarkerBias``'s surface: the gripper tag, looked for in the frame of the
     last perceive call.
 
-    The worker's ``point`` is the pick point as the tag shows it: the detected tag pose
-    composed with the tag-to-pick-point offset that A2 measures. ``look`` subtracts the FK
-    pick point (``rig.pick_point``) from it, which is ``MarkerBias``'s definition of the
-    marker's world point, so the estimate is the camera's bias alone. A worker that returned
-    the tag's own centre would add the tag's mount offset to the estimate, and ``correct``
-    would move every detection by it."""
+    A look is where the overhead camera shows the tag's centre, less where the FK puts it
+    (``RealEnv.gripper_tag``). ``scripts/real_register_base.py`` made that zero on average, so the
+    estimate is what has changed since: the phone moved on its tripod, or the base moved. The
+    calls differ from the simulator's marker in two ways:
+
+    - x and y only. The camera's ray is met with the height that the FK gives the tag, and the
+      estimate's z stays 0. The worker takes a part's z from the rig's floor and not from the
+      camera's pose, so a z estimate would add an error.
+    - No look while the arm moves. The frame is older than the joint angles by its age and by its
+      way from the phone, which nothing here measures. Such a call is a miss, as is a frame that
+      does not show the tag, and the estimate stays.
+    """
 
     def __init__(self, backend: RealPerception, perceiver: RealPerceiver):
         self.backend, self.perceiver = backend, perceiver
@@ -212,19 +222,38 @@ class RealMarker:
         return tuple(s / max(self.looks, 1) for s in self._sum)
 
     def look(self, fk_point) -> None:
-        last = self.perceiver.last_look
-        header = {"camera": last.header["camera"]}
-        reply, _ = self.backend.request("marker", header, {"rgb_jpeg": last.arrays["rgb_jpeg"]})
-        point = reply.get("point")
-        if point is None:
+        """``fk_point``, the pick point, is ``MarkerBias``'s and is not read: the tag has its own."""
+        env, last = self.backend.env, self.perceiver.last_look
+        env.ticks.note_perception()
+        fk = env.gripper_tag()
+        seen = None if fk is None else self._find(last, float(fk[2]))
+        if seen is None:
             self.misses += 1
             return
-        if not _finite(point, 3):
-            self.backend.env.trip("perception", f"marker point {point!r}")
-            return
-        point = self.backend.over_desk(point)
-        self._sum = tuple(s + (v - float(p)) for s, v, p in zip(self._sum, point, fk_point))
+        dx, dy = float(seen[0] - fk[0]), float(seen[1] - fk[1])
+        if math.hypot(dx, dy) > MARKER_MAX_M:
+            env.trip(
+                "marker",
+                f"the overhead camera shows the gripper tag {1e3 * math.hypot(dx, dy):.0f} mm from "
+                "where the arm holds it; register the base again (scripts/real_register_base.py)",
+            )
+        self._sum = (self._sum[0] + dx, self._sum[1] + dy, 0.0)
         self.looks += 1
+
+    def _find(self, last: OverheadLook, z: float):
+        """The tag's centre in the base frame at height ``z``, or None where the frame does not
+        show the tag."""
+        env, cam = self.backend.env, last.header["camera"]
+        k, (width, height) = cam["k"], cam["size"]
+        camera = Pinhole(width, height, k[0], k[4], k[2], k[5])
+        try:
+            corners = tags.detect_in_jpeg(camera, last.arrays["rgb_jpeg"].tobytes())
+        except (ValueError, OSError) as err:
+            env.trip("perception", f"the overhead frame: {err}")
+        if env.rig.tag_id not in corners:
+            return None
+        pose = Pose.from_pos_quat(cam["pose"]["pos"], cam["pose"]["quat"])
+        return tags.tag_on_plane(camera, pose, corners[env.rig.tag_id], z)
 
     correct = MarkerBias.correct
 
@@ -272,6 +301,8 @@ class RealPerception:
     def __init__(self, env, client: WorkerClient, num_slots: int, read_lift: bool = True):
         self.env, self.client, self.num_slots = env, client, int(num_slots)
         self.read_lift = read_lift
+        self.last_marker: RealMarker | None = None
+        """The episode's marker, for the payload."""
 
     def over_desk(self, point) -> tuple[float, float, float]:
         """A point of the arm's base frame with its z counted from the desk."""
@@ -282,7 +313,8 @@ class RealPerception:
         return RealPerceiver(self)
 
     def marker(self, perceiver, run_seed: int, i: int) -> RealMarker:
-        return RealMarker(self, perceiver)
+        self.last_marker = RealMarker(self, perceiver)
+        return self.last_marker
 
     def class_views(
         self, run_seed: int, i: int, scales: dict, k: int, class_names=()

@@ -125,6 +125,11 @@ FIRST_FRAME_TIMEOUT_S = 5.0
 STALE_WAIT_S = 2.0
 """The longest pause a stale frame may hold the run for before it trips (owner, 2026-10-09)."""
 STALE_POLL_S = 0.01
+TAG_STILL_S = 0.5
+"""How long the gripper tag must have stood still before a frame may be compared with the FK: the
+frame's age cap plus 0.2 s for the way from the phone, which the age does not count."""
+TAG_STILL_M = 0.002
+"""m: how far the FK tag centre may have moved in that time."""
 SLOT_PART = Part("rig_slot", "brick", 0, 0, (0.008, 0.008, 0.008), False, 0.0)
 """What every slot names: a rig knows no catalog part per slot. Only the blind metrics and the
 payload read it."""
@@ -312,6 +317,7 @@ class RealEnv:
         self._steps = 0
         self._targets: deque = deque(maxlen=3)
         self._gc_in_wrist = _grasp_center_in_wrist()
+        self._tag_track: deque = deque()  # (s, the FK tag centre) over the last ``TAG_STILL_S``
         self._wait_for_frames(clock, sleep)
         self._refresh(self.arm.read())
         self.pacer = pacing.Pacer(self.period, clock, sleep)
@@ -403,6 +409,7 @@ class RealEnv:
         data.computed_torque[0], data.applied_torque[0] = tau, tau
         pos, rot = self.ik.fk(torch.from_numpy(q))
         self._tool = (pos.numpy(), rot.numpy())
+        self._track_tag()
         data.body_pos_w[0, 0] = pos.float()
         data.body_quat_w[0, 0] = torch.tensor(camera_model.matrix_quat(rot.numpy()))
         pick = pick_point(self.ik, q)
@@ -497,7 +504,28 @@ class RealEnv:
         f64 = lambda v: torch.tensor(np.asarray(v), dtype=torch.float64)
         return f64(residual), f64(gravity), f64(r.tau), f64(jac)
 
+    def _track_tag(self) -> None:
+        """Keep the FK tag centre of this step, and drop those over ``TAG_STILL_S`` old."""
+        if self.rig.tag_offset is None:
+            return
+        pos, rot = self._tool
+        tag = pos - np.array([0.0, 0.0, self.base_z]) + rot @ np.asarray(self.rig.tag_offset)
+        now = self._clock()
+        self._tag_track.append((now, tag))
+        while now - self._tag_track[0][0] > TAG_STILL_S:
+            self._tag_track.popleft()
+
     # -- what the perception backend reads -------------------------------------------------
+
+    def gripper_tag(self) -> np.ndarray | None:
+        """(3,) the gripper tag's centre by FK, in the arm's base frame. None with no
+        ``tag_offset`` in the rig, and while the tag moves (``TAG_STILL_M``)."""
+        if not self._tag_track:
+            return None
+        points = np.array([p for _, p in self._tag_track])
+        if np.linalg.norm(points - points[-1], axis=1).max() > TAG_STILL_M:
+            return None
+        return points[-1]
 
     def overhead_frame(self) -> FrameBundle:
         """The worker's view of the overhead frame observed at the last step. The policy may

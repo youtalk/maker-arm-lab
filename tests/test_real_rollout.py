@@ -13,10 +13,11 @@ from maker_arm_lab.core import loop, oracle, perception
 from maker_arm_lab.core.global_ik import GlobalIK
 from maker_arm_lab.core.heap_oracle import HeapOracle
 from maker_arm_lab.core.parts import BASE_CLASSES, make_part
+from maker_arm_lab.real import tags
 from maker_arm_lab.real.perceive import RealPerception, WorkerClient
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
 from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import OracleRig
-from real_fakes import FakeWorker, make_env
+from real_fakes import FakeWorker, make_env, tag_corners
 from test_perceived_loop import (
     TRUTH_DECISION_READS,
     _garbage_reads,
@@ -73,6 +74,7 @@ def _real_rollout(
     policy=None,
     switches=SERVED,
     read_lift=True,
+    phone_moved=(0.0, 0.0),
     **worker_kwargs,
 ):
     torch.manual_seed(0)
@@ -80,8 +82,16 @@ def _real_rollout(
     env, arm, _ = make_env(
         class_to_box=SHEET["class_to_box"],
         episode_length_s=loop.episode_length_s(BUDGET),
-        rig=RigConfig(desk_z=desk_z),
+        rig=RigConfig(desk_z=desk_z, tag_id=7, tag_offset=(0.0, 0.05, 0.03)),
     )
+
+    def show_tag(camera, data):
+        """The gripper tag, seen ``phone_moved`` from where the arm holds it."""
+        tag = env.gripper_tag()
+        seen = (tag[0] + phone_moved[0], tag[1] + phone_moved[1], tag[2])
+        return {7: tag_corners(env.overhead_frame().header["camera"], seen)}
+
+    monkeypatch.setattr(tags, "detect_in_jpeg", show_tag)
     worker = workers(
         boxes=SHEET["box_poses"],
         detections=_detections(desk_z) if detections is None else detections,
@@ -156,7 +166,8 @@ def test_the_heap_loop_runs_on_the_rig_to_its_cycle_budget(monkeypatch, workers)
     seen = payload["perception"]
     assert seen["selections"] == BUDGET and seen["marker_looks"] >= BUDGET, seen
     kinds = worker.kinds()
-    assert kinds.count("boxes") == 1 and kinds.count("parts") >= BUDGET and "marker" in kinds
+    assert kinds.count("boxes") == 1 and kinds.count("parts") >= BUDGET
+    assert env.perception_backend.last_marker.looks >= BUDGET
     assert len(arm.pushes) == len(served) == len(env.ticks.ticks) > 0
     assert sum(t.perception for t in env.ticks.ticks) >= BUDGET
 
@@ -202,6 +213,21 @@ def test_each_cycle_serves_its_detection_its_marker_and_its_class_box(monkeypatc
         assert tuple(round(v, 4) for v in marker.tolist()) in centres
         assert np.allclose(row[:3], marker.numpy(), atol=1e-6)
         assert np.allclose(box, wide_box, atol=1e-6)
+
+
+def test_the_gripper_tag_takes_a_moved_phone_out_of_the_target(monkeypatch, workers):
+    """The camera shows everything 6 mm off: the parts as the gripper tag."""
+    moved = _detections()
+    for d in moved:
+        d["centre"][0] += 0.006
+    _, served, env, _, _ = _real_rollout(
+        monkeypatch, workers, detections=moved, phone_moved=(0.006, 0.0)
+    )
+    marker = env.perception_backend.last_marker
+    assert marker.estimate == pytest.approx((0.006, 0.0, 0.0), abs=1e-6)
+    centres = {tuple(round(v, 4) for v in d["centre"]) for d in _detections()}
+    marked = [point for _, _, point, _ in served if not point.isnan().any()]
+    assert marked and all(tuple(round(v, 4) for v in p.tolist()) in centres for p in marked)
 
 
 class _Reader(_Still):

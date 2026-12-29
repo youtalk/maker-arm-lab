@@ -13,7 +13,6 @@ and ``quat`` (w, x, y, z)). ``k`` uses the lab convention, the centre of pixel (
     hello   {protocol}                                  -> hello_ack {protocol, worker_id, serves}
     boxes   {camera, depth_camera} + rgb_jpeg[, depth]   -> boxes {poses: [[x, y, yaw], ...]}
     parts   {camera, depth_camera} + rgb_jpeg[, depth]   -> parts {detections: [detection, ...]}
-    marker  {camera} + rgb_jpeg                          -> marker {point: [x, y, z] | null}
     wrist   {camera, prior: [x, y]} + wrist_rgb          -> wrist {look: [x, y, yaw] | null}
     lift    {camera} + wrist_rgb                          -> lift {cls: str | null}
     shutdown                                             -> shutdown_ack
@@ -22,16 +21,13 @@ and ``quat`` (w, x, y, z)). ``k`` uses the lab convention, the centre of pixel (
 refuses a worker that lacks a call its loop needs before the arm connects.
 
 A detection is ``{centre: [x, y, z], quat: [w, x, y, z], size: [3 extents along the body
-axes], cls: one of PART_CLASSES, score}``, in the worker's order of preference. ``marker`` is
-the FK pick point (between the jaws, ``grasp_center``) as the gripper tag shows it: the
-detected tag pose composed with the tag-to-pick-point offset that A2 measures, in world
-coordinates. It is not the tag's own centre: the client subtracts the FK pick point from it
-(``perception.MarkerBias``'s rule), so any other point would bias every detection by the
-tag's mount offset. ``wrist`` finds the part nearest ``prior`` in the wrist frame and returns
-its centre and the heading of its body x axis; ``lift`` classifies the part between the
-jaws. ``depth_camera`` is null when no depth came with the frame. Errors reply
-``{type: error, error, message}``. ``rgb_jpeg`` is the JPEG as a 1-D uint8 array, ``depth``
-(H, W) uint16 millimetres (0 invalid), ``wrist_rgb`` (H, W, 3) uint8.
+axes], cls: one of PART_CLASSES, score}``, in the worker's order of preference. ``wrist`` finds
+the part nearest ``prior`` in the wrist frame and returns its centre and the heading of its body x
+axis; ``lift`` classifies the part between the jaws. The gripper tag is no call: the client finds
+it (``real.perceive.RealMarker``), because only the client knows where the arm holds it.
+``depth_camera`` is null when no depth came with the frame. Errors reply ``{type: error, error,
+message}``. ``rgb_jpeg`` is the JPEG as a 1-D uint8 array, ``depth`` (H, W) uint16 millimetres (0
+invalid), ``wrist_rgb`` (H, W, 3) uint8.
 """
 
 import io

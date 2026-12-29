@@ -167,6 +167,16 @@ def _on_plane(camera: Pinhole, pose: Pose, px: np.ndarray, z: float) -> np.ndarr
     return pose.pos + world * ((z - pose.pos[2]) / world[:, 2:3])
 
 
+def tag_on_plane(camera: Pinhole, pose: Pose, corners: np.ndarray, z: float) -> np.ndarray:
+    """(3,) the tag's centre on the ray that shows it, at height ``z``. The centre in the image is
+    where the diagonals of the (4, 2) ``corners`` meet, which holds in any perspective. A tag of a
+    few centimetres gives its own distance to several millimetres only, so a known height places
+    it better than ``solve_pose``."""
+    a, b, c, d = np.asarray(corners, np.float64).reshape(4, 2)
+    s = np.linalg.solve(np.column_stack([c - a, b - d]), b - a)[0]
+    return _on_plane(camera, pose, (a + s * (c - a))[None], z)[0]
+
+
 @dataclass(frozen=True)
 class CalibResult:
     pose: Pose

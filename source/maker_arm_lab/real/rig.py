@@ -90,6 +90,9 @@ class RigConfig:
     tag_offset: tuple[float, float, float] | None = None
     """The gripper tag's centre in the ``grasp_center`` frame, m (``scripts/real_register_base.py``
     writes it; sensing-owned). None until the base is registered."""
+    tag_id: int | None = None
+    """The gripper tag's 36h11 id. ``real.perceive.RealMarker`` looks for this tag in the overhead
+    frames, and ``tag_offset`` tells it where the arm holds the tag."""
     caps: dict | None = None
     """The session's reduced caps: ``{"tau_max": [7], "kp": [7], "kd": [7]}``, each a scale in
     (0, 1] of ``maker_arm_rs.profile()``'s per-joint value (``reduced_profile``). None, or a

@@ -1,5 +1,6 @@
 """MS5 design section 4.3 and section 8: RealEnv's surface, its step and its watchdogs."""
 
+import dataclasses
 import math
 
 import numpy as np
@@ -19,7 +20,7 @@ from maker_arm_lab.core.torque import pick_force
 from maker_arm_lab.real import arm as real_arm
 from maker_arm_lab.real import camera_model
 from maker_arm_lab.real.arm import pick_point
-from maker_arm_lab.real.env import RealEnv
+from maker_arm_lab.real.env import TAG_STILL_S, RealEnv
 from maker_arm_lab.real.rig import RigConfig
 from maker_arm_lab.robots.frames import ARM_JOINT_REGEX, GRIPPER_OPEN_POS, JAW_FULL_GAP, TOOL_BODY
 from real_fakes import HOME, FakeArm, FakeClock, FakeOverhead, FakeWrist, make_env
@@ -463,6 +464,30 @@ def test_the_floor_watchdog_follows_the_desk():
     assert err.value.reason == "watchdog_floor"
     env, arm, _ = make_env(clock=clock, arm=FakeArm(clock, q=q.tolist()), rig=LOW)
     assert not env.holding and arm.holds == 0
+
+
+def test_the_gripper_tag_is_where_the_arm_holds_it_and_is_read_only_at_rest():
+    offset = (0.004, 0.05, 0.03)
+    clock = FakeClock()
+    rig = dataclasses.replace(LOW, tag_offset=offset, joint_zeros=ZEROS)
+    env, _, _ = make_env(clock=clock, arm=FakeArm(clock), rig=rig)
+    true = torch.tensor([q + z for q, z in zip(HOME, ZEROS)], dtype=torch.float64)
+    pos, rot = GlobalIK().fk(true)  # the arm's base frame, not the desk's
+    assert env.gripper_tag() == pytest.approx(pos.numpy() + rot.numpy() @ np.array(offset))
+    action = torch.tensor([[*true.tolist(), JAW_FULL_GAP]], dtype=torch.float32)
+    still = env.gripper_tag()
+    action[0, 0] += 0.05  # about 1 cm at the tag
+    env.step(action)
+    assert env.gripper_tag() is None
+    for _ in range(math.ceil(TAG_STILL_S / env.period) + 1):
+        env.step(action)
+    moved = env.gripper_tag()
+    assert np.linalg.norm(moved - still) > 0.005
+
+
+def test_a_rig_with_no_tag_offset_has_no_gripper_tag():
+    env, _, _ = make_env()
+    assert env.gripper_tag() is None
 
 
 def test_a_solver_at_another_height_than_the_rigs_is_refused():
