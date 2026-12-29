@@ -1,18 +1,23 @@
 """MS5 design section 4.3: the arm backend over maker_arm_rs, on the SDK's own simulator."""
 
+import contextlib
 import math
+import subprocess
 import time
 
 import maker_arm_rs
 import numpy as np
 import pytest
 
+import daemon_runs
 from maker_arm_lab.assets.urdf_prep import ARM_JOINT_NAMES
 from maker_arm_lab.core import dynamics_model as dm
+from maker_arm_lab.core import grasp
 from maker_arm_lab.core.global_ik import GlobalIK
+from maker_arm_lab.core.parts import MAX_GRASP_WIDTH
 from maker_arm_lab.core.profile import gripper_angle, sim_profile
 from maker_arm_lab.real import arm as real_arm
-from maker_arm_lab.robots.frames import HOME_JOINT_POS
+from maker_arm_lab.robots.frames import GRIPPER_OPEN_POS, HOME_JOINT_POS
 
 HOME = [HOME_JOINT_POS[n] for n in ARM_JOINT_NAMES]
 
@@ -130,3 +135,136 @@ def test_gripper_angle_of_inverts_jaw_fraction_under_a_map_and_clamps():
     assert real_arm.gripper_angle_of(profile, 0.0, (-0.03, 0.002)) == g["q_hi"]
     with pytest.raises(ValueError):
         real_arm.gripper_angle_of(profile, 0.5, (0.0, 0.05))
+
+
+def test_the_jaw_map_keeps_a_parts_metres_and_reads_the_arms_full_opening_as_full():
+    full, arm_open = GRIPPER_OPEN_POS, 0.0398
+    widest = grasp.landing_half_gap(MAX_GRASP_WIDTH)
+    for jaw in (0.0, 0.0079, widest):
+        assert real_arm.arm_jaw(jaw, arm_open) == jaw == real_arm.urdf_jaw(jaw, arm_open)
+    assert real_arm.arm_jaw(full, arm_open) == pytest.approx(arm_open)
+    travel = np.linspace(0.0, full, 40)
+    mapped = [real_arm.arm_jaw(float(j), arm_open) for j in travel]
+    assert (np.diff(mapped) > 0.0).all()
+    assert [real_arm.urdf_jaw(j, arm_open) for j in mapped] == pytest.approx(list(travel))
+    # On an arm with the URDF's travel the map does nothing.
+    assert [real_arm.arm_jaw(float(j), full) for j in travel] == pytest.approx(list(travel))
+    # A pressed jaw and one past the limit stay in the travel.
+    assert (real_arm.urdf_jaw(-0.002, arm_open), real_arm.urdf_jaw(0.05, arm_open)) == (0.0, full)
+
+
+class _Client:
+    """``maker_arm_rs.DaemonClient`` as ``DaemonArm`` uses it, with a reply the test edits."""
+
+    def __init__(self, **snap):
+        self.snap = {
+            "mode": "holding",
+            "t": 3.0,
+            "positions": [*HOME, 0.03],
+            "velocities": [0.0] * 7,
+            "torques": [0.5] * 7,
+            "temperatures": [30.0] * 7,
+            "fault": 0,
+            "clamped": 4,
+            "refused": 0,
+            "digest": "00ff",
+            "age": 0.004,
+            "following": False,
+            "slowed": 0,
+            "error": None,
+            **snap,
+        }
+        self.calls = []
+
+    def snapshot(self):
+        return dict(self.snap)
+
+    def activate(self):
+        self.calls.append("activate")
+        self.snap |= {"mode": "following", "following": True}
+
+    def deactivate(self):
+        self.calls.append("deactivate")
+        self.snap |= {"mode": "holding", "following": False}
+
+
+def test_the_daemon_arm_starts_only_a_held_and_cool_arm():
+    client = _Client()
+    reading = real_arm.DaemonArm(client).start()
+    assert client.calls == ["activate"] and reading.state == "enabled" and reading.alive
+    assert reading.q == pytest.approx(HOME) and reading.gripper == 0.03
+    silent = [math.nan] * 7
+    for snap, why in (
+        ({"mode": "released"}, "released"),
+        ({"mode": "fault", "fault": 7}, "fault 7"),
+        ({"temperatures": [30.0, 30.0, 45.0, 30.0, 30.0, 30.0, 30.0]}, "link_004_joint is at 45"),
+        ({"temperatures": silent}, "nan C"),
+    ):
+        client = _Client(**snap)
+        with pytest.raises(RuntimeError, match=why):
+            real_arm.DaemonArm(client).start()
+        assert client.calls == []
+
+
+def test_the_daemon_arm_reads_as_enabled_only_while_the_daemon_follows_a_cool_arm():
+    client = _Client()
+    arm = real_arm.DaemonArm(client)
+    arm.start()
+    client.snap["temperatures"] = [30.0, 59.9, math.nan, 30.0, 30.0, 30.0, 30.0]
+    assert arm.read().state == "enabled"
+    client.snap["temperatures"] = [30.0, 30.0, 60.0, 30.0, 30.0, 30.0, 30.0]
+    hot = arm.read()
+    assert hot.state == "hot" and "link_004_joint at 60.0 C" in hot.fault
+    client.snap["temperatures"] = [30.0] * 7
+    assert arm.telemetry()["hottest_c"] == 60.0 and arm.telemetry()["clamped"] == 4
+    client.snap["age"] = 0.3
+    assert not arm.read().alive
+    client.snap |= {"age": 0.004, "following": False, "mode": "refused", "error": "refused a row"}
+    assert (arm.read().state, arm.read().fault) == ("refused", "refused a row")
+
+
+@contextlib.contextmanager
+def _daemon(tmp_path):
+    """``maker-arm-cli serve`` of the pinned revision on its simulator, with the files that
+    ``export --sim`` writes from the vendored URDF."""
+    files, socket = tmp_path / "files", tmp_path / "d.sock"
+    files.mkdir()
+    daemon_runs._run_cli(["export", "--sim", "--urdf", daemon_runs.URDF, "--out_dir", files])
+    args = ["--interface", "sim", "--persist", "--socket", socket]
+    args += ["--profile", files / "sim_profile.json", "--dynamics", files / "dynamics_urdf.json"]
+    process = subprocess.Popen(
+        [daemon_runs.cli(), "serve", *map(str, args)], stdout=subprocess.PIPE, text=True
+    )
+    try:
+        assert "SERVE_READY" in process.stdout.readline()
+        yield socket, files / "dynamics_urdf.json"
+    finally:
+        process.kill()  # a daemon that holds an arm ignores SIGTERM
+        process.wait(timeout=10)
+
+
+def test_the_daemon_arm_moves_holds_and_leaves_the_daemons_arm_held(tmp_path):
+    with _daemon(tmp_path) as (socket, model):
+        dm.from_model(model)  # the daemon's file reads as the loop's model
+        arm = real_arm.DaemonArm.connect("can0", str(socket))
+        assert arm.release_command == f"maker-arm-cli release --socket {socket}"
+        first = arm.start()
+        target = [q + 0.05 for q in first.q]
+        period = 1.0 / 30.0
+        for k in range(1, 16):
+            row = [a + k / 15 * (b - a) for a, b in zip(first.q, target)]
+            arm.push(arm.now() + period, period, [*row, 0.03])
+            time.sleep(period)
+        time.sleep(0.3)
+        moved = arm.read()
+        assert moved.state == "enabled" and moved.q == pytest.approx(target, abs=0.02)
+        assert moved.gripper == pytest.approx(0.03, abs=0.005)
+        arm.hold()
+        assert arm.read().state == "holding"
+        with pytest.raises(RuntimeError):
+            arm.push(0.0, period, [*target, 0.03])
+        arm.stop()
+        del arm
+        # The daemon outlives the client and still holds: the next one finds the arm there.
+        again = real_arm.DaemonArm.connect("can0", str(socket)).read()
+        assert again.state == "holding" and again.q == pytest.approx(target, abs=0.02)

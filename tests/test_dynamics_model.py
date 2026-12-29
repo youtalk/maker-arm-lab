@@ -184,6 +184,39 @@ def test_from_ident_refuses_a_file_without_bodies(tmp_path):
         dm.from_ident(path)
 
 
+def test_from_model_reads_the_daemons_file_with_its_own_links(tmp_path):
+    """A ``maker-arm-cli export`` model of another arm: the links come from the file, not from
+    the vendored URDF."""
+    path = tmp_path / "dynamics.json"
+    links = [
+        [list(xyz), list(rpy), list(axis)] for xyz, rpy, axis in dm.chain_links(dm.ARM_JOINT_NAMES)
+    ]
+    links[2][0][0] += 0.01
+    bodies = [[m, list(c), [list(r) for r in i]] for m, c, i in dm.urdf_bodies()]
+    data = {"mount_rpy": list(dm.MOUNT_RPY), "links": links, "bodies": bodies}
+    data |= {"gravity": list(dm.GRAVITY), "friction": None, "armature": [0.02] * 6}
+    path.write_text(json.dumps(data))
+    model, urdf = dm.from_model(path), dm.dynamics(dm.urdf_bodies(), armature=[0.02] * 6)
+    q = list(DESK_POSE)
+    assert not np.allclose(model.gravity(q), urdf.gravity(q), atol=1e-3)
+    links[2][0][0] -= 0.01
+    path.write_text(json.dumps(data))
+    dq, ddq = [0.3, -0.2, 0.1, 0.4, -0.5, 0.2], [1.0, 0.5, -0.5, 0.2, 0.1, 0.3]
+    same = dm.from_model(path).inverse(q, dq, ddq)
+    assert np.allclose(same, urdf.inverse(q, dq, ddq), atol=1e-9)
+
+
+@pytest.mark.parametrize("drop, bad", [("links", {}), (None, {"bodies": [[1.0, [0, 0, 0]]]})])
+def test_from_model_refuses_an_ident_file_and_a_bad_body(tmp_path, drop, bad):
+    data = {"mount_rpy": [0, 0, 0], "links": [], "bodies": [], "gravity": [0, 0, -9.81]}
+    data |= {"friction": None, "armature": None, **bad}
+    data.pop(drop, None)
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="links" if drop else "bad.json"):
+        dm.from_model(path)
+
+
 def test_the_adapter_imports_only_the_stdlib_and_maker_arm_rs():
     allowed = {
         "__future__",

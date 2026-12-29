@@ -1,4 +1,9 @@
-"""The arm backend over ``maker_arm_rs`` (MS5 design sections 4.3 and 8).
+"""The arm backends over ``maker_arm_rs`` (MS5 design sections 4.3 and 8).
+
+``DaemonArm`` is the real arm's: a client of the serve daemon of maker-arm-rs, which holds the
+bus, the arm's calibrated profile and the ``Tracking`` controller. The lab opens no bus there
+(``docs/ms5-foundations.md``, 7.1). ``SdkArm`` runs the same controller in this process, on the
+SDK's simulator.
 
 ``SdkArm`` owns one ``maker_arm_rs.Arm``: it connects over SocketCAN (or to the SDK's own
 simulator), enables, and starts the ``Tracking`` controller in the SDK's 200 Hz loop, at
@@ -9,7 +14,8 @@ interpolates to it and then holds it. ``Arm`` is unsendable: build and use it on
 Only ``Tracking`` runs through ``Arm``, the contact-aware rung A of the tracking design: the
 SDK refuses rung F, and B0 and B1 are bench rungs that need a Python command every tick. The
 gripper motor angle maps to the jaw opening through ``core.profile.gripper_angle``'s
-provisional linear map and its inverse ``jaw_fraction`` until A1 measures the transmission.
+provisional linear map and its inverse ``jaw_fraction`` until A1 measures the transmission. The
+daemon converts the angle itself, so a ``DaemonArm``'s jaw is the position of one jaw in m.
 
 The contact residual is what the arm's model does not explain: ``Dynamics.inverse`` at the
 measured joint state and the reference acceleration, minus the motors' torque reports. Under
@@ -19,6 +25,7 @@ a push f at the pick point it is J^T f, the constraint torque the simulator's
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -28,9 +35,19 @@ import numpy as np
 import torch
 
 from maker_arm_lab.core import profile as _profile
-from maker_arm_lab.robots.frames import PICK_OFFSET_MEASURED
+from maker_arm_lab.robots.frames import ARM_JOINT_NAMES, GRIPPER_OPEN_POS, PICK_OFFSET_MEASURED
 
 FIRST_TICK_TIMEOUT_S = 5.0
+LINK_STALE_S = 0.2
+"""A daemon whose last reply is older than this no longer answers (``DaemonClient.now``)."""
+JAW_KNEE = 0.9
+"""``arm_jaw``'s share of the arm's own jaw travel that keeps its metres. On an arm that opens to
+40 mm a jaw this is a gap of 72 mm, over the 69 mm to which the teacher opens for the widest part
+(``grasp.landing_half_gap`` at ``parts.MAX_GRASP_WIDTH``)."""
+START_TEMP_C = 45.0
+STOP_TEMP_C = 60.0
+"""C, the hottest motor: a ``DaemonArm`` does not start at the first or over it, and reads as
+"hot" from the second on. ``maker-arm-cli run``'s limits (``docs/ms5-foundations.md``, 7.2)."""
 
 
 @dataclass(frozen=True)
@@ -39,9 +56,9 @@ class ArmReading:
     q: tuple[float, ...]  # (6,) rad, URDF joint coordinates
     dq: tuple[float, ...]  # (6,) rad/s
     tau: tuple[float, ...]  # (6,) N m, the motors' torque reports
-    gripper: float  # rad, the gripper motor's angle
+    gripper: float  # rad, the gripper motor's angle; m, one jaw, with the arm's ``jaw_in_m``
     state: str  # "enabled" while the loop runs the controller
-    alive: bool  # the SDK loop thread still ticks
+    alive: bool  # the SDK loop thread still ticks, or the daemon still answers
     fault: str | None
 
 
@@ -83,6 +100,29 @@ def gripper_angle_of(
     if a == 0.0 or not full > 0.0:
         raise ValueError(f"the gripper map ({a}, {b}) cannot be inverted to a command")
     return min(hi, max(lo, (f * full - b) / a))
+
+
+def arm_jaw(jaw: float, arm_open: float) -> float:
+    """m: the position to command of one jaw of an arm whose jaws open to ``arm_open``, for the
+    position ``jaw`` in the URDF's travel (0 to ``GRIPPER_OPEN_POS``), which a policy commands.
+
+    The real jaws open less far than the URDF's. Up to ``JAW_KNEE`` of ``arm_open`` a metre stays
+    a metre, so the gap over a part is the one the policy and the hold detector mean. Past it the
+    rest of the URDF's travel shrinks into the rest of the arm's, so fully open stays fully open:
+    the loop waits for ``loop.SELECT_OPEN_FRACTION`` of the URDF's travel after each release."""
+    knee = JAW_KNEE * arm_open
+    if jaw <= knee:
+        return jaw
+    return knee + (jaw - knee) * (arm_open - knee) / (GRIPPER_OPEN_POS - knee)
+
+
+def urdf_jaw(jaw: float, arm_open: float) -> float:
+    """m: the inverse of ``arm_jaw``, clipped to the URDF's travel: what the loop reads for a
+    measured position ``jaw``."""
+    knee = JAW_KNEE * arm_open
+    if jaw > knee:
+        jaw = knee + (jaw - knee) * (GRIPPER_OPEN_POS - knee) / (arm_open - knee)
+    return min(GRIPPER_OPEN_POS, max(0.0, jaw))
 
 
 def pick_point(ik, q) -> np.ndarray:
@@ -136,6 +176,10 @@ class SdkArm:
     """One arm session: ``start`` enables and starts tracking, then ``push`` one row a step."""
 
     controller = "tracking"
+    jaw_in_m = False
+    """The row's seventh entry and ``ArmReading.gripper`` are the gripper motor's angle."""
+    release_command: str | None = None
+    """None: ``stop`` disables the motors. Else the operator's command that does."""
 
     def __init__(
         self,
@@ -217,6 +261,105 @@ class SdkArm:
     def stop(self) -> None:
         """Disable every motor: the arm goes limp."""
         self.arm.stop()
+
+
+class DaemonArm:
+    """The arm behind a ``maker-arm-cli serve`` daemon (``maker_arm_rs.DaemonClient``), with
+    ``SdkArm``'s surface. The daemon speaks URDF joint coordinates: its profile holds the arm's
+    joint signs, zeros, limits and caps (``maker-arm-cli export --calibration``).
+
+    This client only sends targets. It never enables and never releases the motors, so ``hold``
+    and ``stop`` both leave the arm held at the last row, and so does a crash of this process.
+    The operator releases it with ``release_command``."""
+
+    controller = "daemon"
+    jaw_in_m = True
+    """The row's seventh entry and ``ArmReading.gripper`` are the position of one jaw, 0 closed."""
+
+    def __init__(self, client, release_command: str = "maker-arm-cli release"):
+        self.client = client
+        self.release_command = release_command
+        self.hottest = math.nan  # C, the hottest motor over every read
+
+    @classmethod
+    def connect(cls, interface: str, socket: str | None = None) -> DaemonArm:
+        """The daemon of ``interface`` at its default socket, or the one at ``socket``.
+        RuntimeError if none answers there, or another client commands it."""
+        where = f"--socket {socket}" if socket else f"--interface {interface}"
+        client = maker_arm_rs.DaemonClient(interface, socket=socket)
+        return cls(client, f"maker-arm-cli release {where}")
+
+    def start(self) -> ArmReading:
+        """Take the arm at the pose it is in. RuntimeError, with no command sent, unless the
+        daemon holds the arm and its hottest motor is under ``START_TEMP_C``."""
+        snap = self.client.snapshot()
+        if snap["mode"] != "holding":
+            raise RuntimeError(f"the daemon is {snap['mode']} (fault {snap['fault']}), not holding")
+        name, hot = _hottest(snap["temperatures"])
+        if not hot < START_TEMP_C:
+            raise RuntimeError(f"{name} is at {hot:.1f} C; start under {START_TEMP_C:.0f} C")
+        self.client.activate()
+        return self.read()
+
+    def read(self) -> ArmReading:
+        """The daemon's last reply. ``state`` is "enabled" while the daemon follows this client
+        and every motor is under ``STOP_TEMP_C``, "hot" over it, and else the daemon's mode."""
+        snap = self.client.snapshot()
+        name, hot = _hottest(snap["temperatures"])
+        self.hottest = float(np.fmax(self.hottest, hot))
+        state, fault = snap["mode"], snap["error"]
+        if fault is None and snap["fault"]:
+            fault = f"{snap['fault']}"
+        if snap["following"] and fault is None:
+            state = "enabled"
+            if not hot < STOP_TEMP_C:
+                state, fault = "hot", f"{name} at {hot:.1f} C, limit {STOP_TEMP_C:.0f} C"
+        return ArmReading(
+            t=float(snap["t"]),
+            q=tuple(float(v) for v in snap["positions"][:6]),
+            dq=tuple(float(v) for v in snap["velocities"][:6]),
+            tau=tuple(float(v) for v in snap["torques"][:6]),
+            gripper=float(snap["positions"][6]),
+            state=state,
+            alive=snap["age"] <= LINK_STALE_S,
+            fault=fault,
+        )
+
+    def now(self) -> float | None:
+        """The daemon's loop clock, None once it has not answered for ``LINK_STALE_S``."""
+        return self.client.now()
+
+    def push(self, due: float, dt: float, row: Sequence[float]) -> None:
+        self.push_rows(due, dt, [row])
+
+    def push_rows(self, t0: float, dt: float, rows: Sequence[Sequence[float]]) -> None:
+        """Rows k of ``rows`` (six joints and one jaw in m) due at ``t0 + k dt``. RuntimeError
+        with the reason once the daemon stopped following."""
+        self.client.push(float(t0), float(dt), [[float(v) for v in row] for row in rows])
+
+    def telemetry(self) -> dict:
+        """The daemon's counters since its start and this client's: ``clamped`` (commands cut to
+        the profile's limits), ``refused``, ``slowed`` (commands that the client's speed limit
+        kept short of the plan), the daemon's ``digest`` and the hottest motor so far, C."""
+        snap = self.client.snapshot()
+        out = {k: snap[k] for k in ("digest", "clamped", "refused", "slowed", "error")}
+        return {**out, "hottest_c": self.hottest}
+
+    def hold(self) -> None:
+        """End the stream: the daemon holds the last row it got. There is no resuming short of a
+        new ``start``."""
+        self.client.deactivate()
+
+    def stop(self) -> None:
+        """As ``hold``: the motors stay on."""
+        self.client.deactivate()
+
+
+def _hottest(temperatures: Sequence[float]) -> tuple[str, float]:
+    """The hottest motor that answers and its temperature, C; NaN with none."""
+    names = (*ARM_JOINT_NAMES, "the gripper")
+    known = [(float(t), n) for t, n in zip(temperatures, names) if not math.isnan(t)]
+    return max(known)[::-1] if known else ("every motor", math.nan)
 
 
 HOLD_STALE_S = 0.2

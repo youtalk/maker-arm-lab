@@ -100,6 +100,11 @@ class RigConfig:
     caliper (``scripts/real_gripper_map.py``). None keeps the provisional map of
     ``core.profile`` (``real.arm.jaw_fraction``)."""
 
+    jaw_open: float | None = None
+    """m: the position of one jaw, half the gap, with the arm's jaws fully open, as the serve
+    daemon reports it. The loop fits the URDF's travel into it (``real.arm.arm_jaw``). None, for
+    the simulator only, is the URDF's own."""
+
     @property
     def base_z(self) -> float:
         """m: the height of the arm's base origin over the desk top, ``mj.env``'s ``base_z``."""

@@ -132,6 +132,8 @@ class FakeArm:
     """``SdkArm``'s surface with no motors: the measured pose is the last row pushed, at once;
     the loop clock is ``clock`` since construction."""
 
+    controller, jaw_in_m, release_command = "tracking", False, None
+
     def __init__(self, clock, q=None, gripper=None):
         self.clock, self.t0 = clock, clock()
         self.q = list(HOME if q is None else q)

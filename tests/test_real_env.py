@@ -109,6 +109,20 @@ def test_the_episode_truncates_at_its_length():
     assert bool(env.step(_action())[3][0])
 
 
+def test_an_arm_that_reports_its_jaw_in_metres_gets_it_in_metres():
+    """The serve daemon's arm: the rig's motor map plays no part, because the daemon has it."""
+    clock = FakeClock()
+    arm = FakeArm(clock, gripper=0.02)
+    arm.jaw_in_m = True
+    rig = RigConfig(gripper_map=(-0.03, 0.002), jaw_open=0.0398)
+    env, _, _ = make_env(clock=clock, arm=arm, rig=rig)
+    assert env.scene["robot"].data.joint_pos[0, 6:].tolist() == pytest.approx([0.02, 0.02])
+    for gap, jaw in ((0.03, 0.015), (JAW_FULL_GAP, 0.0398)):
+        env.step(_action(gap=gap))
+        assert arm.pushes[-1][2][6] == pytest.approx(jaw)
+    assert env.scene["robot"].data.joint_pos[0, 6].item() == pytest.approx(GRIPPER_OPEN_POS)
+
+
 def test_a_gripper_angle_past_its_range_keeps_the_state_fraction_in_range():
     g = sim_profile()["joints"][6]
     # the vendor profile opens toward negative angles: past q_lo is open, past q_hi closed

@@ -17,7 +17,7 @@ from helpers import ROOT, load_script
 from maker_arm_lab.core.eval_loop import EvalFailure
 from maker_arm_lab.real import camera_model
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
-from real_fakes import FakeArm, FakeClock, make_env
+from real_fakes import HOME, FakeArm, FakeClock, make_env
 from test_perceived_loop import MS7D_ON
 
 SCRIPT = ROOT / "scripts" / "real_eval_heap.py"
@@ -307,7 +307,7 @@ def test_build_world_checks_and_warms_the_server_before_it_connects_the_arm():
     build = next(n for n in tree.body if getattr(n, "name", None) == "build_world")
     body = [ast.unparse(statement) for statement in build.body]
     check = body.index("check_served_inference(server, served.inference)")
-    connect = next(i for i, text in enumerate(body) if "SdkArm.connect" in text)
+    connect = next(i for i, text in enumerate(body) if "connect_arm(" in text)
     assert check < body.index("server.warm_up()") < connect
     assert body.index("check_worker_calls(client.serves, args.without)") < connect
     assert body[-4:] == [
@@ -331,8 +331,67 @@ def test_build_world_checks_the_desk_before_it_connects_the_arm():
     tree = ast.parse(SCRIPT.read_text())
     build = next(n for n in tree.body if getattr(n, "name", None) == "build_world")
     body = [ast.unparse(statement) for statement in build.body]
-    connect = next(i for i, text in enumerate(body) if "SdkArm.connect" in text)
+    connect = next(i for i, text in enumerate(body) if "connect_arm(" in text)
     assert body.index("check_desk(config)") < connect
+    assert body.index("dynamics = load_model(args)") < connect
+
+
+def test_a_daemons_arm_needs_its_jaw_opening():
+    args = real_eval_heap.parse_args(ARGS)
+    for jaw_open in (None, 0.0, 39.8, math.nan):
+        with pytest.raises(EvalFailure) as err:
+            real_eval_heap.check_jaw(args, RigConfig(jaw_open=jaw_open))
+        assert err.value.reason == "jaw_open"
+    real_eval_heap.check_jaw(args, RigConfig(jaw_open=0.0398))
+    real_eval_heap.check_jaw(real_eval_heap.parse_args([*ARGS, "--arm", "sim"]), RigConfig())
+
+
+def test_a_daemons_arm_needs_its_model_file(tmp_path):
+    parse = real_eval_heap.parse_args
+    with pytest.raises(EvalFailure) as err:
+        real_eval_heap.load_model(parse(ARGS))
+    assert err.value.reason == "model" and "--model" in err.value.detail
+    with pytest.raises(EvalFailure) as err:
+        real_eval_heap.load_model(parse([*ARGS, "--model", str(tmp_path / "none.json")]))
+    assert err.value.reason == "model"
+    assert real_eval_heap.load_model(parse([*ARGS, "--arm", "sim"])).gravity(HOME)
+
+
+def test_only_the_simulator_runs_without_a_daemon(tmp_path):
+    """No interface name opens a bus: it only picks the daemon's socket."""
+    args = real_eval_heap.parse_args([*ARGS, "--arm", "can0", "--socket", str(tmp_path / "no")])
+    with pytest.raises(EvalFailure) as err:
+        real_eval_heap.connect_arm(args, RigConfig(), None)
+    assert err.value.reason == "daemon" and "no daemon on" in err.value.detail
+
+
+class _HeldArm(FakeArm):
+    """An arm that a daemon holds: this process cannot disable its motors."""
+
+    jaw_in_m, release_command = True, "maker-arm-cli release --interface can0"
+    started = False
+
+    def start(self):
+        self.started = True
+
+
+def test_an_arm_away_from_the_start_pose_is_refused_before_it_is_taken():
+    arm = _HeldArm(FakeClock())
+    real_eval_heap.start_arm(arm)
+    assert arm.started
+    for q in ([0.0, -0.156, 0.149, 0.0, 0.0, 0.0], [math.nan, *HOME[1:]]):
+        arm = _HeldArm(FakeClock(), q=q)
+        with pytest.raises(EvalFailure) as err:
+            real_eval_heap.start_arm(arm)
+        assert err.value.reason == "start_pose" and not arm.started
+    # The arm's own J4 cannot reach the simulator's start pose.
+    real_eval_heap.check_start_pose([*HOME[:3], -1.03, *HOME[4:]])
+
+
+def test_a_daemons_arm_stays_held_and_the_operator_reads_how_to_release_it(capsys):
+    arm = _HeldArm(FakeClock())
+    real_eval_heap.release(arm, "prompt", stdin=_Unread())
+    assert "maker-arm-cli release --interface can0" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("desk_z, want", [(0.0, 0.0), (-0.044, 0.044)])

@@ -95,12 +95,14 @@ from maker_arm_lab.core.quat import rpy_from_quat
 from maker_arm_lab.mj.context_names import CONTEXT_CAMERA_NAMES, CONTEXT_DIMS, base_frame_rows
 from maker_arm_lab.real import camera_model, pacing
 from maker_arm_lab.real.arm import (
+    arm_jaw,
     contact_residual,
     gripper_angle_of,
     jaw_fraction,
     pick_jacobian,
     pick_point,
     reference_acceleration,
+    urdf_jaw,
 )
 from maker_arm_lab.real.frames import FrameBundle
 from maker_arm_lab.real.perceive import camera_block
@@ -274,6 +276,7 @@ class RealEnv:
         self.termination_manager = types.SimpleNamespace(
             active_terms=["time_out", "success"], get_term=lambda name: self._success
         )
+        self._jaw_open = GRIPPER_OPEN_POS if rig.jaw_open is None else float(rig.jaw_open)
         self.base_z = rig.base_z
         self.ik = ik if ik is not None else GlobalIK(base_z=self.base_z)
         if self.ik.base_z != self.base_z:
@@ -348,11 +351,11 @@ class RealEnv:
             raw[:, :6].double(), fraction, self.profile, self._arm_term.clamped
         )
         target = [float(v) for v in arm[0]]
-        grip = gripper_angle_of(self.profile, float(fraction[0]), self.rig.gripper_map)
+        grip = self._jaw_command(float(fraction[0]))
         self._check_arm(self.arm.read())
         now = self.arm.now()
         if now is None:
-            self.trip("arm", "the SDK loop stopped ticking")
+            self.trip("arm", "the arm's loop stopped ticking")
         try:
             self.arm.push(now + self.period, self.period, [*target, grip])
         except Exception as err:  # noqa: BLE001 -- trip raises EvalFailure("watchdog_arm")
@@ -367,8 +370,20 @@ class RealEnv:
         truncated = torch.tensor([self._steps >= self.max_episode_length])
         return None, None, torch.zeros(1, dtype=torch.bool), truncated, {}
 
+    def _jaw_command(self, fraction: float) -> float:
+        """The jaw entry of the arm's row for opening ``fraction``, in the arm's own unit."""
+        if self.arm.jaw_in_m:
+            return arm_jaw(fraction * GRIPPER_OPEN_POS, self._jaw_open)
+        return gripper_angle_of(self.profile, fraction, self.rig.gripper_map)
+
+    def _jaw_position(self, gripper: float) -> float:
+        """m: the position of one jaw in the URDF's travel, from the arm's own reading."""
+        if self.arm.jaw_in_m:
+            return urdf_jaw(gripper, self._jaw_open)
+        return jaw_fraction(self.profile, gripper, self.rig.gripper_map) * GRIPPER_OPEN_POS
+
     def _check_arm(self, reading) -> None:
-        """Trip unless the SDK loop has a snapshot, runs the controller and still ticks."""
+        """Trip unless the arm has a snapshot, runs the controller and its loop still ticks."""
         if reading is None:
             self.trip("arm", "no arm snapshot")
         if reading.state != "enabled" or not reading.alive:
@@ -377,9 +392,7 @@ class RealEnv:
     def _refresh(self, reading) -> None:
         self._check_arm(reading)
         self._reading = reading
-        per_jaw = (
-            jaw_fraction(self.profile, reading.gripper, self.rig.gripper_map) * GRIPPER_OPEN_POS
-        )
+        per_jaw = self._jaw_position(reading.gripper)
         data = self.scene["robot"].data
         data.joint_pos[0] = torch.tensor([*reading.q, per_jaw, per_jaw])
         data.joint_vel[0, :6] = torch.tensor(reading.dq)
