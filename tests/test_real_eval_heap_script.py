@@ -5,6 +5,8 @@ import io
 import json
 import math
 import os
+import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -13,6 +15,7 @@ import pytest
 
 from helpers import ROOT, load_script
 from maker_arm_lab.core.eval_loop import EvalFailure
+from maker_arm_lab.real import camera_model
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
 from real_fakes import FakeArm, FakeClock, make_env
 from test_perceived_loop import MS7D_ON
@@ -176,16 +179,109 @@ def test_the_client_refuses_another_serving_or_an_emulated_delay(monkeypatch, ca
 
 
 def test_the_client_accepts_the_served_inference():
+    act = {"n_action_steps": 50, "temporal_ensemble_coeff": None, "chunk_size": 100}
+    real_eval_heap.check_served_inference(_Server(inference={**act, "action_warp": 1.5}))
     real_eval_heap.check_served_inference(_Server(inference={"action_warp": 1.5}))
 
 
-def test_build_world_checks_the_served_inference_before_it_keeps_the_policy():
-    """The refusal test above stubs build_world, so the real call is pinned in its text."""
+PI05 = real_eval_heap.SERVED_PI05_INFERENCE
+
+
+def test_each_policy_refuses_the_others_server():
+    pi05 = _Server(25, {**PI05, "temporal_ensemble_coeff": None, "chunk_size": 50})
+    real_eval_heap.check_served_inference(pi05, PI05)
+    plain = {"n_action_steps": 50, "action_warp": 1.5, "num_inference_steps": 10}
+    for server, need in (
+        (pi05, real_eval_heap.SERVED_INFERENCE),
+        (_Server(50, plain), real_eval_heap.SERVED_INFERENCE),  # a pi0.5 server at S's chunking
+        (_Server(inference={"action_warp": 1.5}), PI05),
+        (_Server(50, pi05.inference), PI05),
+        (_Server(25, {**PI05, "infer_delay": 6}), PI05),
+        (_Server(25, {k: v for k, v in PI05.items() if k != "jaw_latch"}), PI05),
+    ):
+        with pytest.raises(EvalFailure) as err:
+            real_eval_heap.check_served_inference(server, need)
+        assert err.value.reason == "served_inference"
+
+
+def test_pi05_is_served_as_its_reads_were():
+    """``lerobot_stack/colab_rig_view.sh`` read the adapted policies with these settings."""
+    text = (ROOT / "lerobot_stack" / "colab_rig_view.sh").read_text()
+    call = text[text.index('"${args[@]}" --pi05') :].split("--checkpoint")[0]
+    words = shlex.split(call.replace("\\\n", " "))[2:]
+    flags = {k.removeprefix("--pi05_").strip("-"): float(v) for k, v in zip(*[iter(words)] * 2)}
+    server = (ROOT / "lerobot_stack" / "pi05_server.py").read_text()
+    for name in ("still_rad", "still_open"):  # the reads kept the server's defaults
+        flags[name] = float(re.search(rf"^{name.upper()} = (.*)$", server, re.MULTILINE)[1])
+    assert flags == {k: v for k, v in PI05.items() if k != "num_inference_steps"}
+
+    client = shlex.split(re.search(r'"(--retry_noise_at .*?)"', text)[1])
+    added = {k.strip("-"): float(v) for k, v in zip(*[iter(client)] * 2)}
+    pi05 = real_eval_heap.POLICIES["pi05_rig"]
+    assert pi05.switches == {**real_eval_heap.SERVED_SWITCHES, **added} and pi05.rig_view
+    act = real_eval_heap.POLICIES["act_s"]
+    assert act == real_eval_heap.Served(
+        real_eval_heap.SERVED_INFERENCE, real_eval_heap.SERVED_SWITCHES, False, 0.0
+    )
+
+
+def test_the_policy_flag_picks_the_loops_switches(monkeypatch, capsys):
+    seen = []
+
+    def finished(env, *args, **kwargs):
+        seen.append(kwargs)
+        return {"episodes": [], "steps_run": 0}
+
+    for flags in ([], ["--policy", "pi05_rig"]):
+        _fake_world(monkeypatch, finished)
+        assert real_eval_heap.main([*ARGS, *flags, "--release", "now"]) == 0
+    act, pi05 = seen
+    assert "retry_noise_at" not in act and "guard_margin" not in act
+    assert pi05 == {**act, "retry_noise_at": 20, "guard_margin": 0.020}
+    payloads = [json.loads(t.split(" ", 1)[1]) for t in _tokens(capsys.readouterr().out)]
+    assert [p["real"]["policy"] for p in payloads] == ["act_s", "pi05_rig"]
+
+
+@pytest.mark.parametrize("desk_z", [0.0, -0.044])
+def test_the_overhead_camera_must_stand_about_where_the_policy_learned_it(desk_z):
+    view, check = camera_model.rig_view(), real_eval_heap.check_overhead_place
+    check(RigConfig(overhead_pos=(0.65, 0.0, 0.95 + desk_z), desk_z=desk_z), view)
+    check(RigConfig(overhead_pos=(0.70, -0.05, 0.90 + desk_z), desk_z=desk_z), view)
+    for pos in (
+        RigConfig().overhead_pos,  # nominal: nothing was calibrated
+        (0.65, 0.08, 0.95 + desk_z),
+        (0.65, 0.0, 1.03 + desk_z),
+        (math.nan, 0.0, 0.95 + desk_z),
+    ):
+        with pytest.raises(EvalFailure) as err:
+            check(RigConfig(overhead_pos=pos, desk_z=desk_z), view)
+        assert err.value.reason == "overhead_view"
+
+
+def test_a_frame_that_leaves_the_learned_view_black_is_refused():
+    real_eval_heap.check_overhead_coverage(1.0)
+    for coverage in (0.9, math.nan):
+        with pytest.raises(EvalFailure) as err:
+            real_eval_heap.check_overhead_coverage(coverage)
+        assert err.value.reason == "overhead_view"
+
+
+def test_build_world_checks_and_warms_the_server_before_it_connects_the_arm():
+    """The refusal tests above stub build_world, so the real calls are pinned in its text. The
+    build ends on what would trip the first ticks' cap: a full garbage collection, and the
+    time of the build itself."""
     tree = ast.parse(SCRIPT.read_text())
     build = next(n for n in tree.body if getattr(n, "name", None) == "build_world")
     body = [ast.unparse(statement) for statement in build.body]
-    check = body.index("check_served_inference(server)")
-    assert check < body.index("world['policy'] = TimedPolicy(server, env.ticks, env.trip)")
+    check = body.index("check_served_inference(server, served.inference)")
+    connect = next(i for i, text in enumerate(body) if "SdkArm.connect" in text)
+    assert check < body.index("server.warm_up()") < connect
+    assert body[-4:] == [
+        "world['policy'] = TimedPolicy(server, env.ticks, env.trip)",
+        "gc.collect()",
+        "gc.freeze()",
+        "env.pacer.restart()",
+    ]
 
 
 @pytest.mark.parametrize("desk_z", [0.03, -44.0, math.nan])

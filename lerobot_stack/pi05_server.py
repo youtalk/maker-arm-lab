@@ -372,6 +372,7 @@ class SharedServer:
         return chunk
 
     def _step(self, steps: list) -> list:
+        ms = 0.0  # the step's time in the forwards, which each reply carries (policy_ms)
         need = []  # (lane, row) of every env row whose queue is refilled now
         retrying = []  # per need row: its retry flag is set
         replanned = []  # per need row: its replan flag is set
@@ -447,7 +448,8 @@ class SharedServer:
         for lane, arrays in steps:
             action = self._lines[lane].pop()[:, : ACTION_SHAPE[0]]  # RTC: the served half
             if np.isfinite(action).all():
-                replies.append((lane, {"type": "action"}, {"action": action}))
+                header = {"type": "action", "policy_ms": round(ms, 3)}
+                replies.append((lane, header, {"action": action}))
             else:
                 message = "policy produced non-finite actions"
                 replies.append((lane, _error("nan_action", message), None))

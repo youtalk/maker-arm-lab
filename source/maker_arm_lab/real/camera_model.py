@@ -11,7 +11,9 @@ The policy saw 224x224 frames from the simulator's cameras. A real frame reaches
 bilinearly and averaged over a supersampling grid. The overhead warp is the desk-plane
 homography from the real camera to the simulator's nominal overhead camera: exact on the
 plane ``z = plane_z``, off it by the parallax of a part's height between the two camera
-centres, and good for any mount yaw and a small tilt. The wrist warp is the rotation
+centres, and good for any mount yaw and a small tilt. A policy adapted to the rig's own cameras
+learned another overhead view (``rig_view``), and the same homography brings the frame to that
+one: the real camera stands about there, so little parallax is left. The wrist warp is the rotation
 homography from the real wrist camera to the simulated one, exact at every depth when the two
 share a centre. A view the source frame does not cover stays black; ``coverage`` says how
 much of it the frame covers.
@@ -26,8 +28,14 @@ from dataclasses import dataclass
 import numpy as np
 
 from maker_arm_lab.core import cameras
+from maker_arm_lab.mj.stress import offset_rotation
 
 SIM_SIZE = cameras.IMAGE_WIDTH
+RIG_OVERHEAD_OFFSET = (-27.76, 0.0, 0.0, 0.4879, 0.0, 0.2371)
+RIG_OVERHEAD_FOV_DELTA = -18.0
+"""The overhead view of the rig-view demonstrations, ``--overhead_offset`` and
+``--overhead_fov_delta`` of ``lerobot_stack/colab_rig_view.sh`` (a test pins the two): a phone on
+a tripod at (0.65, 0, 0.95) m over the desk, cropped to 42 degrees."""
 
 
 @dataclass(frozen=True)
@@ -133,6 +141,35 @@ def sim_overhead() -> tuple[Pinhole, Pose]:
     return Pinhole.sim(cameras.OVERHEAD_FOV_DEG), pose
 
 
+@dataclass(frozen=True)
+class OverheadView:
+    """An overhead view that a policy learned: its camera, that camera's pose over the desk, and
+    the position that the context's camera row gave with it."""
+
+    camera: Pinhole
+    pose: Pose
+    row_pos: tuple[float, float, float]
+
+
+def sim_view() -> OverheadView:
+    """The view of the policies trained on the simulator's nominal cameras."""
+    return OverheadView(*sim_overhead(), tuple(cameras.OVERHEAD_CAM_POS))
+
+
+def rig_view() -> OverheadView:
+    """The view of the policies trained on the rig-view demonstrations. The simulator recorded it
+    from a moved camera (``--native_view``) and left the nominal camera in the context row, the
+    release lean's (``cameras.OVERHEAD_B2_BACK_M``)."""
+    x, y, z = cameras.OVERHEAD_CAM_POS
+    nominal = (x - cameras.OVERHEAD_B2_BACK_M, y, z)
+    turn, shift = RIG_OVERHEAD_OFFSET[:3], RIG_OVERHEAD_OFFSET[3:]
+    pose = Pose.from_pos_quat(
+        np.add(nominal, shift), offset_rotation(cameras.OVERHEAD_CAM_ROT, *turn)
+    )
+    camera = Pinhole.sim(cameras.OVERHEAD_FOV_DEG + RIG_OVERHEAD_FOV_DELTA)
+    return OverheadView(camera, pose, nominal)
+
+
 def _plane_to_image(camera: Pinhole, pose: Pose, plane_z: float) -> np.ndarray:
     """The 3x3 map from plane coordinates (a, b, 1), world point (a, b, plane_z), to pixels."""
     columns = np.column_stack(
@@ -230,12 +267,14 @@ class ViewWarp:
         return corners, fx, 1.0 - fx, fy, 1.0 - fy, ~valid
 
 
-def overhead_warp(camera: Pinhole, pose: Pose, plane_z: float = 0.0) -> ViewWarp:
-    """The real overhead frame to the simulator's nominal overhead view, on the desk plane. The
-    nominal camera stands over the desk as in the simulator, so it follows ``plane_z``."""
-    sim, sim_pose = sim_overhead()
-    sim_pose = Pose(sim_pose.rot, sim_pose.pos + np.array([0.0, 0.0, plane_z]))
-    h = plane_homography(camera, pose, sim, sim_pose, plane_z)
+def overhead_warp(
+    camera: Pinhole, pose: Pose, plane_z: float = 0.0, view: OverheadView | None = None
+) -> ViewWarp:
+    """The real overhead frame to ``view`` (None: the simulator's nominal one), on the desk plane.
+    The view's camera stands over the desk as in the simulator, so it follows ``plane_z``."""
+    view = sim_view() if view is None else view
+    over = Pose(view.pose.rot, view.pose.pos + np.array([0.0, 0.0, plane_z]))
+    h = plane_homography(camera, pose, view.camera, over, plane_z)
     return ViewWarp(h, (camera.width, camera.height))
 
 

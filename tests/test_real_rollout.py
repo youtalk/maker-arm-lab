@@ -64,7 +64,9 @@ def workers():
         worker.close()
 
 
-def _real_rollout(monkeypatch, workers, poison=False, detections=None, desk_z=0.0, policy=None):
+def _real_rollout(
+    monkeypatch, workers, poison=False, detections=None, desk_z=0.0, policy=None, switches=SERVED
+):
     torch.manual_seed(0)
     monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 60)
     env, arm, _ = make_env(
@@ -132,7 +134,7 @@ def _real_rollout(monkeypatch, workers, poison=False, detections=None, desk_z=0.
         perceived=True,
         noise_scales=perception.parse_scales("all=0"),
         level_desk=env.base_z,
-        **SERVED,
+        **switches,
     )
     client.close()
     return payload, served, env, arm, worker
@@ -148,6 +150,22 @@ def test_the_heap_loop_runs_on_the_rig_to_its_cycle_budget(monkeypatch, workers)
     assert kinds.count("boxes") == 1 and kinds.count("parts") >= BUDGET and "marker" in kinds
     assert len(arm.pushes) == len(served) == len(env.ticks.ticks) > 0
     assert sum(t.perception for t in env.ticks.ticks) >= BUDGET
+
+
+def test_the_loop_runs_on_the_rig_with_the_switches_of_pi05(monkeypatch, workers):
+    retries = []
+
+    class Pi05(_Still):
+        def step(self, *args, retry=None, **kwargs):
+            retries.append(retry)
+            return super().step(*args, **kwargs)
+
+    switches = real_eval_heap.POLICIES["pi05_rig"].switches
+    payload, served, *_ = _real_rollout(monkeypatch, workers, policy=Pi05(), switches=switches)
+    assert payload["episodes"][0]["done_reason"] == "cycle_budget"
+    assert payload["inference"]["loop"]["retry_noise_at"] == 20
+    assert payload["inference"]["loop"]["guard_margin"] == 0.020
+    assert len(retries) == len(served) and all(r.shape == (1,) for r in retries)
 
 
 def test_each_cycle_serves_its_detection_its_marker_and_its_class_box(monkeypatch, workers):

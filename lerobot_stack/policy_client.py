@@ -54,6 +54,24 @@ class ServerPolicy:
         if header.get("type") != "reset_ack":
             raise RuntimeError(f"reset refused: {header}")
 
+    def warm_up(self, timeout_ms: int = 60_000) -> None:
+        """One step on a blank observation, then a reset. A server's first forward sets up the
+        GPU and is far slower than the rest, and a client with a short timeout cannot wait for it
+        in its loop."""
+        short = self._socket.getsockopt(zmq.RCVTIMEO)
+        self._socket.setsockopt(zmq.RCVTIMEO, timeout_ms)
+        try:
+            blank = {
+                k: np.zeros((1, *shape), dtype=dtype)
+                for k, (shape, dtype) in policy_protocol.OBS_SCHEMA.items()
+            }
+            width = self.context_dim
+            context = np.zeros((1, width), dtype=np.float32) if width else None
+            self.step(**blank, context=context)
+            self.reset()
+        finally:
+            self._socket.setsockopt(zmq.RCVTIMEO, short)
+
     def step(
         self,
         state: np.ndarray,
