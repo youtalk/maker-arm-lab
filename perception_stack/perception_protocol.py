@@ -10,13 +10,16 @@ Every request that carries an image carries its camera (``camera_header``): ``k`
 and ``quat`` (w, x, y, z)). ``k`` uses the lab convention, the centre of pixel (0, 0) at
 (0.5, 0.5), as ``real.perceive.camera_block`` writes it. World is the arm's base frame.
 
-    hello   {protocol}                                  -> hello_ack {protocol, worker_id}
+    hello   {protocol}                                  -> hello_ack {protocol, worker_id, serves}
     boxes   {camera, depth_camera} + rgb_jpeg[, depth]   -> boxes {poses: [[x, y, yaw], ...]}
     parts   {camera, depth_camera} + rgb_jpeg[, depth]   -> parts {detections: [detection, ...]}
     marker  {camera} + rgb_jpeg                          -> marker {point: [x, y, z] | null}
     wrist   {camera, prior: [x, y]} + wrist_rgb          -> wrist {look: [x, y, yaw] | null}
     lift    {camera} + wrist_rgb                          -> lift {cls: str | null}
     shutdown                                             -> shutdown_ack
+
+``serves`` lists the image calls that the worker answers. The client asks for no other one: it
+refuses a worker that lacks a call its loop needs before the arm connects.
 
 A detection is ``{centre: [x, y, z], quat: [w, x, y, z], size: [3 extents along the body
 axes], cls: one of PART_CLASSES, score}``, in the worker's order of preference. ``marker`` is
