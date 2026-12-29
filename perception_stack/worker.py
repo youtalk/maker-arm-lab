@@ -158,7 +158,7 @@ class Worker:
         if header.get("depth_camera") is None or "depth" not in arrays:
             return _error("no_depth", "parts needs a depth frame")
         rig = self.rig
-        floor_z = rig["tray_floor_z"]
+        floor_z = rig["desk_z"] + rig["tray_floor_z"]  # ``RigConfig.floor_z``, in the base frame
         rgb = np.asarray(Image.open(io.BytesIO(arrays["rgb_jpeg"].tobytes())).convert("RGB"))
         depth = arrays["depth"]
         k, rot, pos = _camera(header["camera"])

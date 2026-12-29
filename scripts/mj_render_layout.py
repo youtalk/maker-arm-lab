@@ -70,7 +70,8 @@ def main(argv=None) -> int:
         )
         env.reset(seed=0)
         env.place_desk_boxes(0, [(b.x, b.y, b.yaw) for b in lay.boxes])
-        env.set_part_poses(0, [(p.x, p.y, p.z, p.yaw) for p in lay.parts])
+        # The layout is in the arm's base frame, and the scene's desk is at z = 0.
+        env.set_part_poses(0, [(p.x, p.y, p.z + rig.base_z, p.yaw) for p in lay.parts])
         sim = Image.fromarray(env.obs_buf["images"]["overhead_rgb"][0].numpy())
         real = Image.open(args.real).convert("RGB")
         sim = sim.resize((round(sim.width * real.height / sim.height), real.height))

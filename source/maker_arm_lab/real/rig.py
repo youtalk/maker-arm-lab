@@ -78,11 +78,12 @@ class RigConfig:
     tray_centre: tuple[float, float] = (0.195, 0.0)  # INITIAL: task 9 measures it
     tray_interior: tuple[float, float] = (0.13, 0.20)  # INITIAL: task 9 measures it
     tray_floor_z: float = 0.0  # INITIAL: task 9 measures it
+    """The tray's floor above the desk, m (``floor_z`` is its z in the base frame)."""
     box_interior: tuple[float, float, float] = desk_boxes.interior(4)  # INITIAL: task 9
     box_wall: float = 0.005  # INITIAL: plan task 9 measures it; the real boxes have 1-2 mm walls
     ipad_z: float = 0.0061  # INITIAL: task 9 measures it
-    """The iPad's screen glass above the desk, m. The tray interior is (x, y) in the base
-    frame; the tray stands at ``tray_centre``."""
+    """The iPad's screen glass above the desk, m (``glass_z`` is its z in the base frame). The
+    tray interior is (x, y) in the base frame; the tray stands at ``tray_centre``."""
     tag_offset: tuple[float, float, float] | None = None
     """The gripper tag's centre in the ``grasp_center`` frame, m (``scripts/real_register_base.py``
     writes it; sensing-owned). None until the base is registered."""
@@ -103,6 +104,16 @@ class RigConfig:
     def base_z(self) -> float:
         """m: the height of the arm's base origin over the desk top, ``mj.env``'s ``base_z``."""
         return 0.0 - self.desk_z
+
+    @property
+    def floor_z(self) -> float:
+        """m: the tray floor's z in the arm's base frame."""
+        return self.desk_z + self.tray_floor_z
+
+    @property
+    def glass_z(self) -> float:
+        """m: the iPad glass's z in the arm's base frame, at the tray spot."""
+        return self.desk_z + self.ipad_z
 
     @classmethod
     def from_json(cls, path) -> RigConfig:

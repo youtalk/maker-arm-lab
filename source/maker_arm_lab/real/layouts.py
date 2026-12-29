@@ -121,7 +121,7 @@ def nominal_screen_pose(rig: RigConfig) -> Pose:
     """The screen frame in the base frame, the iPad at the tray spot: screen x along base +y,
     screen y along base -x, screen z up."""
     rot = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
-    return Pose(rot, np.array([rig.tray_centre[0], rig.tray_centre[1], rig.ipad_z]))
+    return Pose(rot, np.array([rig.tray_centre[0], rig.tray_centre[1], rig.glass_z]))
 
 
 def tray_on_screen(rig: RigConfig, screen: Screen = IPAD_AIR_11) -> bool:
@@ -130,7 +130,7 @@ def tray_on_screen(rig: RigConfig, screen: Screen = IPAD_AIR_11) -> bool:
     cx, cy = rig.tray_centre
     hx, hy = (v / 2 for v in rig.tray_interior)
     for sx, sy in ((1, 1), (-1, 1), (-1, -1), (1, -1)):
-        u, v = screen.to_px(pose.to_camera([cx + sx * hx, cy + sy * hy, rig.ipad_z])[:2])
+        u, v = screen.to_px(pose.to_camera([cx + sx * hx, cy + sy * hy, rig.glass_z])[:2])
         if not (0 <= u <= screen.width_px and 0 <= v <= screen.height_px):
             return False
     return True
@@ -185,7 +185,7 @@ def footprint_inside_tray(p: TruthPart, rig: RigConfig) -> bool:
 
 def _truth(name: str, x: float, y: float, yaw: float, rig: RigConfig, on_screen: bool):
     part = parts_mod.by_name([name])[0]
-    z = rig.ipad_z + part.size[2] / 2 if on_screen else float("nan")
+    z = rig.glass_z + part.size[2] / 2 if on_screen else float("nan")
     return TruthPart(name, parts_mod.part_class(part), x, y, z, yaw)
 
 
@@ -273,7 +273,7 @@ def template_png(layout: Layout, rig: RigConfig, screen: Screen = IPAD_AIR_11) -
     pose = nominal_screen_pose(rig)
 
     def px(x, y):
-        s = pose.to_camera([x, y, rig.ipad_z])
+        s = pose.to_camera([x, y, rig.glass_z])
         return screen.to_px(s[:2])
 
     cx, cy = rig.tray_centre

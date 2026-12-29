@@ -78,9 +78,9 @@ def frame(with_box=True, wall=0.005):
     return np.frombuffer(buf.getvalue(), np.uint8), depth
 
 
-def call(kind, jpeg, depth, rig=RIG):
-    cam = camera_block(RGB_CAM, POS, QUAT)
-    dcam = None if depth is None else camera_block(DEPTH_CAM, POS, QUAT)
+def call(kind, jpeg, depth, rig=RIG, pos=POS):
+    cam = camera_block(RGB_CAM, pos, QUAT)
+    dcam = None if depth is None else camera_block(DEPTH_CAM, pos, QUAT)
     arrays = {"rgb_jpeg": jpeg} | ({} if depth is None else {"depth": depth})
     header = {"type": kind, "camera": cam, "depth_camera": dcam}
     return worker.Worker(FakeSegmenter(), rig).handle(header, arrays)
@@ -97,6 +97,18 @@ def test_parts_returns_one_valid_detection_per_part():
         assert math.dist(got, part[:2]) < 0.006
     scores = [d["score"] for d in reply["detections"]]
     assert scores == sorted(scores, reverse=True)
+
+
+def test_a_desk_under_the_base_moves_the_detections_down_with_it():
+    jpeg, depth = frame()
+    level = call("parts", jpeg, depth)[0]["detections"]
+    # the same frame: the desk, the tray and the camera all stand 44 mm lower in the base frame
+    low = call("parts", jpeg, depth, RIG | {"desk_z": -0.044}, POS - [0.0, 0.0, 0.044])
+    low = low[0]["detections"]
+    assert len(low) == len(level) == 2
+    for a, b in zip(level, low, strict=True):
+        assert b["centre"] == pytest.approx([*a["centre"][:2], a["centre"][2] - 0.044], abs=1e-6)
+        assert b["size"] == pytest.approx(a["size"], abs=1e-6)
 
 
 def test_boxes_returns_the_boxes_in_the_bands():

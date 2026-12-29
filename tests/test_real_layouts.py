@@ -42,7 +42,17 @@ def test_a_sparse_layout_keeps_its_parts_apart_and_inside_the_tray():
         assert footprint_gap(a, b) >= SPARSE_MIN_FOOTPRINT_GAP_M - 1e-12
     for p in lay.parts:
         assert footprint_inside_tray(p, rig)
-        assert p.z > rig.ipad_z
+        assert p.z > rig.glass_z
+
+
+def test_the_screen_and_its_parts_stand_on_a_desk_under_the_base():
+    level, low = RigConfig(), RigConfig(desk_z=-0.044)
+    assert nominal_screen_pose(low).pos[2] == pytest.approx(low.ipad_z - 0.044)
+    a, b = (draw_layout(random.Random(1), "sparse", NAMES, rig, "s0") for rig in (level, low))
+    for p, q in zip(a.parts, b.parts, strict=True):
+        assert (q.x, q.y, q.yaw) == (p.x, p.y, p.yaw)
+        assert q.z == pytest.approx(p.z - 0.044)
+    assert template_png(a, level).tobytes() == template_png(b, low).tobytes()
 
 
 def test_a_cluster_layout_has_touching_neighbours():
