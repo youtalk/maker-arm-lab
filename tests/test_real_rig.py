@@ -67,7 +67,9 @@ def test_the_rig_config_round_trips_through_json_and_refuses_unknown_keys(tmp_pa
 
 
 def test_the_base_stands_over_a_lower_desk():
-    assert rig.RigConfig(desk_z=-0.044).base_z == 0.044
+    low = rig.RigConfig(desk_z=-0.044, tray_floor_z=0.002, ipad_z=0.0061)
+    assert low.base_z == 0.044
+    assert low.floor_z == pytest.approx(-0.042) and low.glass_z == pytest.approx(-0.0379)
     assert math.copysign(1.0, rig.RigConfig().base_z) == 1.0  # a level rig writes 0.0, not -0.0
 
 
