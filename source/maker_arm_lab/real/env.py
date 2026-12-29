@@ -276,6 +276,7 @@ class RealEnv:
         self.termination_manager = types.SimpleNamespace(
             active_terms=["time_out", "success"], get_term=lambda name: self._success
         )
+        self._zeros = np.asarray(rig.zeros, dtype=np.float64)  # true less reported, rad
         self._jaw_open = GRIPPER_OPEN_POS if rig.jaw_open is None else float(rig.jaw_open)
         self.base_z = rig.base_z
         self.ik = ik if ik is not None else GlobalIK(base_z=self.base_z)
@@ -357,7 +358,8 @@ class RealEnv:
         if now is None:
             self.trip("arm", "the arm's loop stopped ticking")
         try:
-            self.arm.push(now + self.period, self.period, [*target, grip])
+            row = [float(v) for v in np.asarray(target) - self._zeros]
+            self.arm.push(now + self.period, self.period, [*row, grip])
         except Exception as err:  # noqa: BLE001 -- trip raises EvalFailure("watchdog_arm")
             self.trip("arm", f"the push failed: {type(err).__name__}: {err}")
         self._targets.append(target)
@@ -392,17 +394,18 @@ class RealEnv:
     def _refresh(self, reading) -> None:
         self._check_arm(reading)
         self._reading = reading
+        q = np.asarray(reading.q, dtype=np.float64) + self._zeros
         per_jaw = self._jaw_position(reading.gripper)
         data = self.scene["robot"].data
-        data.joint_pos[0] = torch.tensor([*reading.q, per_jaw, per_jaw])
+        data.joint_pos[0] = torch.tensor([*q, per_jaw, per_jaw])
         data.joint_vel[0, :6] = torch.tensor(reading.dq)
         tau = torch.tensor([*reading.tau, 0.0, 0.0])
         data.computed_torque[0], data.applied_torque[0] = tau, tau
-        pos, rot = self.ik.fk(torch.tensor(reading.q, dtype=torch.float64))
+        pos, rot = self.ik.fk(torch.from_numpy(q))
         self._tool = (pos.numpy(), rot.numpy())
         data.body_pos_w[0, 0] = pos.float()
         data.body_quat_w[0, 0] = torch.tensor(camera_model.matrix_quat(rot.numpy()))
-        pick = pick_point(self.ik, reading.q)
+        pick = pick_point(self.ik, q)
         if pick[2] < -PICK_FLOOR_MARGIN_M:
             self.trip("floor", f"the FK pick point is at z {pick[2]:.4f} m from the desk")
         self._overhead_latest, self._wrist_latest = self._observe_images()
@@ -483,12 +486,14 @@ class RealEnv:
     def arm_torques(self, i: int) -> tuple[torch.Tensor, ...]:
         """MS7d L6 and L7 on the rig: the contact residual (``real.arm``), the model's gravity
         torque, the measured torque and the pick Jacobian, float64. ``core.torque`` reads the
-        residual as the constraint torque; at the loop's ``all=0`` scales it adds nothing."""
+        residual as the constraint torque; at the loop's ``all=0`` scales it adds nothing. The
+        model takes the angles that the arm reports, as its fit did, and the Jacobian the true
+        ones."""
         r = self._reading
         ddq = reference_acceleration(self._targets, self.period)
         residual = contact_residual(self.dynamics, r.q, r.dq, ddq, r.tau)
         gravity = self.dynamics.gravity(list(r.q))
-        jac = pick_jacobian(self.ik, r.q)
+        jac = pick_jacobian(self.ik, np.asarray(r.q) + self._zeros)
         f64 = lambda v: torch.tensor(np.asarray(v), dtype=torch.float64)
         return f64(residual), f64(gravity), f64(r.tau), f64(jac)
 

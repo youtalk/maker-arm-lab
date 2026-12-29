@@ -36,6 +36,9 @@ E_MAX_DEFAULT_RAD = 0.03
 """The SDK's default error clamp per arm joint (``TrackingParams::default().e_max``,
 INITIAL there); ``tests/test_real_rig.py`` pins it to the SDK's behaviour."""
 CALIBRATION_KEYS = ("direction", "offset")
+JOINT_ZERO_MAX_RAD = 0.2
+"""The largest ``joint_zeros`` entry, 11 degrees. The first arm's largest is 5.1 degrees, and a list
+in degrees does not pass."""
 
 
 @dataclass(frozen=True)
@@ -100,10 +103,21 @@ class RigConfig:
     caliper (``scripts/real_gripper_map.py``). None keeps the provisional map of
     ``core.profile`` (``real.arm.jaw_fraction``)."""
 
+    joint_zeros: tuple[float, ...] | None = None
+    """rad: each arm joint's true angle less the angle that the arm reports, six values. None is all
+    0. The true angles are the URDF's, so the FK of a reported angle is wrong by these. The first
+    arm's are in ``docs/ms5-production-desk.md``, 5.6. The arm keeps its own angles, which its
+    dynamics model was fitted on: ``RealEnv`` adds the zeros to what it reads and takes them out of
+    what it commands, and ``scripts/real_register_base.py`` adds them to its pairs."""
     jaw_open: float | None = None
     """m: the position of one jaw, half the gap, with the arm's jaws fully open, as the serve
     daemon reports it. The loop fits the URDF's travel into it (``real.arm.arm_jaw``). None, for
     the simulator only, is the URDF's own."""
+
+    @property
+    def zeros(self) -> tuple[float, ...]:
+        """rad: ``joint_zeros``, with six 0 for None."""
+        return (0.0,) * ARM_DOF if self.joint_zeros is None else self.joint_zeros
 
     @property
     def base_z(self) -> float:
@@ -122,14 +136,17 @@ class RigConfig:
 
     @classmethod
     def from_json(cls, path) -> RigConfig:
-        """The rig at ``path``. ValueError for an unknown key or a ``gripper_map`` that is
-        not two finite numbers with a nonzero slope."""
+        """The rig at ``path``. ValueError for an unknown key, a ``gripper_map`` that is
+        not two finite numbers with a nonzero slope, or ``joint_zeros`` that are not six small
+        angles."""
         data = json.loads(Path(path).read_text())
         unknown = set(data) - {f.name for f in fields(cls)}
         if unknown:
             raise ValueError(f"unknown rig keys {sorted(unknown)}")
         if data.get("gripper_map") is not None:
             check_gripper_map(data["gripper_map"])
+        if data.get("joint_zeros") is not None:
+            check_joint_zeros(data["joint_zeros"])
         return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in data.items()})
 
     def to_json(self) -> str:
@@ -147,6 +164,18 @@ def check_gripper_map(value) -> tuple[float, float]:
     if value[0] == 0:
         raise ValueError("gripper_map has slope a = 0: the line cannot be inverted")
     return float(value[0]), float(value[1])
+
+
+def check_joint_zeros(value) -> None:
+    """ValueError unless ``value`` is six finite numbers within ``JOINT_ZERO_MAX_RAD`` of 0."""
+    if isinstance(value, (str, bytes)) or not hasattr(value, "__len__") or len(value) != ARM_DOF:
+        raise ValueError(f"joint_zeros needs {ARM_DOF} values, got {value!r}")
+    for i, v in enumerate(value):
+        number = isinstance(v, (int, float)) and not isinstance(v, bool)
+        if not number or not abs(v) <= JOINT_ZERO_MAX_RAD:
+            raise ValueError(
+                f"joint_zeros[{i}] = {v!r} is not within {JOINT_ZERO_MAX_RAD} rad of 0"
+            )
 
 
 def _seven(name: str, values) -> list[float]:
