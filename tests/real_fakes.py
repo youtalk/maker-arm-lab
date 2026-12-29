@@ -206,11 +206,15 @@ def make_env(
 
     clock = clock or FakeClock()
     arm = arm or FakeArm(clock)
+    rig = rig or RigConfig()
+    if overhead is None:  # as the client builds it for a policy of the simulator's view
+        overhead = FakeOverhead()
+        overhead.emulates = sim_view(rig.overhead_back_m)
     env = RealEnv(
         arm,
-        overhead or FakeOverhead(),
+        overhead,
         wrist or FakeWrist(),
-        rig or RigConfig(),
+        rig,
         num_slots=num_slots,
         class_to_box=list(class_to_box),
         episode_length_s=episode_length_s,

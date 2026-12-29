@@ -189,13 +189,15 @@ def parse_args(argv=None):
     return args
 
 
-def open_sources(rig, namespace: str, closers: list, view=None):
+def open_sources(rig, namespace: str, closers: list, view):
     from maker_arm_lab.core.cameras import WRIST_FOV_DEG
     from maker_arm_lab.real.camera_model import Pinhole, Pose, quat_matrix, wrist_warp
     from maker_arm_lab.real.ros import ConduitSubscriber
     from maker_arm_lab.real.sources import ConduitOverhead, UvcWrist
 
-    camera = None if rig.overhead_k is None else Pinhole.from_k(*rig.overhead_size, rig.overhead_k)
+    camera = (
+        None if rig.overhead_k is None else Pinhole.from_ros_k(*rig.overhead_size, rig.overhead_k)
+    )
     pose = Pose.from_pos_quat(rig.overhead_pos, rig.overhead_quat)
     overhead = ConduitOverhead(pose, camera, rig.desk_z, view)
     subscriber = ConduitSubscriber(
@@ -210,7 +212,7 @@ def open_sources(rig, namespace: str, closers: list, view=None):
     if rig.wrist_k is None:
         wrist_camera, warp = Pinhole.sim(WRIST_FOV_DEG), None
     else:
-        wrist_camera = Pinhole.from_k(*rig.wrist_size, rig.wrist_k)
+        wrist_camera = Pinhole.from_ros_k(*rig.wrist_size, rig.wrist_k)
         warp = wrist_warp(wrist_camera, quat_matrix(rig.wrist_rot).T)
     wrist = UvcWrist(rig.wrist_device, wrist_camera, warp).start()
     closers.append(wrist.close)
@@ -279,9 +281,11 @@ def build_world(args, world: dict) -> None:
     served = POLICIES[args.policy]
     config = RigConfig.from_json(Path(args.rig).expanduser()) if args.rig else RigConfig()
     check_desk(config)
-    view = camera_model.rig_view() if served.rig_view else None
-    if view is not None:
+    if served.rig_view:
+        view = camera_model.rig_view()
         check_overhead_place(config, view)
+    else:
+        view = camera_model.sim_view(config.overhead_back_m)
     sheet = json.loads(Path(args.sheet).expanduser().read_text())
     budget = cycle_budget(args.heap_k)
     world.update(config=config, sheet=sheet, budget=budget, closers=[])
@@ -313,7 +317,7 @@ def build_world(args, world: dict) -> None:
         forward_s=served.forward_s,
     )
     world["env"] = env
-    if view is not None:
+    if served.rig_view:
         check_overhead_coverage(env.overhead_coverage)
     client = WorkerClient(args.worker)
     world["closers"].append(client.close)
@@ -375,6 +379,7 @@ def real_block(args, world: dict) -> dict:
         "telemetry": arm.telemetry(),
         "overhead_coverage": env.overhead_coverage,
         "k_drift": getattr(world.get("overhead"), "k_drift", None),
+        "rebuilds": getattr(world.get("overhead"), "rebuilds", None),
     }
 
 
