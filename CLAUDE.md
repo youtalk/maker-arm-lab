@@ -13,6 +13,11 @@ Three separate environments. Do not mix them.
 ```bash
 # CPU tests and lint (uv, Python 3.12). This is what CI runs, with MUJOCO_GL=disable.
 uv sync --group dev                   # needs cargo: maker-arm-rs is built from git
+# Some tests run maker-arm-cli at the pin (pyproject.toml rev), named ONLY by MAKER_ARM_CLI.
+# Never point it at ~/.cargo/bin/maker-arm-cli: that is the arm's daemon, of another revision.
+cargo install --locked --git https://github.com/youtalk/maker-arm-rs --rev <pin> \
+    --root ~/opt/maker-arm-cli-pin maker-arm-cli
+export MAKER_ARM_CLI=~/opt/maker-arm-cli-pin/bin/maker-arm-cli
 uv run pytest
 uv run pytest tests/test_mj_env.py -k shard      # one file, one test pattern
 uv run ruff check . && uv run ruff format --check .
@@ -66,6 +71,7 @@ The Isaac Lab task lives in `source/maker_arm_lab/tasks/manager_based/lego_sort/
 - `core/parts.py`, `core/grasp.py` and `core/heap_oracle.py` are the heap teacher: the part catalog, grasp synthesis on part geometry, and an `EnvOracle` subclass with a failure memory per 5 cm cell. `core/desk_boxes.py` draws the MS7a desk boxes. With `parts`, `mj/env.py` builds a heap. `OracleRig` takes an `oracle_factory`, so the heap scripts install the subclass without a rig subclass. `core/overlay.py` stamps the target marker and `mj/depth.py` is the noisy depth model. Heap runs export every episode and mark cycles through `obs/actor`.
 - The LDraw parts are committed as `assets/parts/<id>.json`. `scripts/ldraw_parts.py` generated them once in a throwaway venv with the `ldraw` dependency group. The runtime reads only the JSON, so CI never installs that group.
 - `real/` (MS5) is the rig behind the same env surface: `real/env.py` (`RealEnv`, a blind scene for the truth metrics), `real/arm.py` (`Tracking` through `maker_arm_rs.Arm`, one row per step), `real/perceive.py` (the perception worker's client, the loop's `perception_backend`), `real/sources.py`, `real/camera_model.py` (the homography warps to the simulator's views), `real/pacing.py` (ticks, caps) and `real/rig.py` (the rig JSON, box labels, the episode sheet). `core/loop.py` reaches perception only through `backend_of(env)`.
+- The model-based work on the real arm runs through the serve daemon of maker-arm-rs, and the lab never opens `can0` there (`docs/ms5-foundations.md` section 7). `maker-arm-cli run` of maker-arm-rs plays a session plan on the daemon with no ROS and writes segment marks. `maker-arm-cli fixed-set` writes the fixed trajectory set and `maker-arm-cli excite` designs the excitations. `real/daemon_log.py` joins the marks and the daemon's telemetry file into the session HDF5 of `real/telemetry.py`, which `real/motion.py` reads. The identification command and the ripple fit are `maker-arm-cli ident` and `maker-arm-cli ripple` of maker-arm-rs. The learned residual (`models/residual.py`, `scripts/real_residual_train.py`) trains on the samples files of `maker-arm-cli samples`. The lab keeps no copy of the free-motion rule or of the hold model.
 
 ### The oracle is split into WHAT and HOW
 
@@ -101,7 +107,7 @@ Every module under `core/` is torch and stdlib only. Thus the solver, the grader
 
 ### The two-venv boundary in lerobot_stack
 
-`lerobot_stack/` has its own Python 3.12 venv with LeRobot 0.5.1 and cannot import `maker_arm_lab`. `policy_protocol.py` is the ZMQ wire format, numpy and pyzmq only. Both the LeRobot-side `policy_server.py` and the eval clients import it, so it must never gain a torch or lerobot import. Constants that both sides need (gripper travel, joint names, the 7-wide state) are pinned by `tests/test_lerobot_schema_pin.py`, which reads the lerobot_stack source as text.
+`lerobot_stack/` has its own Python 3.12 venv with LeRobot 0.7.1 and cannot import `maker_arm_lab`. `policy_protocol.py` is the ZMQ wire format, numpy and pyzmq only. Both the LeRobot-side `policy_server.py` and the eval clients import it, so it must never gain a torch or lerobot import. Constants that both sides need (gripper travel, joint names, the 7-wide state) are pinned by `tests/test_lerobot_schema_pin.py`, which reads the lerobot_stack source as text.
 
 ### Token contract
 

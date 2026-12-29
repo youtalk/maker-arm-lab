@@ -20,6 +20,7 @@ METRICS = (
     "hold_jitter",
     "hold_drift",
     "free_residual_rms",
+    "slow_pulse",
     "yield_free_mm",
     "yield_push_mm",
     "drag_free",
@@ -103,7 +104,7 @@ def test_the_full_read_writes_every_metric(tmp_path):
     code, tokens, err = _run([*args, "--pairs_out", pairs, "--out", out])
     assert code == 0 and len(tokens) == 1 and tokens[0].startswith("MOTION_READ_OK"), err
     body = json.loads(out.read_text())
-    assert body["schema"] == "maker-arm-lab/motion-read/3"
+    assert body["schema"] == "maker-arm-lab/motion-read/4"
     assert body["overhead_pose"] == {"pos": [0.0, 0.0, 0.0], "quat": [1.0, 0.0, 0.0, 0.0]}
     assert body["log_meta"]["lab_revision"] == "test" and body["latency_ms"] == 91.0
     assert set(body["metrics"]) == set(METRICS)
@@ -153,3 +154,17 @@ def test_the_motor_side_reads_with_no_tag_log(tmp_path):
     body = json.loads(out.read_text())
     assert body["metrics"]["tracking_rms"]["count"] == 1
     assert body["pairs"] is None
+
+
+def test_several_logs_read_as_one_set_without_a_tag_log(tmp_path):
+    log, tag = _session(tmp_path)
+    out = tmp_path / "o.json"
+    code, tokens, err = _run(["--log", log, log, "--out", out])
+    assert code == 0 and len(tokens) == 1 and tokens[0].startswith("MOTION_READ_OK"), err
+    body = json.loads(out.read_text())
+    assert body["log"] == [str(log), str(log)] and len(body["log_meta"]) == 2
+    assert body["metrics"]["tracking_rms"]["count"] == 2
+    assert sorted({s["log"] for s in body["segments"]}) == [0, 1]
+    args = ["--log", log, log, "--tag_log", tag, "--latency_ms", 91, "--out", tmp_path / "p.json"]
+    code, tokens, _ = _run(args)
+    assert code == 1 and _payload(tokens[0])["reason"] == "usage"

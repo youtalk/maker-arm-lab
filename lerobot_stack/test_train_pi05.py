@@ -1,6 +1,6 @@
-"""train_pi05.py: the pi0.5 loss ignores padded actions and equals the stock mean without them;
-the mix draws each source's share and keeps the corpus metadata; Run A's prompt codes; the MS7k
-levers (a LoRA continuation, close-weighted sampling, the overhead affine) and main without them."""
+"""train_pi05.py: LeRobot's pi0.5 loss ignores padded actions; the mix draws each source's share and
+keeps the corpus metadata; Run A's prompt codes; the MS7k levers (a LoRA continuation,
+close-weighted sampling, the overhead affine) and main without them."""
 
 import copy
 import json
@@ -16,6 +16,7 @@ import torch
 from train_pi05 import (
     CODES,
     JAW_FULL_GAP,
+    LEROBOT,
     LORA_TARGETS,
     OVERHEAD,
     PHRASES,
@@ -25,71 +26,58 @@ from train_pi05 import (
     close_sampling,
     close_weights,
     continued,
-    forward,
     load_lora,
     lora_flags,
     main,
-    masked_means,
     mixed_maker,
     overhead_aug,
     prompt,
     random_affine,
-    siglip_checkpointing,
     split_levers,
     split_mix,
+    whole_set,
 )
 
 
-def test_masked_means_skip_padding():
-    losses = torch.ones(2, 4, 3)
-    losses[1, 2:] = 100.0  # the padded tail of sample 1
-    is_pad = torch.zeros(2, 4, dtype=torch.bool)
-    is_pad[1, 2:] = True
-    loss, per_sample, per_dim = masked_means(losses, is_pad)
-    assert loss.item() == 1.0
-    assert per_sample.tolist() == [1.0, 1.0]
-    assert per_dim.tolist() == [1.0, 1.0, 1.0]
+def test_lerobot_s_pi05_loss_leaves_the_padded_actions_out():
+    """The mask that train_pi05.py added to the forward of 0.5.1 and 0.6.1, now LeRobot's own."""
+    pytest.importorskip("transformers")
+    from lerobot.policies.pi05.modeling_pi05 import PI05Policy
 
-
-def test_masked_means_without_padding_is_the_plain_mean():
-    losses = torch.rand(3, 5, 7)
-    loss, per_sample, per_dim = masked_means(losses, torch.zeros(3, 5, dtype=torch.bool))
-    assert torch.allclose(loss, losses.mean())
-    assert torch.allclose(per_sample, losses.mean((1, 2)))
-    assert torch.allclose(per_dim, losses.mean((0, 1)))
-
-
-def test_forward_masks_the_model_losses():
-    # 7 action dims of a 32-wide padded model output; the stub model returns the losses.
-    out = torch.ones(2, 4, 32)
-    out[0, 3] = 50.0
+    out = torch.ones(2, 4, 32)  # 7 action dims of a 32-wide padded model output
+    out[1, 2:] = 100.0  # the padded tail of sample 1
+    out[..., 7:] = 50.0  # the padded action dims
     policy = SimpleNamespace(
         _preprocess_images=lambda batch: (None, None),
+        _prepare_memory_states=lambda batch: (None, None),
         prepare_action=lambda batch: batch["action"],
         model=SimpleNamespace(
-            forward=lambda *args: out,
+            forward=lambda *args, **kwargs: out,
             sample_noise=lambda shape, device: None,
             sample_time=lambda n, device: None,
         ),
-        config=SimpleNamespace(output_features={"action": SimpleNamespace(shape=(7,))}),
+        config=SimpleNamespace(
+            output_features={"action": SimpleNamespace(shape=(7,))}, rtc_training_max_delay=0
+        ),
     )
     batch = {
         "action": torch.zeros(2, 4, 7),
-        "action_is_pad": torch.tensor([[False, False, False, True], [False] * 4]),
+        "action_is_pad": torch.tensor([[False] * 4, [False, False, True, True]]),
         "observation.language.tokens": None,
         "observation.language.attention_mask": None,
     }
-    loss, loss_dict = forward(policy, batch)
+    loss, loss_dict = PI05Policy.forward(policy, batch)
     assert loss.item() == 1.0 and loss_dict["loss"] == 1.0
-    per_sample, _ = forward(policy, batch, reduction="none")
-    assert per_sample.tolist() == [1.0, 1.0]
+    assert PI05Policy.forward(policy, batch, reduction="none")[0].tolist() == [1.0, 1.0]
+    del batch["action_is_pad"]  # what the preflight stops: the loss takes the padding in silently
+    assert PI05Policy.forward(policy, batch)[0].item() > 20
 
 
 class Frames(torch.utils.data.Dataset):
     def __init__(self, name, n, features=("state",), root=None):
         self.name, self.n, self.num_episodes, self.fps, self.root = name, n, 2, 30, root
         self.num_frames = n
-        self.meta = SimpleNamespace(features=list(features), stats=name)
+        self.meta = SimpleNamespace(features={k: {"dtype": "f"} for k in features}, stats=name)
 
     def __len__(self):
         return self.n
@@ -193,48 +181,59 @@ def test_the_mix_flags_leave_lerobot_s_argv():
         split_mix(["--mix=0.3"])
 
 
-def test_forward_draws_noise_then_time_and_passes_both():
-    calls, got = [], {}
-    noise, time = torch.zeros(2, 4, 7), torch.ones(2)
+def test_a_root_encoded_by_another_lerobot_still_mixes(tmp_path):
+    """0.7.1 records the video encoder in the features, and the 0.5.1 corpora do not carry it."""
 
-    def sample_noise(shape, device):
-        calls.append("noise")
-        return noise
+    def make(cfg):
+        data = Frames("corpus", 70, root=cfg.dataset.root)
+        info = {"video.height": 224, "video.is_depth_map": False}
+        if cfg.dataset.root == "/new":
+            info = {"video.height": cfg.height, "video.crf": 30, "is_depth_map": False}
+        data.meta.features = {OVERHEAD: {"dtype": "video", "shape": (224, 224, 3), "info": info}}
+        return data
 
-    def sample_time(n, device):
-        calls.append("time")
-        return time
+    cfg = SimpleNamespace(dataset=SimpleNamespace(root="/old"), height=224)
+    assert mixed_maker(make, [("/new", 0.3)], False)(cfg).sizes == [70, 30]
+    cfg.height = 240
+    with pytest.raises(ValueError, match="other features"):
+        mixed_maker(make, [("/new", 0.3)], False)(cfg)
 
-    def model_forward(*args):
-        calls.append("forward")
-        got["noise"], got["time"] = args[-2:]
-        return torch.ones(2, 4, 32)
 
-    policy = SimpleNamespace(
-        _preprocess_images=lambda batch: (None, None),
-        prepare_action=lambda batch: batch["action"],
-        model=SimpleNamespace(
-            forward=model_forward, sample_noise=sample_noise, sample_time=sample_time
-        ),
-        config=SimpleNamespace(output_features={"action": SimpleNamespace(shape=(7,))}),
-    )
-    batch = {
-        "action": torch.zeros(2, 4, 7),
-        "action_is_pad": torch.zeros(2, 4, dtype=torch.bool),
-        "observation.language.tokens": None,
-        "observation.language.attention_mask": None,
-    }
-    forward(policy, batch)
-    assert calls == ["noise", "time", "forward"]
-    assert got["noise"] is noise and got["time"] is time
+def test_the_mix_is_drawn_whole_in_lerobot_s_order_and_resumes_at_its_offset():
+    from lerobot.datasets import EpisodeAwareSampler
+
+    mix = Mixed(Frames("corpus", 70), [(Frames("own", 5), 0.3)])
+    module = SimpleNamespace(EpisodeAwareSampler=EpisodeAwareSampler)
+    whole_set(module, lambda cfg: mix)
+    cfg = SimpleNamespace(dataset=SimpleNamespace(eval_split=0.0))
+    assert module.make_train_eval_datasets(cfg) == (mix, None)
+
+    def sampler():  # as lerobot_train builds it, from the corpus's episodes
+        return module.EpisodeAwareSampler(
+            [0, 40],
+            [40, 70],
+            episode_indices_to_use=mix.episodes,
+            drop_n_last_frames=0,
+            shuffle=True,
+            seed=5,
+            absolute_to_relative_idx=mix.absolute_to_relative_idx,
+        )
+
+    epoch = list(sampler())
+    assert sorted(epoch) == list(range(100)) and epoch != sorted(epoch)
+    resumed = sampler()
+    resumed.load_state_dict({"epoch": 0, "start_index": 64})
+    assert len(resumed) == 100 and list(resumed) == epoch[64:]
+    cfg.dataset.eval_split = 0.1
+    with pytest.raises(ValueError, match="eval_split"):
+        module.make_train_eval_datasets(cfg)
 
 
 def test_the_lora_regex_takes_the_language_model_and_the_expert_only():
     hit = "model.paligemma_with_expert.paligemma.model.language_model.layers.3.mlp.up_proj"
     exp = "model.paligemma_with_expert.gemma_expert.model.layers.17.self_attn.o_proj"
     sig = (
-        "model.paligemma_with_expert.paligemma.model.vision_tower.vision_model"
-        ".encoder.layers.0.self_attn.q_proj"
+        "model.paligemma_with_expert.paligemma.model.vision_tower.encoder.layers.0.self_attn.q_proj"
     )
     assert re.fullmatch(LORA_TARGETS, hit) and re.fullmatch(LORA_TARGETS, exp)
     assert not re.fullmatch(LORA_TARGETS, sig)
@@ -251,18 +250,9 @@ def test_lora_flags_set_alpha_to_the_rank():
     )
 
 
-def test_mix_and_prompt_codes_is_refused_on_0_6_1(monkeypatch):
-    import lerobot
-
-    monkeypatch.setattr(lerobot, "__version__", "0.6.1")
-    for flag in ("--mix=/x:0.2", "--prompt_codes"):
-        with pytest.raises(SystemExit, match="EpisodeAwareSampler"):
-            main([flag, "--steps=8"])
-
-
 # --- the MS7k levers (spec section 6.2, ledger K11) ---
 
-SIG = "model.paligemma_with_expert.paligemma.model.vision_tower.vision_model.encoder.layers."
+SIG = "model.paligemma_with_expert.paligemma.model.vision_tower.encoder.layers."
 
 
 def test_the_siglip_regex_takes_every_siglip_linear_and_keeps_the_old_targets():
@@ -339,6 +329,8 @@ def test_a_continued_adapter_is_the_saved_model_at_step_0(tmp_path, capsys):
 def test_siglip_checkpointing_checkpoints_each_layer_and_keeps_the_lora_gradients():
     transformers = pytest.importorskip("transformers")
     peft = pytest.importorskip("peft")
+    from lerobot.policies.pi05.modeling_pi05 import PI05Pytorch
+
     cfg = transformers.SiglipVisionConfig(
         hidden_size=8,
         intermediate_size=16,
@@ -358,9 +350,12 @@ def test_siglip_checkpointing_checkpoints_each_layer_and_keeps_the_lora_gradient
             parent.add_module(name, root)
             root = parent
         peft.inject_adapter_in_model(lora, root).train()
-        if layered:
-            siglip_checkpointing(lambda self: None)(root.model)
-            assert all(layer.gradient_checkpointing for layer in tower.vision_model.encoder.layers)
+        joint = root.model.paligemma_with_expert
+        joint.paligemma.model.language_model = joint.gemma_expert = SimpleNamespace()
+        joint.gemma_expert.model = SimpleNamespace()
+        root.model.use_hf_vision_checkpointing_api = layered  # what --siglip_lora sets
+        PI05Pytorch.gradient_checkpointing_enable(root.model)
+        assert all(x.gradient_checkpointing is layered for x in tower.encoder.layers)
         embed = lambda x: tower(pixel_values=x).last_hidden_state
         out = torch.utils.checkpoint.checkpoint(  # lerobot's checkpoint of embed_image
             embed, img, use_reentrant=False, preserve_rng_state=False
@@ -497,7 +492,7 @@ def test_the_levers_leave_lerobot_s_argv_and_bad_values_exit(monkeypatch):
         ["--steps=8", "--lora=128"],
     )
     assert split_levers(["--steps=8"]) == ({}, ["--steps=8"])
-    monkeypatch.setattr(lerobot, "__version__", "0.6.1")
+    monkeypatch.setattr(lerobot, "__version__", LEROBOT)
     for bad, match in (
         (["--close_weight=3,2"], "want three numbers"),
         (["--overhead_aug=1.5,0.06,3"], "want three numbers"),
@@ -508,6 +503,7 @@ def test_the_levers_leave_lerobot_s_argv_and_bad_values_exit(monkeypatch):
         (["--lora_from=/a", "--lora=128", "--policy.use_peft=true"], "no --policy.use_peft"),
         (["--lora_from=/a", "--lora=128", "--resume=true"], "--resume"),
         (["--close_weight=3,2,1", "--resume=true"], "cannot resume"),
+        (["--close_weight=3,2,1", "--mix=/d:0.3"], "each set the sampler"),
     ):
         with pytest.raises(SystemExit, match=match):
             main(bad)
@@ -516,8 +512,8 @@ def test_the_levers_leave_lerobot_s_argv_and_bad_values_exit(monkeypatch):
 def test_main_installs_a_lever_only_when_its_flag_is_given(monkeypatch):
     import lerobot
 
-    if lerobot.__version__ != "0.6.1":
-        pytest.skip("needs the pi venv (lerobot 0.6.1)")
+    if lerobot.__version__ != LEROBOT:
+        pytest.skip(f"needs lerobot {LEROBOT}")
     from lerobot.policies.pi05.modeling_pi05 import PI05Policy, PI05Pytorch
     from lerobot.scripts import lerobot_train
 
@@ -525,8 +521,7 @@ def test_main_installs_a_lever_only_when_its_flag_is_given(monkeypatch):
     stock = {n: getattr(PI05Policy, n) for n in names}
     for n in names:
         monkeypatch.setattr(PI05Policy, n, stock[n])
-    checkpointing = PI05Pytorch.gradient_checkpointing_enable
-    monkeypatch.setattr(PI05Pytorch, "gradient_checkpointing_enable", checkpointing)
+    monkeypatch.setattr(PI05Pytorch, "use_hf_vision_checkpointing_api", False)
     for n in ("EpisodeAwareSampler", "make_train_eval_datasets", "main"):
         monkeypatch.setattr(lerobot_train, n, getattr(lerobot_train, n))
     sampler, make = lerobot_train.EpisodeAwareSampler, lerobot_train.make_train_eval_datasets
@@ -534,9 +529,9 @@ def test_main_installs_a_lever_only_when_its_flag_is_given(monkeypatch):
     monkeypatch.setattr(lerobot_train, "main", lambda: runs.append(list(sys.argv[1:])))
     monkeypatch.setattr(sys, "argv", ["train_pi05.py"])
     plain = ["--steps=8", "--lora=128", "--seed=1001"]
-    main(plain)  # K14: the masked forward and the B3 flags, nothing else
-    assert PI05Policy.forward is forward and PI05Policy.wrap_with_peft is stock["wrap_with_peft"]
-    assert PI05Pytorch.gradient_checkpointing_enable is checkpointing
+    main(plain)  # K14: the B3 flags, nothing else
+    assert all(getattr(PI05Policy, n) is stock[n] for n in names)
+    assert PI05Pytorch.use_hf_vision_checkpointing_api is False
     assert lerobot_train.EpisodeAwareSampler is sampler
     assert lerobot_train.make_train_eval_datasets is make
     assert runs[-1] == ["--steps=8", *lora_flags(128), "--seed=1001"]
@@ -550,5 +545,13 @@ def test_main_installs_a_lever_only_when_its_flag_is_given(monkeypatch):
     assert runs[-1] == ["--steps=8", *lora_flags(128, siglip=True), "--seed=1001"]
     assert PI05Policy.forward.__qualname__.startswith("overhead_aug")
     assert PI05Policy.wrap_with_peft.__qualname__.startswith("continued")
-    assert PI05Pytorch.gradient_checkpointing_enable.__qualname__.startswith("siglip_checkpoint")
+    assert PI05Pytorch.use_hf_vision_checkpointing_api is True
     assert lerobot_train.make_train_eval_datasets.__qualname__.startswith("close_sampling")
+    lerobot_train.make_train_eval_datasets = make
+    main(["--steps=8", "--mix=/d:0.3", "--prompt_codes"])
+    assert runs[-1] == ["--steps=8"]
+    main(["--policy.dtype=bfloat16"])  # the autocast that 0.6.1 took from the dtype
+    assert runs[-1] == ["--policy.dtype=bfloat16", "--accelerator.mixed_precision=bf16"]
+    main(["--policy.dtype=bfloat16", "--accelerator.mixed_precision=no"])
+    assert runs[-1] == ["--policy.dtype=bfloat16", "--accelerator.mixed_precision=no"]
+    assert lerobot_train.make_train_eval_datasets.__qualname__.startswith("whole_set")

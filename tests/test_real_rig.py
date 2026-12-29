@@ -66,6 +66,11 @@ def test_the_rig_config_round_trips_through_json_and_refuses_unknown_keys(tmp_pa
         rig.RigConfig.from_json(path)
 
 
+def test_the_base_stands_over_a_lower_desk():
+    assert rig.RigConfig(desk_z=-0.044).base_z == 0.044
+    assert math.copysign(1.0, rig.RigConfig().base_z) == 1.0  # a level rig writes 0.0, not -0.0
+
+
 def test_the_sheet_script_writes_the_sheet_and_prints_the_ok_token(tmp_path):
     out = subprocess.run(
         [

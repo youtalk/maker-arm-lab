@@ -7,17 +7,16 @@ import maker_arm_rs
 import numpy as np
 import pytest
 
+from daemon_runs import BENCH_HOLD, EXCITE_CENTER, bench_runs, design_excitation, samples
 from maker_arm_lab.core import dynamics_model as dm
 from maker_arm_lab.core import profile as core_profile
-from maker_arm_lab.ident import excitation
 from maker_arm_lab.mj import bench
 from maker_arm_lab.models import residual
 from maker_arm_lab.real import rig
-from test_ident import BENCH_HOLD, bench_runs
 
 SIM = core_profile.sim_profile()
 DT = bench.TICK_S
-POSE = np.array(excitation.EXCITE_CENTER)
+POSE = np.array(EXCITE_CENTER)
 MOVE = np.array([0.3, 0.25, -0.25, 0.2, 0.3, 0.3])
 """The one transport: every joint moves, from the excitation center."""
 HOLD_S, MOVE_S, DURATION_S = 2.0, 1.0, 5.0
@@ -250,14 +249,15 @@ def test_the_compensation_on_the_default_plant_is_recorded():
 def bench_residual(tmp_path_factory):
     """A residual trained on three 20 s bench excitations (seed 1, rung A, URDF model) and a
     held-out 10 s excitation of another seed."""
-    logs = bench_runs(tmp_path_factory.mktemp("bench_residual"), 1, 3)
-    X, Y = residual.build_dataset(logs, EXACT, 4, hold_steps=BENCH_HOLD)
+    root = tmp_path_factory.mktemp("bench_residual")
+    runs = bench_runs(root, 1, 3)
+    X, Y = residual.build_dataset([samples(runs, BENCH_HOLD, root / "samples.jsonl")], EXACT, 4)
     model, report = residual.train(X, Y, seed=0, epochs=60)
     spec = residual.residual_spec(model, report["stats"], 4)
-    (traj,) = excitation.design_excitation(
+    (traj,) = design_excitation(
         np.random.default_rng(99),
         SIM,
-        excitation.EXCITE_CENTER,
+        EXCITE_CENTER,
         count=1,
         wf_hz=0.3,
         v_scale=1.0,
@@ -283,7 +283,7 @@ def test_a_residual_trained_on_bench_logs_lowers_the_free_motion_observer_readin
             [(0.0, 0.0, DT, rows)],
             traj["t"][-1],
             tracking=tracking,
-            temperature=[30.0] * 7,  # the bench logs' temperature (write_session_log's)
+            temperature=[30.0] * 7,  # the bench runs' temperature (write_run's)
             seed=5,
         )
         free = trace.gate > 0.99

@@ -11,7 +11,14 @@ import pytest
 from PIL import Image
 
 from maker_arm_lab.core.cameras import WRIST_FOV_DEG
-from maker_arm_lab.real.camera_model import Pinhole, overhead_warp, sim_overhead, wrist_warp
+from maker_arm_lab.real.camera_model import (
+    Pinhole,
+    overhead_warp,
+    rig_view,
+    sim_overhead,
+    sim_view,
+    wrist_warp,
+)
 from maker_arm_lab.real.frames import Arrival, CameraInfo, DepthFrame, JpegFrame, relay
 from maker_arm_lab.real.sources import (
     ConduitOverhead,
@@ -70,6 +77,17 @@ def test_the_first_camera_info_builds_the_warp_and_a_jpeg_becomes_the_view():
     want = overhead_warp(REAL, POSE).apply(decoded)
     assert size == (640, 480) and latest.view.shape == (224, 224, 3)
     assert np.array_equal(latest.view, want) and latest.raw == data and latest.stamp_ns == 5
+
+
+def test_the_source_warps_to_the_view_it_emulates():
+    view, data = rig_view(), _jpeg(_image())
+    src = ConduitOverhead(view.pose, REAL, emulates=view)
+    src.on_jpeg(_frame(data))
+    want = overhead_warp(REAL, view.pose, 0.0, view)
+    assert np.array_equal(src.frames.get().view, want.apply(decode_jpeg(data)[0]))
+    default = ConduitOverhead(POSE).emulates
+    assert src.emulates is view and default.camera == sim_view().camera
+    assert np.array_equal(default.pose.pos, POSE.pos) and default.row_pos == tuple(POSE.pos)
 
 
 def test_a_changed_camera_info_rebuilds_the_warp_and_counts_it():

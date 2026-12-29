@@ -572,7 +572,7 @@ class OracleRig:
         self.jaw_axis = torch.tensor(JAW_AXIS_BODY, device=self.device)
         self.tool_axis = torch.tensor(TOOL_AXIS_BODY, device=self.device)
         self.tool_axis_body = torch.tensor(TOOL_AXIS_BODY, dtype=torch.float64)
-        self.ik = GlobalIK()
+        self.ik = GlobalIK(base_z=getattr(env, "base_z", 0.0))
         # Joint limits read once: identical for every env (same robot asset replicated), so
         # env 0's row is every env's row. The articulation's, not the URDF's, so the command
         # clamp and the watchdog agree with what the simulator will accept.

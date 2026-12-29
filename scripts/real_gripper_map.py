@@ -11,8 +11,8 @@ the gripper motor through ``--angles`` angles, evenly across its soft limits les
 waits ``SETTLE_S`` and asks for the gap between the jaws in mm. It drops anything typed
 before the question and accepts only a finite number from 0 up to ``MAX_GAP_MM``; anything else asks again. It
 fits ``gap = a * angle + b`` (m) by least squares. The fit fails unless the gap grows toward
-the open limit (the profile gripper's ``q_hi``) by at least ``MIN_GAP_SPAN_M`` over the angles
-and is positive there. ``full_gap_mm`` is the gap at that limit.
+the open limit (``core.profile.gripper_open_limit``, the profile gripper's ``q_lo``) by at least
+``MIN_GAP_SPAN_M`` over the angles and is positive there. ``full_gap_mm`` is the gap at that limit.
 
 ``--rig_out`` is the input rig with ``gripper_map = [a, b]``; it must not exist, and the input
 rig is never written. It prints exactly one ``GRIPPER_MAP_OK {a, b, full_gap_mm, rms_mm,
@@ -44,6 +44,7 @@ sys.path.insert(0, str(ROOT / "source"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import real_session as rs
+from maker_arm_lab.core import profile as core_profile
 from maker_arm_lab.real import session as real_session
 from maker_arm_lab.robots.frames import JAW_FULL_GAP
 
@@ -92,19 +93,21 @@ class NullLog:
         pass
 
 
-def fit_line(angles, gaps_m, q_hi: float) -> dict:
+def fit_line(angles, gaps_m, open_limit: float, closed_limit: float) -> dict:
     """Least squares ``gap = a * angle + b``; raises SessionFailure("fit") when the gap does
-    not grow toward ``q_hi`` over at least ``MIN_GAP_SPAN_M`` or is not positive there."""
+    not grow toward ``open_limit`` (away from ``closed_limit``) over at least
+    ``MIN_GAP_SPAN_M`` or is not positive there."""
     x, y = np.asarray(angles, dtype=np.float64), np.asarray(gaps_m, dtype=np.float64)
     a, b = (float(v) for v in np.polyfit(x, y, 1))
-    span = a * float(x.max() - x.min())
-    full = a * q_hi + b
+    toward_open = 1.0 if open_limit > closed_limit else -1.0
+    span = a * toward_open * float(x.max() - x.min())
+    full = a * open_limit + b
     if not (span >= MIN_GAP_SPAN_M and full > 0.0):
         raise real_session.SessionFailure(
             "fit",
             f"gap = {a:.6f} * angle + {b:.6f} m spans {1000 * span:.2f} mm over the angles and "
-            f"is {1000 * full:.2f} mm at the open limit {q_hi} rad; it must grow toward the "
-            f"open limit by at least {1000 * MIN_GAP_SPAN_M} mm",
+            f"is {1000 * full:.2f} mm at the open limit {open_limit} rad; it must grow toward "
+            f"the open limit by at least {1000 * MIN_GAP_SPAN_M} mm",
         )
     rms = float(np.sqrt(np.mean((a * x + b - y) ** 2)))
     return {"a": a, "b": b, "full_gap_mm": 1000.0 * full, "rms_mm": 1000.0 * rms}
@@ -231,7 +234,8 @@ def _run(args, world: dict, phase: list) -> int:
             result = fit_line(
                 ready["angles"],
                 [g / 1000.0 for g in gaps],
-                float(ready["profile"]["joints"][6]["q_hi"]),
+                core_profile.gripper_open_limit(ready["profile"]),
+                core_profile.gripper_closed_limit(ready["profile"]),
             )
             result["angles"], result["gaps_mm"] = ready["angles"], gaps
             rig = dataclasses.replace(ready["rig"], gripper_map=(result["a"], result["b"]))

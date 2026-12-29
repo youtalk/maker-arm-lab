@@ -452,8 +452,108 @@ def test_the_read_pools_the_hold_drift_as_the_largest(tmp_path, ik):
     q[t >= 5.0, 1] += 0.0002 * (t[t >= 5.0] - 5.0)  # the second hold creeps 0.6 mrad
     segs = [(0.0, 5.0, "hold", ""), (5.0, 10.0, "hold", "")]
     body = motion.read(write_log(tmp_path / "s.h5", t, q, segments=segs), ik)
-    assert body["schema"] == "maker-arm-lab/motion-read/3"
+    assert body["schema"] == "maker-arm-lab/motion-read/4"
     drift = body["metrics"]["hold_drift"]
     assert drift["count"] == 2 and drift["joints"][1] == pytest.approx(0.0006, rel=1e-3)
     assert drift["tip"] > 0.0 and body["units"]["hold_drift"] == {"joints": "rad", "tip": "mm"}
     assert "max" in body["pooling"]["hold_drift"]
+
+
+def sweep(joint, speed, amp=0.2, ramp_s=0.25, start=0.0):
+    """Times and a reference that sweeps ``joint`` 0 -> +amp -> -amp -> 0 at ``speed`` from
+    ``POSE``, with cosine ramps of the velocity."""
+    v = []
+    for sign, dist in ((1.0, amp), (-1.0, 2.0 * amp), (1.0, amp)):
+        n_r, n_c = round(ramp_s / DT), round((dist / speed - ramp_s) / DT)
+        up = 0.5 - 0.5 * np.cos(np.pi * (np.arange(n_r) + 0.5) / n_r)
+        v.append(sign * speed * np.concatenate([up, np.ones(n_c), up[::-1]]))
+    v = np.concatenate(v)
+    t = start + np.arange(v.size) * DT
+    q_r = np.tile(POSE, (v.size, 1))
+    q_r[:, joint] += np.cumsum(v) * DT
+    return t, q_r
+
+
+def rippled(q_r, joint, lines, lag=0.004):
+    """The measured angles: ``q_r`` less a lag along the motion and less ``lines`` (cycles
+    per turn, amplitude, phase), a ripple fixed in the measured angle."""
+    q = q_r.copy()
+    lagged = lag * np.sign(np.gradient(q_r[:, joint]))
+    for _ in range(60):  # q = q_r - lag - ripple(q), by fixed point
+        ripple = sum(a * np.sin(n * q[:, joint] + ph) for n, a, ph in lines)
+        q[:, joint] = q_r[:, joint] - lagged - ripple
+    return q
+
+
+def test_slow_pulse_reads_the_ripple_lines_in_the_angle_at_any_speed(tmp_path):
+    """The selftest of the metric: a ripple of known size at two lines of joint 2 reads as
+    their root sum square, at 0.05 and at 0.25 rad/s, whatever the lag."""
+    lines = [(108.5, 0.002, 0.4), (186.0, 0.001, -1.1)]
+    for k, speed in enumerate((0.05, 0.25)):
+        t, q_r = sweep(1, speed)
+        q = rippled(q_r, 1, lines)
+        seg = motion.Segment("traj", t[0], t[-1] + DT, "slow_j2.npz", 0)
+        log = motion.load_log(write_log(tmp_path / f"s{k}.h5", t, q, q_r=q_r))
+        pulse = motion.slow_pulse(log, seg)
+        assert pulse[1] == pytest.approx(math.hypot(0.002, 0.001), rel=0.02)
+        assert np.isnan(pulse[[0, 2, 3, 4, 5]]).all()
+    # No ripple reads about zero: the lag and the sweep itself are not a pulse.
+    clean = motion.load_log(write_log(tmp_path / "c.h5", t, rippled(q_r, 1, []), q_r=q_r))
+    assert motion.slow_pulse(clean, seg)[1] < 2e-5
+    # A sweep under three periods of the first line reads nothing.
+    t, q_r = sweep(1, 0.05, amp=0.04)
+    short = motion.load_log(write_log(tmp_path / "n.h5", t, rippled(q_r, 1, lines), q_r=q_r))
+    seg = motion.Segment("traj", t[0], t[-1] + DT, "slow_j2.npz", 0)
+    assert np.isnan(motion.slow_pulse(short, seg)).all()
+
+
+def test_the_read_pools_slow_pulse_as_the_largest_over_the_sweeps(tmp_path, ik):
+    """Only a ``slow_`` transport is a sweep, and each sweep reads its own joint."""
+    parts, segs, start = [], [], 0.0
+    for label, joint, cpr, amp in (
+        ("slow_j2_v015.npz", 1, 108.5, 0.001),
+        ("slow_j2_v025.npz", 1, 108.5, 0.003),
+        ("slow_j1_v015.npz", 0, 140.0, 0.002),
+        ("exc_00.npz", 2, 108.5, 0.004),
+    ):
+        t, q_r = sweep(joint, 0.15 if "v015" in label else 0.25, start=start)
+        parts.append((t, q_r, rippled(q_r, joint, [(cpr, amp, 0.0)])))
+        segs.append((t[0], t[-1] + DT, "traj", label))
+        start = t[-1] + DT
+    t, q_r, q = (np.concatenate([p[k] for p in parts]) for k in range(3))
+    body = motion.read(write_log(tmp_path / "s.h5", t, q, q_r=q_r, segments=segs), ik)
+    pulse = body["metrics"]["slow_pulse"]
+    assert pulse["count"] == 3 and pulse["tip"] is None
+    assert pulse["joints"][0] == pytest.approx(0.002, rel=0.03)
+    assert pulse["joints"][1] == pytest.approx(0.003, rel=0.03)
+    assert pulse["joints"][2:] == [None] * 4
+    assert body["units"]["slow_pulse"] == {"joints": "rad", "tip": None}
+    reads = {d["label"]: d["reads"] for d in body["segments"] if d["kind"] == "traj"}
+    assert "slow_pulse" not in reads["exc_00.npz"] and "slow_pulse" in reads["slow_j1_v015.npz"]
+
+
+def test_several_logs_pool_as_one_set(tmp_path, ik):
+    """Run A and run B of a fixed set: each metric pools the segments of both logs."""
+    t, q = still(8.0)
+    q[t >= 4.0, 1] += 0.0002 * (t[t >= 4.0] - 4.0)
+    holds = [(0.0, 4.0, "hold", ""), (4.0, 8.0, "hold", "")]
+    r = np.full((t.size, 6), 0.3)
+    a = write_log(tmp_path / "a.h5", t, q, r=r, segments=holds)
+    t2, q_r = sweep(1, 0.15)
+    b = write_log(
+        tmp_path / "b.h5", t2, rippled(q_r, 1, [(108.5, 0.002, 0.0)]), q_r=q_r,
+        r=np.full((t2.size, 6), 0.1), segments=[(t2[0], t2[-1] + DT, "traj", "slow_j2.npz")],
+    )  # fmt: skip
+    one, other = motion.read(a, ik), motion.read(b, ik)
+    both = motion.read_many([a, b], ik)
+    m = both["metrics"]
+    assert m["hold_drift"] == one["metrics"]["hold_drift"]
+    assert m["slow_pulse"] == other["metrics"]["slow_pulse"]
+    assert m["hold_jitter"]["count"] == 2 and m["slow_pulse"]["count"] == 1
+    # The free residual is the RMS over the free rows of both logs.
+    n1, n2 = t.size, t2.size
+    want = math.sqrt((n1 * 0.3**2 + n2 * 0.1**2) / (n1 + n2))
+    assert m["free_residual_rms"]["joints"] == pytest.approx([want] * 6)
+    assert m["free_residual_rms"]["count"] == n1 + n2
+    assert [d["log"] for d in both["segments"]] == [0, 0, 1, 1]
+    assert len(both["log_meta"]) == 2 and both["tip_side"]["available"] is False

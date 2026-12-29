@@ -67,12 +67,12 @@ def _main(monkeypatch, argv):
 
     seen = {}
     monkeypatch.setattr(lerobot_train, "main", lambda: seen.update(argv=list(sys.argv)))
-    original = lerobot_train.make_dataset
-    monkeypatch.setattr(lerobot_train, "make_dataset", original)  # restored after the test
+    original = lerobot_train.make_train_eval_datasets
+    monkeypatch.setattr(lerobot_train, "make_train_eval_datasets", original)  # restored after
     monkeypatch.setattr(lerobot_train, "make_policy", lerobot_train.make_policy)
     monkeypatch.setattr(sys, "argv", ["train_masked.py"])
     tm.main(argv)
-    return seen["argv"][1:], lerobot_train.make_dataset is original
+    return seen["argv"][1:], lerobot_train.make_train_eval_datasets is original
 
 
 def test_without_the_switch_it_is_lerobot_train(monkeypatch):

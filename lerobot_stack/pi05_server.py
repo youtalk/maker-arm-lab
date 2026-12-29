@@ -148,7 +148,7 @@ measured gap 0.989), the jaw test's 400 frames at a close 0.548 at the most."""
 JAW = 6
 """The jaw's column of the 7 actions, which the model samples normalized (per column) and padded
 at the end to max_action_dim: the derived dataset's meta/info.json names the 6 URDF joints, then
-gripper_gap_m. The checkpoint config names no action column (lerobot 0.5.1's PolicyFeature holds
+gripper_gap_m. The checkpoint config names no action column (lerobot's PolicyFeature holds
 a type and a shape), so load_pi05 checks only the 7-wide action."""
 TARGET_WIDTH = 21
 """The derived state's target_width column (the 7 state columns, then the 16-wide
@@ -372,6 +372,7 @@ class SharedServer:
         return chunk
 
     def _step(self, steps: list) -> list:
+        ms = 0.0  # the step's time in the forwards, which each reply carries (policy_ms)
         need = []  # (lane, row) of every env row whose queue is refilled now
         retrying = []  # per need row: its retry flag is set
         replanned = []  # per need row: its replan flag is set
@@ -447,7 +448,8 @@ class SharedServer:
         for lane, arrays in steps:
             action = self._lines[lane].pop()[:, : ACTION_SHAPE[0]]  # RTC: the served half
             if np.isfinite(action).all():
-                replies.append((lane, {"type": "action"}, {"action": action}))
+                header = {"type": "action", "policy_ms": round(ms, 3)}
+                replies.append((lane, header, {"action": action}))
             else:
                 message = "policy produced non-finite actions"
                 replies.append((lane, _error("nan_action", message), None))
@@ -505,10 +507,11 @@ def load_pi05(
     the leftover's first H rows at inference_delay D and execution_horizon H, and every forward
     returns the served chunk and then the model's normalized one, 14 wide.
 
-    The server reads only local files: the checkpoint and the tokenizer in the Hugging Face
-    cache (the gated google/paligemma-3b-pt-224 files). transformers 5.3's AutoTokenizer also
-    reads the repo's config.json, which an offline host does not cache, so the tokenizer step
-    gets the class that the cached tokenizer_config.json names, GemmaTokenizer, loaded here."""
+    The server reads only local files: the checkpoint and the tokenizer, in the checkpoint if
+    LeRobot 0.7 saved it, else in the Hugging Face cache (the gated google/paligemma-3b-pt-224
+    files). transformers 5.3's AutoTokenizer also reads the repo's config.json, which an offline
+    host does not cache, so the tokenizer step gets the class that the cached
+    tokenizer_config.json names, GemmaTokenizer, loaded here."""
     os.environ.setdefault("HF_HUB_OFFLINE", "1")  # before lerobot imports huggingface_hub
     import torch
     from lerobot.policies.factory import make_pre_post_processors
@@ -522,6 +525,11 @@ def load_pi05(
             f"(absolute) and gripper, found {marker}"
         )
     policy = PI05Policy.from_pretrained(checkpoint)
+    # LeRobot 0.7 runs the vision tower of a bfloat16 model under autocast at inference, which is
+    # faster. Every read before 0.7 served it in float32, and with the autocast the MS7k policy
+    # leaves the bar of pi05_parity.py on one wrist joint. This attribute only turns it off, so
+    # the reads stay comparable. (Training runs the tower under autocast in every version.)
+    policy.model.paligemma_with_expert.precision = torch.float32
     config = policy.config
     images = sorted(config.image_features)
     state, action = config.robot_state_feature.shape, config.output_features["action"].shape
@@ -530,7 +538,7 @@ def load_pi05(
             f"{checkpoint} takes {images} and a state of {state} to an action of {action}, "
             f"not the derived dataset's {sorted(IMAGE_KEYS.values())}, (23,) and (7,)"
         )
-    if rtc_delay:  # imported here only: the server runs without it (0.5.1 has the same API)
+    if rtc_delay:  # imported here only: the server runs without it
         from lerobot.policies.rtc.configuration_rtc import RTCConfig
 
         config.rtc_config = RTCConfig(enabled=True, execution_horizon=RTC_HORIZON)
@@ -543,6 +551,8 @@ def load_pi05(
     tokenizer = next(
         s["config"]["tokenizer_name"] for s in steps if s["registry_name"] == TOKENIZER
     )
+    if os.path.isdir(os.path.join(checkpoint, tokenizer)):  # LeRobot 0.7 saves a copy there
+        tokenizer = os.path.join(checkpoint, tokenizer)
     pre, post = make_pre_post_processors(
         policy_cfg=config,
         pretrained_path=checkpoint,

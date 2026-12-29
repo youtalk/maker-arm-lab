@@ -341,6 +341,7 @@ def build_spec(
     camera_back: float = 0.0,
     round_physics: bool = False,
     tray_wall_height: float = layout.TRAY_WALL_HEIGHT,
+    base_z: float = 0.0,
 ) -> mujoco.MjSpec:
     """The MjSpec for one run draw; ``compile_model`` turns it into a model and handles.
 
@@ -358,6 +359,9 @@ def build_spec(
     part dropped on a world geom moved by ``geom_pos`` fell through it (measured 2026-09-23).
 
     ``camera_back`` moves the overhead camera's nominal x back (``overhead_camera_pose``).
+
+    ``base_z`` lifts the arm's base origin over the desk top (``Stress.desk_drop``), and the
+    overhead camera with it.
 
     ``round_physics`` (MS7e design section 6.4) gives round parts collision studs and
     ``ROUND_CONDIM``; every other part is built as without it.
@@ -384,6 +388,7 @@ def build_spec(
 
     # Z-up mount (urdf_prep writes the same rotation into the derived URDF Isaac loads).
     spec.body("base_link").quat = _mount_quat()
+    spec.body("base_link").pos = [0.0, 0.0, base_z]
     # No self-collision, as the Isaac articulation (enabled_self_collisions=False). MuJoCo
     # collides two geoms when (contype_a & conaffinity_b) or (contype_b & conaffinity_a) is
     # non-zero, so robot geoms get contype 1 / conaffinity 2 and the scene geoms 3 / 3:
@@ -523,7 +528,7 @@ def build_spec(
 
     # Cameras (Isaac offsets are ROS-convention; see core.cameras).
     if cameras_on:
-        over_pos, over_rot = overhead_camera_pose(draw, camera_back)
+        over_pos, over_rot = overhead_camera_pose(draw, camera_back, base_z)
         spec.worldbody.add_camera(
             name="overhead",
             pos=over_pos,
@@ -636,6 +641,7 @@ def build_model(
     camera_back: float = 0.0,
     round_physics: bool = False,
     tray_wall_height: float = layout.TRAY_WALL_HEIGHT,
+    base_z: float = 0.0,
 ) -> tuple[mujoco.MjModel, SceneHandles]:
     """One call for callers that do not need to edit the spec."""
     if parts is not None:
@@ -652,6 +658,7 @@ def build_model(
         camera_back=camera_back,
         round_physics=round_physics,
         tray_wall_height=tray_wall_height,
+        base_z=base_z,
     )
     return compile_model(spec, num_bricks)
 
@@ -660,13 +667,17 @@ def build_model(
 
 
 def overhead_camera_pose(
-    draw: dict, back: float = 0.0
+    draw: dict, back: float = 0.0, base_z: float = 0.0
 ) -> tuple[list[float], tuple[float, float, float, float]]:
     """The overhead camera's world position and ROS-convention quaternion for ``draw``, with
-    its nominal x ``back`` m further back (``cameras.OVERHEAD_B2_BACK_M`` under MS7e B2)."""
+    its nominal x ``back`` m further back (``cameras.OVERHEAD_B2_BACK_M`` under MS7e B2). It
+    stands with the arm, whose base origin is ``base_z`` m over the world's: at 0 this is the
+    pose in the base frame."""
     pos = [p + d for p, d in zip(cameras.OVERHEAD_CAM_POS, draw["overhead_cam_dpos"])]
     if back:
         pos[0] -= back
+    if base_z:
+        pos[2] += base_z
     rot = compose_offset_rot(cameras.OVERHEAD_CAM_ROT, draw["overhead_cam_drot_deg"])
     return pos, rot
 
@@ -747,11 +758,13 @@ def apply_hard_light(model: mujoco.MjModel, draw: dict) -> None:
     model.light_castshadow[s] = 1
 
 
-def apply_cameras(model: mujoco.MjModel, draw: dict, camera_back: float = 0.0) -> None:
+def apply_cameras(
+    model: mujoco.MjModel, draw: dict, camera_back: float = 0.0, base_z: float = 0.0
+) -> None:
     """Move both cameras to ``draw``'s jitter. A model built without cameras is left alone."""
     if model.ncam == 0:
         return
-    pos, rot = overhead_camera_pose(draw, camera_back)
+    pos, rot = overhead_camera_pose(draw, camera_back, base_z)
     c = model.camera("overhead").id
     model.cam_pos[c] = pos
     model.cam_quat[c] = quat_mul(rot, cameras.ROS_TO_MUJOCO_CAM)
