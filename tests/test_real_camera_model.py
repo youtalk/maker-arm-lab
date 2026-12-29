@@ -160,6 +160,15 @@ def test_the_warp_lands_a_desk_dot_where_the_simulator_sees_it():
     assert abs(u - su) <= 1.5 and abs(v - sv) <= 1.5
 
 
+def test_a_lower_desk_under_the_same_camera_height_gives_the_same_view():
+    """The policy's view follows the desk: a desk 44 mm lower, with the camera at the same height
+    over it, reads as the level one."""
+    real, real_pose = _real_camera()
+    lower = Pose(real_pose.rot, real_pose.pos - np.array([0.0, 0.0, 0.044]))
+    level, low = overhead_warp(real, real_pose).h, overhead_warp(real, lower, -0.044).h
+    assert low / low[2, 2] == pytest.approx(level / level[2, 2])
+
+
 def test_a_half_resolution_decode_warps_to_the_same_view():
     real, real_pose = _real_camera()
     # A smooth pattern with a 24 px period: a 2x2 block mean keeps it (1 px features would

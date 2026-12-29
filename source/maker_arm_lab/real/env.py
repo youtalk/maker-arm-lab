@@ -17,6 +17,12 @@ them), so the loop, ``OracleRig`` and the scripts run unchanged:
   truth: the loop's metrics and the rig's episode stats read these and count no stow. The
   operator counts the boxes (MS5 design section 7.1); the loop's census gives the cycles.
 
+Heights. The world of the loop has its z = 0 on the desk top, as the simulator's does, and the
+arm's base origin stands ``base_z`` m over it (``RigConfig.desk_z``, negated). So the loop's desk
+constants hold on any mounting plate. The FK, the marker and ``context_target`` count from the
+desk. The rig JSON, ``served_rows`` and every pose on the perception worker's wire stay in the
+arm's base frame, and ``real.perceive`` lifts the worker's points by ``base_z``.
+
 The loop's perception is ``perception_backend`` (``real.perceive.RealPerception``), which the
 caller sets once the worker client exists (``core.loop.backend_of``).
 
@@ -85,7 +91,7 @@ from maker_arm_lab.core.global_ik import GlobalIK
 from maker_arm_lab.core.parts import Part
 from maker_arm_lab.core.perception import PARKED_CENTRE
 from maker_arm_lab.core.quat import rpy_from_quat
-from maker_arm_lab.mj.context_names import CONTEXT_CAMERA_NAMES, CONTEXT_DIMS
+from maker_arm_lab.mj.context_names import CONTEXT_CAMERA_NAMES, CONTEXT_DIMS, base_frame_rows
 from maker_arm_lab.real import camera_model, pacing
 from maker_arm_lab.real.arm import (
     contact_residual,
@@ -265,7 +271,10 @@ class RealEnv:
         self.termination_manager = types.SimpleNamespace(
             active_terms=["time_out", "success"], get_term=lambda name: self._success
         )
-        self.ik = ik if ik is not None else GlobalIK()
+        self.base_z = rig.base_z
+        self.ik = ik if ik is not None else GlobalIK(base_z=self.base_z)
+        if self.ik.base_z != self.base_z:
+            raise ValueError(f"the solver's base_z is {self.ik.base_z}, the rig's {self.base_z}")
         self.dynamics = dynamics if dynamics is not None else dm.dynamics(dm.urdf_bodies())
         self.scene = _Scene(int(num_slots))
         self._sim_camera, self._sim_pose = camera_model.sim_overhead()
@@ -378,8 +387,8 @@ class RealEnv:
         data.body_pos_w[0, 0] = pos.float()
         data.body_quat_w[0, 0] = torch.tensor(camera_model.matrix_quat(rot.numpy()))
         pick = pick_point(self.ik, reading.q)
-        if pick[2] < self.rig.desk_z - PICK_FLOOR_MARGIN_M:
-            self.trip("floor", f"the FK pick point is at z {pick[2]:.4f} m")
+        if pick[2] < -PICK_FLOOR_MARGIN_M:
+            self.trip("floor", f"the FK pick point is at z {pick[2]:.4f} m from the desk")
         self._overhead_latest, self._wrist_latest = self._observe_images()
 
     def _observe_images(self) -> tuple:
@@ -449,6 +458,11 @@ class RealEnv:
         self.context_box[i] = poses[i, box]
         self.context_camera_box_target[i, 6:9] = self.context_box[i]
 
+    def served_rows(self, rows: np.ndarray) -> np.ndarray:
+        """Context rows as the policy sees them, the target's z in the arm's base frame
+        (``mj.env``'s rule)."""
+        return base_frame_rows(rows, self.base_z)
+
     def arm_torques(self, i: int) -> tuple[torch.Tensor, ...]:
         """MS7d L6 and L7 on the rig: the contact residual (``real.arm``), the model's gravity
         torque, the measured torque and the pick Jacobian, float64. ``core.torque`` reads the
@@ -477,10 +491,10 @@ class RealEnv:
         return self._wrist_latest.raw
 
     def wrist_camera_header(self) -> dict:
-        """The wrist camera now: FK to ``grasp_center``, back to ``link_007``, then the mount
-        (``robots.frames``) and the rig's hand-eye rotation."""
+        """The wrist camera now, in the arm's base frame: FK to ``grasp_center``, back to
+        ``link_007``, then the mount (``robots.frames``) and the rig's hand-eye rotation."""
         pos, rot = self._tool
-        link = pos - rot @ self._gc_in_wrist
+        link = pos - np.array([0.0, 0.0, self.base_z]) - rot @ self._gc_in_wrist
         cam_pos = link + rot @ np.asarray(WRIST_CAM_POS_IN_WRIST)
         cam_rot = (
             rot
