@@ -251,15 +251,14 @@ def wrist_view(at, height=0.15, tilt=0.35, turn=0.0):
     return np.column_stack([right, np.cross(ahead, right), ahead]), pos
 
 
-def outline(rot, pos, part, size=BRICK, foot=0.0, cam=WRIST_CAM):
-    """The (n, 2) (row, col) pixels in which ``cam`` sees the box ``part`` (cx, cy, yaw)."""
+def outline(rot, pos, part, size=BRICK, foot=0.0, cam=WRIST_CAM, slope=False):
+    """The (n, 2) (row, col) pixels in which ``cam`` sees the box or slope ``part`` (cx, cy, yaw)."""
     cx, cy, yaw = part
     c, s = math.cos(yaw), math.sin(yaw)
+    box = [(a, b, z) for a in (-0.5, 0.5) for b in (-0.5, 0.5) for z in (-0.5, 0.5)]
+    solid = parts.slope_hull(size) if slope else np.array(box) * size
     corners = [
-        (cx + c * a - s * b, cy + s * a + c * b, z)
-        for a in (-size[0] / 2, size[0] / 2)
-        for b in (-size[1] / 2, size[1] / 2)
-        for z in (foot, foot + size[2])
+        (cx + c * a - s * b, cy + s * a + c * b, foot + size[2] / 2 + z) for a, b, z in solid
     ]
     hull = rules._hull(rules.project(np.array(corners), cam.matrix().ravel(), rot, pos))
     v, u = np.mgrid[0 : cam.height, 0 : cam.width] + 0.5
@@ -303,12 +302,41 @@ def test_a_square_slope_is_a_slope_whichever_way_it_goes_down(yaw):
     assert d["cls"] == "slope"
 
 
+@pytest.mark.parametrize("yaw", [0.0, 0.6, math.pi / 2, math.pi])
+def test_a_slope_seen_from_the_side_keeps_its_size_and_class(yaw):
+    """At yaw 0 the low edge is the far one: only the floor's plane has it in the right place."""
+    rot, pos = phone_view()
+    size, k = (0.0158, 0.0158, 0.0096), PHONE_CAM.matrix().ravel()
+    pixels = outline(rot, pos, (0.20, 0.0, yaw), size, cam=PHONE_CAM, slope=True)
+    heights = np.zeros(len(pixels))
+    for _ in range(20):  # where each ray meets the slope's face, which falls 45 degrees
+        xy = [
+            rules._plane_xy(u + 0.5, v + 0.5, k, rot, pos, z)
+            for (v, u), z in zip(pixels[::7], heights[::7], strict=True)
+        ]
+        up = (np.array(xy) - [0.20, 0.0]) @ [math.cos(yaw), math.sin(yaw)] + size[0] / 2
+        heights[::7] = np.clip(up, 0.0, size[2])
+    d = rules.part_detection(pixels[::7], heights[::7], k, rot, pos, 0.0)
+    assert d["cls"] == "slope"
+    assert d["size"][:2] == pytest.approx(size[:2], abs=0.002)
+    assert d["centre"][:2] == pytest.approx([0.20, 0.0], abs=0.001)
+
+
+def test_depth_noise_does_not_lift_a_flat_brick():
+    rot, pos = phone_view()
+    pixels = outline(rot, pos, (0.20, 0.03, 0.4), cam=PHONE_CAM)
+    heights = np.random.default_rng(0).normal(0.0096, 0.002, len(pixels))
+    d = rules.part_detection(pixels, heights, PHONE_CAM.matrix().ravel(), rot, pos, 0.0)
+    assert d["size"][2] == pytest.approx(0.0096, abs=2e-4)
+    assert d["cls"] == "wide"
+
+
 def test_the_bare_desk_gives_the_depths_height_error():
     world = rules.deproject(scene([(0.05, (0.3, 0.0, 0.0, 0.04, 0.04))], 800), K, ROT, POS)
     strip = (0.25, 0.35, -0.1, 0.1)
     assert rules.desk_error(world, 0.0, strip) == pytest.approx(0.0, abs=1e-6)
     assert rules.desk_error(world + [0, 0, 0.004], 0.0, strip) == pytest.approx(0.004, abs=1e-6)
-    assert rules.desk_error(world + [0, 0, 0.03], 0.0, strip) == 0.0  # not the desk
+    assert rules.desk_error(world + [0, 0, 0.06], 0.0, strip) == 0.0  # not the desk
     assert rules.desk_error(world * np.nan, 0.0, strip) == 0.0
 
 

@@ -184,7 +184,7 @@ class Worker:
         hx, hy = rig["tray_interior"][0] / 2, rig["tray_interior"][1] / 2
         region = (cx - hx, cx + hx, cy - hy, cy + hy)
         near, far = (cx + hx + d for d in DESK_STRIP_M)
-        world[..., 2] -= rules.desk_error(world, rig["desk_z"], (near, far, *region[2:]))
+        world = rules.level(world, drot, dpos, rig["desk_z"], (near, far, *region[2:]))
         blobs = rules.blobs_above(world, floor_z, region)
         if not blobs:
             return {"type": "parts", "detections": []}, {}

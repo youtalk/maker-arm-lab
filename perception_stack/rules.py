@@ -37,7 +37,7 @@ PROMPT_GRID_M = 0.008  # INITIAL: plan task 9 (the cluster read) measures it
 PART_MAX_FOOTPRINT_M = (0.0958, 0.0318)
 """The longest and the widest footprint side of a base-class part the layouts accept
 (``core.parts.by_name``: brick_1x12 and brick_4x4), pinned by tests/test_perception_rules.py."""
-DESK_WINDOW_M = 0.015  # INITIAL: plan task 9 (the empty read) measures it
+DESK_WINDOW_M = 0.040  # INITIAL: plan task 9 (the empty read) measures it
 """How far from the rig's desk height a cell may read and still be the desk."""
 DESK_MIN_CELLS = 100  # INITIAL: plan task 9 (the empty read) measures it
 SQUARE_TOL_M = 0.004  # INITIAL: plan task 9 (the sparse read) measures it
@@ -107,6 +107,19 @@ def desk_error(world: np.ndarray, desk_z: float, region: Sequence[float]) -> flo
             (x >= x0) & (x <= x1) & (y >= y0) & (y <= y1) & (np.abs(z - desk_z) < DESK_WINDOW_M)
         ]
     return float(np.median(off)) - desk_z if off.size >= DESK_MIN_CELLS else 0.0
+
+
+def level(world: np.ndarray, rot, pos, desk_z: float, region: Sequence[float]) -> np.ndarray:
+    """The (H, W, 3) ``world`` points of a depth frame with ``desk_error`` taken off.
+
+    The error is read as one bias of the depth, so each point moves along its own ray by the same
+    depth. The points stay on the pixels that they came from, and a bias of 20 mm leaves no tilt
+    between the desk ahead and the tray."""
+    axis = np.asarray(rot, dtype=np.float64)[:, 2]
+    desk = np.array([(region[0] + region[1]) / 2, (region[2] + region[3]) / 2, desk_z]) - pos
+    bias = desk_error(world, desk_z, region) * (desk @ axis) / desk[2]
+    rays = world - pos
+    return world - bias * rays / (rays @ axis)[..., None]
 
 
 def blobs_above(
@@ -234,13 +247,14 @@ def _height(heights: np.ndarray) -> float:
 
 
 def slope_score(along: np.ndarray, heights: np.ndarray) -> float:
-    """|least-squares slope of height against the coordinate ``along`` a side| times that
-    side over the height: about 1 for a ramp from the floor to the part's height, 0 for a flat top."""
+    """Least-squares slope of height against the coordinate ``along`` a side, times that side over
+    the height: about 1 for a ramp from the floor to the part's height, -1 for a ramp down to the
+    floor, 0 for a flat top."""
     ok = np.isfinite(heights)
     if ok.sum() < 2 or np.ptp(along[ok]) == 0:
         return 0.0
     slope = np.polyfit(along[ok], heights[ok], 1)[0]
-    return float(abs(slope) * np.ptp(along) / max(_height(heights), MIN_PART_HEIGHT_M))
+    return float(slope * np.ptp(along) / max(_height(heights), MIN_PART_HEIGHT_M))
 
 
 def classify(size, slope_score: float) -> str:
@@ -276,25 +290,59 @@ def _footprint(xy_top: np.ndarray, xy_foot: np.ndarray, nadir) -> tuple[float, .
     return (float(centre[0]), float(centre[1]), yaw, float(length), float(width))
 
 
+def _ramp(xy_top: np.ndarray, xy_foot: np.ndarray, heights: np.ndarray, nadir):
+    """(``_footprint``'s tuple, slope score, which points lie over that footprint) of a part.
+
+    A slope goes down along its long side, or along either side of a square one. Where it goes down
+    away from the camera, its far edge lies on the floor and not at the top's height, so that edge
+    is taken from the lower plane too."""
+    rect = _footprint(xy_top, xy_foot, nadir)
+    centre, yaw, sides = np.array(rect[:2]), rect[2], np.array(rect[3:])
+    axes = np.array([[math.cos(yaw), math.sin(yaw)], [-math.sin(yaw), math.cos(yaw)]])
+    top, foot = (xy_top - centre) @ axes.T, (xy_foot - centre) @ axes.T
+    over = (np.abs(top) <= sides / 2).all(axis=1)
+    away = (np.asarray(nadir, dtype=np.float64) - centre) @ axes.T < 0  # the far edge is at +
+    best = 0.0
+    for i in (0, 1):
+        slope = slope_score(top[over, i], heights[over])
+        lo, hi = -sides / 2, sides / 2
+        if slope <= -SLOPE_MIN and away[i]:
+            hi[i] = max(hi[i], foot[:, i].max())
+        elif slope >= SLOPE_MIN and not away[i]:
+            lo[i] = min(lo[i], foot[:, i].min())
+        length, width = hi - lo
+        if (i == 1 and abs(length - width) >= SQUARE_TOL_M) or abs(slope) <= best:
+            continue  # no part goes down across its long side
+        best = abs(slope)
+        cx, cy = centre + ((hi + lo) / 2) @ axes
+        rect = (float(cx), float(cy), yaw, float(length), float(width))
+        if width > length:  # the yaw is the long side's, as ``_footprint``'s
+            turned = yaw - math.pi / 2 if yaw > 0 else yaw + math.pi / 2
+            rect = (float(cx), float(cy), turned, float(width), float(length))
+    return rect, best, over
+
+
 def part_detection(pixels: np.ndarray, heights: np.ndarray, k, rot, pos, floor_z: float) -> dict:
     """A wire detection from a part's mask: its (N, 2) (row, col) ``pixels`` and their (N,) heights
     above ``floor_z`` (NaN where the depth is invalid). The height is clamped to at least
     ``MIN_PART_HEIGHT_M`` so a noisy mask never gives a flat part.
 
     The part is taken to stand on the floor. ``_footprint`` keeps the sides that an oblique camera
-    sees out of the footprint, and the slope score reads the heights over the footprint only."""
-    height = max(_height(heights), MIN_PART_HEIGHT_M)
+    sees out of the footprint, and the slope score reads the heights over the footprint only. A ramp
+    reaches its peak at one edge, so its height is a high percentile. A flat top's is the median
+    over the footprint, which the depth noise does not lift."""
     u, v = pixels[:, 1] + 0.5, pixels[:, 0] + 0.5
-    top = _plane_xy(u, v, k, rot, pos, floor_z + height)
     foot = _plane_xy(u, v, k, rot, pos, floor_z)
-    cx, cy, yaw, length, width = _footprint(top, foot, pos[:2])
-    c, s = math.cos(yaw), math.sin(yaw)
-    dx, dy = top[:, 0] - cx, top[:, 1] - cy
-    along, across = dx * c + dy * s, dy * c - dx * s
-    over = (np.abs(along) <= length / 2) & (np.abs(across) <= width / 2)
-    slope = slope_score(along[over], heights[over])
-    if length - width < SQUARE_TOL_M:
-        slope = max(slope, slope_score(across[over], heights[over]))
+
+    def fit(height):
+        return _ramp(_plane_xy(u, v, k, rot, pos, floor_z + height), foot, heights, pos[:2])
+
+    height = max(_height(heights), MIN_PART_HEIGHT_M)
+    rect, slope, over = fit(height)
+    if slope < SLOPE_MIN and np.isfinite(heights[over]).any():
+        height = max(float(np.nanmedian(heights[over])), MIN_PART_HEIGHT_M)
+        rect = fit(height)[0]
+    cx, cy, yaw, length, width = rect
     size = (length, width, height)
     return {
         "centre": [cx, cy, floor_z + height / 2],

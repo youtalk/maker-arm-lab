@@ -537,10 +537,16 @@ hold its limits from this place. No real frame of the phone exists yet. There we
 - An error of 2 mm in the calibrated height of the camera, or in the depth, turns a 9.6 mm brick into
   a `tall` part. The limit is 11.6 mm.
 
-The call now reads the footprint with the rule of section 6.2. It also takes the height error off
-every depth frame first: the median height of the bare desk, 3 to 13 cm ahead of the tray, must be
-the rig's `desk_z`. A part with a square footprint now also counts as a slope when it goes down
-across the side that the fit calls the short one.
+The call now works like this:
+
+- It reads the footprint with the rule of section 6.2.
+- It levels every depth frame first. The median height of the bare desk, 3 to 13 cm ahead of the tray,
+  must be the rig's `desk_z`. The difference counts as one bias of the depth, up to 40 mm, and comes
+  off along each cell's ray. So nothing may lie on that strip of the desk.
+- The height of a flat part is the median over its footprint. Before, it was the 90th percentile of
+  the whole mask, which 1 mm of depth noise lifts by more than 1 mm. A slope keeps the percentile.
+- A part with a square footprint counts as a slope when it goes down along either side. Where a slope
+  goes down away from the camera, its far edge is read on the floor.
 
 The table compares both versions on frames from an analytic drawing: the seven layouts of the iPad,
 four draws each, 1 mm of depth noise per cell and 1.2 mm of error in the camera's height (both one
@@ -549,17 +555,17 @@ standard deviation). The masks are exact, so the model's own errors are not in i
 | Layouts | Version | Shift toward the phone, mm | Size error, mm | Heading error, degrees | Wrong class |
 | --- | --- | --- | --- | --- | --- |
 | five with 2x4 bricks at a distance or in a cluster | before | 1.1 to 1.2 | 4.7 | 1.7 to 2.6 | 0.27 to 0.30 |
-| the same | now | -0.5 to -0.4 | 0.6 to 0.7 | 0.3 to 0.5 | 0.00 to 0.05 |
+| the same | now | -0.7 | 0.2 to 0.3 | 0.3 to 0.5 | 0.00 |
 | two with four kinds of parts | before | 1.2 | 4.8 | 7.3 | 0.69 |
-| the same | now | -0.1 | 1.5 | 0.6 | 0.22 |
+| the same | now | -0.7 | 0.5 | 0.6 | 0.00 |
 
-The limits of the read are 4.0 mm for the size and 0.12 for the class. Three points stay open for the
-real frames:
+A depth bias of 20 mm in either direction gives the same numbers. With 2 mm of depth noise the size
+error is at most 1.1 mm and the wrong class at most 0.03. The limits of the read are 4.0 mm for the
+size and 0.12 for the class. Three points stay open for the real frames:
 
-- A 2x2 slope whose low edge is on the far side still reads too short, and then as `narrow` (four of
-  eight).
-- With 1 mm of depth noise a 9.6 mm part still reads as `tall` now and then, because the height is a
-  90th percentile.
+- The masks here are exact. The model can take two bricks that touch for one part, and then the
+  heading and the size are wrong.
+- The drawing has no studs, no blur at the edges of the depth and no bias that changes over the image.
 - The footprint rule takes every part to stand on the tray floor. A part on top of another one loses
   up to 5 mm on its near side. The old rule added about as much.
 

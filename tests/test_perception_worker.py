@@ -111,7 +111,7 @@ def test_a_desk_under_the_base_moves_the_detections_down_with_it():
         assert b["size"] == pytest.approx(a["size"], abs=1e-6)
 
 
-@pytest.mark.parametrize("bias_mm", [-6, 6])
+@pytest.mark.parametrize("bias_mm", [-20, -6, 6, 20])
 def test_a_depth_bias_is_taken_off_with_the_bare_desk(bias_mm):
     jpeg, depth = frame()
     true = call("parts", jpeg, depth)[0]["detections"]
