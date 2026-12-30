@@ -138,7 +138,7 @@ def test_hello_and_shutdown_answer_and_an_unsupported_call_replies_an_error():
     assert reply["type"] == "hello_ack" and reply["worker_id"]
     assert reply["serves"] == ["parts", "boxes"]
     assert w.handle({"type": "shutdown"}, {})[0]["type"] == "shutdown_ack"
-    for kind in ("parts", "boxes", "marker", "wrist", "lift"):
+    for kind in ("parts", "boxes", "wrist", "lift"):
         reply, _ = w.handle({"type": kind}, {})  # an empty request: a served call fails on it
         assert reply["type"] == "error"
         assert (reply["error"] == "unsupported") == (kind not in worker.SERVES)

@@ -5,8 +5,8 @@ the tray floor and prompts SAM 2.1, in one batch on a crop of the RGB frame, wit
 ``rules.PROMPT_GRID_M`` square of each blob, so touching parts in one blob each get a prompt. It
 keeps the distinct masks (``rules.distinct_masks``), turns each into a detection with ``rules``
 and drops a mask larger than any base-class part (a prompt in a gap returns the background). ``boxes`` finds the dark box outlines with ``rules``
-alone. ``marker``, ``wrist`` and ``lift`` reply ``unsupported``. ``scripts/real_eval_heap.py
---without marker,wrist,lift`` runs the loop without them.
+alone. ``wrist`` and ``lift`` reply ``unsupported``. ``scripts/real_eval_heap.py --without
+wrist,lift`` runs the loop without them.
 
     perception_stack/.venv/bin/python perception_stack/worker.py --rig rig.json
 

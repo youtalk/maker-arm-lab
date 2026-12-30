@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import types
@@ -12,7 +13,7 @@ import zmq
 from maker_arm_lab.assets.urdf_prep import ARM_JOINT_NAMES
 from maker_arm_lab.core.profile import gripper_angle, sim_profile
 from maker_arm_lab.real.arm import ArmReading
-from maker_arm_lab.real.camera_model import Pinhole, sim_overhead, sim_view
+from maker_arm_lab.real.camera_model import Pinhole, Pose, project, sim_overhead, sim_view
 from maker_arm_lab.real.frames import FrameBundle
 from maker_arm_lab.real.perceive import camera_block, proto
 from maker_arm_lab.real.rig import RigConfig
@@ -50,16 +51,15 @@ class FakeWorker:
         self,
         boxes=(),
         detections=(),
-        marker=None,
         wrist="prior",
         lift_cls="wide",
         delay_s=0.0,
-        serves=("parts", "boxes", "marker", "wrist", "lift"),
+        serves=("parts", "boxes", "wrist", "lift"),
     ):
         self.serves = list(serves)
         self.boxes = [list(b) for b in boxes]
         self.detections = list(detections)
-        self.marker, self.wrist, self.lift_cls, self.delay_s = marker, wrist, lift_cls, delay_s
+        self.wrist, self.lift_cls, self.delay_s = wrist, lift_cls, delay_s
         self.malformed_reply = False
         self.requests: list[tuple[str, dict, dict]] = []
         self._socket = zmq.Context.instance().socket(zmq.REP)
@@ -82,8 +82,6 @@ class FakeWorker:
             return {"type": "boxes", "poses": self.boxes}
         if kind == "parts":
             return {"type": "parts", "detections": self.detections}
-        if kind == "marker":
-            return {"type": "marker", "point": self.marker}
         if kind == "wrist":
             look = [*header["prior"], 0.0] if self.wrist == "prior" else self.wrist
             return {"type": "wrist", "look": look}
@@ -122,6 +120,18 @@ class FakeWorker:
             pass
         req.close(0)
         self._thread.join(timeout=2.0)
+
+
+def tag_corners(camera, centre, side=0.03):
+    """The (4, 2) pixels of a tag that leans 20 degrees, its centre at ``centre``."""
+    pinhole = Pinhole(*camera["size"], *(camera["k"][i] for i in (0, 4, 2, 5)))
+    pose = Pose.from_pos_quat(camera["pose"]["pos"], camera["pose"]["quat"])
+    c, s = math.cos(0.35), math.sin(0.35)
+    square = 0.5 * side * np.array([[-1, 1], [1, 1], [1, -1], [-1, -1]])
+    points = np.asarray(centre) + np.column_stack(
+        [square[:, 0], c * square[:, 1], s * square[:, 1]]
+    )
+    return np.array([project(pinhole, pose, p) for p in points])
 
 
 HOME = [HOME_JOINT_POS[n] for n in ARM_JOINT_NAMES]

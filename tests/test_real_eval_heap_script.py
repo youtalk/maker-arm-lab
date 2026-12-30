@@ -10,6 +10,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import types
 
 import pytest
 
@@ -262,8 +263,10 @@ def test_without_turns_off_the_switches_of_the_calls_the_worker_lacks(monkeypatc
 def test_a_worker_that_lacks_a_needed_call_is_refused():
     check = real_eval_heap.check_worker_calls
     bare = ("parts", "boxes")
-    check((*bare, "marker", "wrist", "lift"), [])
+    check((*bare, "wrist", "lift"), [])
+    check((*bare, "wrist", "lift"), ["marker"])
     check(bare, ["marker", "wrist", "lift"])
+    check(bare, ["wrist", "lift"])  # the client finds the gripper tag itself
     for serves, without in (
         (bare, []),
         (bare, ["marker", "wrist"]),
@@ -273,6 +276,30 @@ def test_a_worker_that_lacks_a_needed_call_is_refused():
         with pytest.raises(EvalFailure) as err:
             check(serves, without)
         assert err.value.reason == "worker_calls"
+
+
+def test_a_rig_without_the_gripper_tag_is_refused_unless_the_loop_runs_without_it(monkeypatch):
+    check, offset = real_eval_heap.check_tag, (0.0, 0.05, 0.03)
+    check(RigConfig(), ["marker", "wrist"])
+    for config in (RigConfig(), RigConfig(tag_id=7), RigConfig(tag_offset=offset)):
+        with pytest.raises(EvalFailure) as err:
+            check(config, ["wrist", "lift"])
+        assert err.value.reason == "tag"
+    monkeypatch.setattr(real_eval_heap.importlib.util, "find_spec", lambda name: object())
+    check(RigConfig(tag_id=7, tag_offset=offset), [])
+    monkeypatch.setattr(real_eval_heap.importlib.util, "find_spec", lambda name: None)
+    with pytest.raises(EvalFailure) as err:
+        check(RigConfig(tag_id=7, tag_offset=offset), [])
+    assert err.value.reason == "tag" and "OpenCV" in err.value.detail
+
+
+def test_the_payload_says_how_far_the_gripper_tag_read_from_the_arm():
+    env, _, _ = make_env()
+    assert real_eval_heap.marker_block(env) is None
+    marker = types.SimpleNamespace(looks=3, misses=2, estimate=(0.0041, -0.0019, 0.0))
+    env.perception_backend = types.SimpleNamespace(last_marker=marker)
+    block = {"looks": 3, "misses": 2, "estimate_mm": [4.1, -1.9]}
+    assert real_eval_heap.marker_block(env) == block
 
 
 @pytest.mark.parametrize("desk_z", [0.0, -0.044])

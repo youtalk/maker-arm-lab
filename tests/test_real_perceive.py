@@ -1,20 +1,23 @@
 """MS5 design section 4.3 and P2: the real perception backend on a fake worker."""
 
+import io
 import math
 
 import numpy as np
 import pytest
 import torch
+from PIL import Image
 
 from maker_arm_lab.core import desk_boxes, loop
 from maker_arm_lab.core.eval_loop import EvalFailure
 from maker_arm_lab.core.parts import make_part
 from maker_arm_lab.core.perception import PARKED_CENTRE
+from maker_arm_lab.real import tags
 from maker_arm_lab.real.frames import FrameBundle
 from maker_arm_lab.real.pacing import TickLog
 from maker_arm_lab.real.perceive import RealPerception, WorkerClient, proto
-from maker_arm_lab.real.rig import episode_sheet
-from real_fakes import FakeWorker, make_env
+from maker_arm_lab.real.rig import RigConfig, episode_sheet
+from real_fakes import FakeWorker, make_env, tag_corners
 
 CAMERA = proto.camera_header(
     (300.0, 0.0, 320.0, 0.0, 300.0, 240.0, 0.0, 0.0, 1.0), (640, 480), (0.3, 0.0, 0.7), (0, 1, 0, 0)
@@ -38,6 +41,11 @@ class _StubEnv:
         self.holds = 0
         self.base_z = 0.0
         self.marker_points = torch.full((1, 3), math.nan)
+        self.rig = RigConfig(tag_id=7, tag_offset=(0.0, 0.05, 0.03))
+        self.tag = np.array([0.22, 0.03, 0.09])
+
+    def gripper_tag(self):
+        return self.tag
 
     def trip(self, reason, detail):
         self.holds += 1
@@ -92,7 +100,7 @@ def test_the_backend_has_every_member_the_loop_calls():
 def test_the_client_says_hello(rig_parts):
     _, _, backend = rig_parts()
     assert backend.client.worker_id == "fake"
-    assert backend.client.serves == ("parts", "boxes", "marker", "wrist", "lift")
+    assert backend.client.serves == ("parts", "boxes", "wrist", "lift")
 
 
 def test_reset_episode_perceives_and_labels_the_boxes(rig_parts):
@@ -147,50 +155,107 @@ def test_a_malformed_detection_holds_the_arm(rig_parts):
     assert err.value.reason == "watchdog_perception" and env.holds == 1
 
 
-def test_the_marker_keeps_the_mean_of_look_minus_fk_and_corrects_the_centres(rig_parts):
-    _, env, backend = rig_parts(detections=[det(0.2, 0.0)], marker=[0.21, 0.02, 0.1])
+@pytest.fixture()
+def marker(rig_parts, monkeypatch):
+    """A marker look at a gripper tag that the camera shows at ``seen`` and the arm holds at
+    ``env.tag``, on a desk 44 mm under the base."""
+    _, env, backend = rig_parts(detections=[det(0.2, 0.0)])
+    env.base_z = 0.044
     perceiver = backend.perceiver(1, 0, {})
-    marker = backend.marker(perceiver, 1, 0)
+    look = backend.marker(perceiver, 1, 0)
     state = perceiver.perceive(backend.overhead(env, _Rig(), 0))
-    marker.look([0.2, 0.0, 0.1])
-    marker.look([0.2, 0.0, 0.1])
-    assert marker.estimate == pytest.approx((0.01, 0.02, 0.0))
-    assert marker.correct(state).detections[0].centre == pytest.approx((0.19, -0.02, SIZE[2] / 2))
-    assert math.isnan(marker.error_mm())
+
+    def at(seen, tag_id=7):
+        found = {} if seen is None else {tag_id: tag_corners(CAMERA, seen)}
+        monkeypatch.setattr(tags, "detect_in_jpeg", lambda camera, data: found)
+        look.look([0.2, 0.0, 0.1])
+
+    return env, backend, look, state, at
+
+
+def test_the_marker_keeps_the_mean_of_look_minus_fk_and_corrects_the_centres(marker):
+    env, backend, look, state, at = marker
+    x, y, z = env.tag
+    at((x + 0.012, y + 0.02, z))
+    at((x + 0.008, y + 0.02, z))
+    assert look.estimate == pytest.approx((0.01, 0.02, 0.0))
+    assert (look.looks, look.misses, backend.last_marker) == (2, 0, look)
+    before, after = state.detections[0].centre, look.correct(state).detections[0].centre
+    assert after == pytest.approx((before[0] - 0.01, before[1] - 0.02, before[2]))
+    assert math.isnan(look.error_mm())
+
+
+def test_a_tag_that_is_not_seen_or_moves_leaves_the_estimate(marker):
+    env, _, look, _, at = marker
+    at(None)
+    at(env.tag, tag_id=8)  # another tag in the view
+    tag, env.tag = env.tag, None  # the arm moves
+    at(tag)
+    assert (look.looks, look.misses, look.estimate) == (0, 3, (0.0, 0.0, 0.0))
+
+
+def test_a_tag_far_from_its_fk_point_ends_the_run(marker):
+    env, _, look, _, at = marker
+    x, y, z = env.tag
+    at((x + 0.029, y, z))
+    with pytest.raises(EvalFailure) as err:
+        at((x + 0.031, y, z))
+    assert err.value.reason == "watchdog_marker" and env.holds == 1
+    assert "31 mm" in err.value.detail and look.looks == 1
+
+
+def test_a_frame_that_is_no_jpeg_holds_the_arm(rig_parts):
+    _, env, backend = rig_parts()
+    perceiver = backend.perceiver(1, 0, {})
+    look = backend.marker(perceiver, 1, 0)
+    perceiver.perceive(backend.overhead(env, _Rig(), 0))
+    with pytest.raises(EvalFailure) as err:
+        look.look([0.2, 0.0, 0.1])
+    assert err.value.reason == "watchdog_perception" and env.holds == 1
+
+
+def test_the_marker_reads_a_rendered_tag(rig_parts, monkeypatch):
+    """The whole look on pixels: a 30 mm tag, leaning, 0.85 m from the phone's camera."""
+    cv2 = pytest.importorskip("cv2")
+    camera = proto.camera_header(
+        (1500.0, 0.0, 960.0, 0.0, 1500.0, 720.0, 0.0, 0.0, 1.0),
+        (1920, 1440),
+        (0.3, 0.0, 0.9),
+        (0, 1, 0, 0),
+    )
+    _, env, backend = rig_parts()
+    x, y, z = env.tag
+    cells = cv2.aruco.generateImageMarker(
+        cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11), 7, 320, borderBits=1
+    )
+    page = cv2.copyMakeBorder(cells, 80, 80, 80, 80, cv2.BORDER_CONSTANT, value=255)
+    src = np.array([[80, 80], [400, 80], [400, 400], [80, 400]], np.float32) - 0.5
+    dst = (tag_corners(camera, (x + 0.004, y - 0.003, z)) * 4 - 0.5).astype(np.float32)
+    big = cv2.warpPerspective(
+        page, cv2.getPerspectiveTransform(src, dst), (7680, 5760), borderValue=255
+    )
+    grey = cv2.resize(big, (1920, 1440), interpolation=cv2.INTER_AREA)
+    jpeg = io.BytesIO()
+    Image.fromarray(grey).convert("RGB").save(jpeg, "JPEG", quality=90)
+    raw = np.frombuffer(jpeg.getvalue(), np.uint8)
+    bundle = FrameBundle({"camera": camera, "depth_camera": None}, {"rgb_jpeg": raw})
+    monkeypatch.setattr(env, "overhead_frame", lambda: bundle)
+    perceiver = backend.perceiver(1, 0, {})
+    look = backend.marker(perceiver, 1, 0)
+    perceiver.perceive(backend.overhead(env, _Rig(), 0))
+    look.look([0.2, 0.0, 0.1])
+    assert look.looks == 1
+    assert look.estimate == pytest.approx((0.004, -0.003, 0.0), abs=2e-4)
 
 
 def test_the_workers_heights_are_lifted_from_the_arms_base_to_the_desk(rig_parts):
     """The worker works in the base frame, where the parts on a lower desk lie at negative z."""
     low = det(0.20, 0.01)
     low["centre"][2] -= 0.044
-    _, env, backend = rig_parts(detections=[low], marker=[0.203, 0.004, 0.1 - 0.044 - 0.002])
+    _, env, backend = rig_parts(detections=[low])
     env.base_z = 0.044
-    perceiver = backend.perceiver(1, 0, {})
-    marker = backend.marker(perceiver, 1, 0)
-    state = perceiver.perceive(backend.overhead(env, _Rig(), 0))
+    state = backend.perceiver(1, 0, {}).perceive(backend.overhead(env, _Rig(), 0))
     assert state.detections[0].centre == pytest.approx((0.20, 0.01, SIZE[2] / 2))
-    marker.look((0.2, 0.0, 0.1))
-    assert marker.estimate == pytest.approx((0.003, 0.004, -0.002))
-
-
-def test_a_marker_miss_leaves_the_estimate(rig_parts):
-    _, env, backend = rig_parts(detections=[det(0.2, 0.0)], marker=None)
-    perceiver = backend.perceiver(1, 0, {})
-    marker = backend.marker(perceiver, 1, 0)
-    perceiver.perceive(backend.overhead(env, _Rig(), 0))
-    marker.look([0.2, 0.0, 0.1])
-    assert (marker.looks, marker.misses, marker.estimate) == (0, 1, (0.0, 0.0, 0.0))
-
-
-@pytest.mark.parametrize("bad_point", [[0.2, math.nan, 0.1], [0.2, 0.02]])
-def test_a_malformed_marker_reply_holds_the_arm(rig_parts, bad_point):
-    _, env, backend = rig_parts(detections=[det(0.2, 0.0)], marker=bad_point)
-    perceiver = backend.perceiver(1, 0, {})
-    marker = backend.marker(perceiver, 1, 0)
-    perceiver.perceive(backend.overhead(env, _Rig(), 0))
-    with pytest.raises(EvalFailure) as err:
-        marker.look([0.2, 0.0, 0.1])
-    assert err.value.reason == "watchdog_perception" and env.holds == 1
 
 
 def test_the_wrist_look_is_found_near_the_frozen_marker(rig_parts):

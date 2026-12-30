@@ -25,9 +25,10 @@ Every policy so far learned over a desk level with the arm's base, so the loop s
 ``level_desk`` at the drop of the rig's desk (``desk_z`` in the rig JSON). Measure that height: a
 wrong value costs parts, and one that is too deep presses on the desk.
 
-The loop asks the worker for the calls ``parts``, ``boxes``, ``marker``, ``wrist`` and ``lift``.
-``--without`` names the ones to run without (``CALL_SWITCHES``), and the client refuses a worker
-that lacks one of the others before it connects the arm.
+The loop asks the worker for the calls ``parts``, ``boxes``, ``wrist`` and ``lift``, and finds the
+gripper tag (``marker``) itself with the rig's ``tag_id`` and ``tag_offset``. ``--without`` names the
+ones to run without (``CALL_SWITCHES``). Before it connects the arm, the client refuses a worker or a
+rig that lacks one of the others.
 
     source /opt/ros/jazzy/setup.zsh
     uv run python scripts/real_eval_heap.py --rig ~/data/maker-arm-ms5/rig.json --model MODEL \\
@@ -46,6 +47,7 @@ operator's box count grades the episode, and the payload says ``real.graded: fal
 import argparse
 import gc
 import hashlib
+import importlib.util
 import json
 import os
 import random
@@ -129,8 +131,9 @@ chunk is drawn again, and one took at most 166 ms on an idle RTX 5090
 (docs/ms7k-pi05-accuracy-sim2real.md, section 7). The arm holds its last row meanwhile, as through
 a perception call."""
 CALL_SWITCHES = {"marker": "marker_bias", "wrist": "wrist_fix", "lift": "class_views"}
-"""The worker's calls that the loop can run without, and the switch that goes off with each. With
-no ``lift`` the class at lift reads as a miss too, so a part goes to the box of its overhead class.
+"""The looks that the loop can run without, and the switch that goes off with each. The client takes
+the ``marker`` look itself (``real.perceive.RealMarker``) and the worker the other two. With no
+``lift`` the class at lift reads as a miss too, so a part goes to the box of its overhead class.
 On the simulator pi0.5 without all three stowed 537 of 600 parts against 576 with them, on the desk
 44 mm under the base: the jaws close 3.3 mm off sideways, not 1.7 mm (medians)."""
 SERVED_ORACLE = {"wall_band_cont": True}
@@ -205,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--without",
         default="",
-        help=f"the worker calls to run without, comma separated: {', '.join(CALL_SWITCHES)}",
+        help=f"the looks to run without, comma separated: {', '.join(CALL_SWITCHES)}",
     )
     parser.add_argument("--namespace", default="/conduit")
     parser.add_argument("--max_wall_minutes", type=float, default=None)
@@ -373,19 +376,34 @@ def start_arm(arm, zeros) -> None:
 
 
 def loop_switches(args) -> dict:
-    """The policy's switches, less the ones of the calls that the loop runs without."""
+    """The policy's switches, less the ones of the looks that the loop runs without."""
     return POLICIES[args.policy].switches | {CALL_SWITCHES[name]: False for name in args.without}
 
 
 def check_worker_calls(serves, without) -> None:
     """Refuse a worker that lacks a call the loop makes: the first one would hold the arm."""
-    lacks = {"parts", "boxes", *CALL_SWITCHES} - set(without) - set(serves)
+    lacks = {"parts", "boxes", "wrist", "lift"} - set(without) - set(serves)
     if lacks:
         raise EvalFailure(
             "worker_calls",
             f"the worker serves {sorted(serves)} and the loop also needs {sorted(lacks)}; "
-            f"--without can leave out {', '.join(CALL_SWITCHES)}",
+            "--without can leave out wrist and lift",
         )
+
+
+def check_tag(config, without) -> None:
+    """Refuse a rig that does not say which tag is on the gripper and where, unless the loop runs
+    without the marker. The tag's detector is OpenCV's, of the ``real`` group."""
+    if "marker" in without:
+        return
+    if config.tag_id is None or config.tag_offset is None:
+        raise EvalFailure(
+            "tag",
+            f"tag_id is {config.tag_id} and tag_offset {config.tag_offset} in the rig JSON; "
+            "scripts/real_register_base.py writes the offset. --without marker runs without the tag",
+        )
+    if importlib.util.find_spec("cv2") is None:
+        raise EvalFailure("tag", "no OpenCV here: uv sync --group real, or --without marker")
 
 
 def build_world(args, world: dict) -> None:
@@ -406,6 +424,7 @@ def build_world(args, world: dict) -> None:
     config = RigConfig.from_json(Path(args.rig).expanduser()) if args.rig else RigConfig()
     check_desk(config)
     check_jaw(args, config)
+    check_tag(config, args.without)
     dynamics = load_model(args)
     if served.rig_view:
         view = camera_model.rig_view()
@@ -494,6 +513,7 @@ def real_block(args, world: dict) -> dict:
         "rig": asdict(world["config"]),
         "worker_id": world.get("worker_id"),
         "without": args.without,
+        "marker": marker_block(env),
         "ticks": tick_summary(env.ticks.ticks),
         "stale_pauses": {
             "n": len(env.stale_pauses),
@@ -507,6 +527,16 @@ def real_block(args, world: dict) -> dict:
         "k_drift": getattr(world.get("overhead"), "k_drift", None),
         "rebuilds": getattr(world.get("overhead"), "rebuilds", None),
     }
+
+
+def marker_block(env) -> dict | None:
+    """What the gripper tag read in the last episode, or None without it. The estimate (x, y, mm) is
+    how far the camera's view has moved since the base registration."""
+    marker = getattr(env.perception_backend, "last_marker", None)
+    if marker is None:
+        return None
+    estimate = [round(1e3 * v, 2) for v in marker.estimate[:2]]
+    return {"looks": marker.looks, "misses": marker.misses, "estimate_mm": estimate}
 
 
 def _model_file(args) -> dict | None:

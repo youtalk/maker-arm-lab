@@ -226,3 +226,15 @@ def test_register_base_converges_from_moderately_varied_poses():
     pose, got_off, rms, _, converged = tags.register_base(q, tag_cam, ik, guess)
     assert converged and rms < 0.01
     assert np.linalg.norm(pose.pos - true.pos) < 0.0005 and np.linalg.norm(got_off - off) < 0.0005
+
+
+def test_a_tag_on_a_known_plane_is_placed_by_its_own_centre():
+    """The centre is the diagonals' crossing: the corners' mean is off where the tag leans."""
+    cam = Pinhole.from_ros_k(1920, 1440, (1500, 0, 959.5, 0, 1500, 719.5, 0, 0, 1))
+    pose = _camera_over_desk(0.8, tilt=(25.0, -10.0))
+    centre = np.array([0.12, 0.09, 0.06])
+    lean = _rot("x", 40.0) @ _rot("y", 15.0)
+    square = 0.05 * np.array([[-1, 1, 0], [1, 1, 0], [1, -1, 0], [-1, -1, 0]])
+    px = np.array([project(cam, pose, centre + lean @ c) for c in square])
+    assert tags.tag_on_plane(cam, pose, px, 0.06) == pytest.approx(centre, abs=1e-9)
+    assert np.linalg.norm(tags._on_plane(cam, pose, px.mean(0)[None], 0.06)[0] - centre) > 3e-4
