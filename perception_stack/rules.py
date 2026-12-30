@@ -37,6 +37,11 @@ PROMPT_GRID_M = 0.008  # INITIAL: plan task 9 (the cluster read) measures it
 PART_MAX_FOOTPRINT_M = (0.0958, 0.0318)
 """The longest and the widest footprint side of a base-class part the layouts accept
 (``core.parts.by_name``: brick_1x12 and brick_4x4), pinned by tests/test_perception_rules.py."""
+DESK_WINDOW_M = 0.015  # INITIAL: plan task 9 (the empty read) measures it
+"""How far from the rig's desk height a cell may read and still be the desk."""
+DESK_MIN_CELLS = 100  # INITIAL: plan task 9 (the empty read) measures it
+SQUARE_TOL_M = 0.004  # INITIAL: plan task 9 (the sparse read) measures it
+"""A footprint whose sides differ by less than this is square: its slope can go down either way."""
 MASK_FOOTPRINT_MARGIN_M = 0.010  # INITIAL: plan task 9 (the cluster read) measures it
 MASK_IOU_MAX = 0.5  # INITIAL: plan task 9 (the cluster read) measures it
 """Two masks overlapping by more than this IoU are one part."""
@@ -88,19 +93,20 @@ def _plane_xy(u, v, k, rot, pos, plane_z) -> np.ndarray:
     return pos[:2] + ray[..., :2] * ((plane_z - pos[2]) / ray[..., 2:3])
 
 
-def mask_xy(pixels: np.ndarray, depth_mm_at_pixels: np.ndarray, k, rot, pos, plane_z: float):
-    """(N, 2) world xy of the (row, col) ``pixels`` of a mask: deprojected with the depth where
-    it is valid, and the ray meeting the plane z = ``plane_z`` (the floor plus the part height)
-    where it is 0."""
-    pixels = np.asarray(pixels)
-    u, v = pixels[:, 1] + 0.5, pixels[:, 0] + 0.5
-    on_plane = _plane_xy(u, v, k, rot, pos, plane_z)
-    d = np.asarray(depth_mm_at_pixels, dtype=np.float64)
-    fx, fy, cx, cy = _intrinsics(k)
-    z = d / 1000.0
-    cam = np.stack([(u - cx) / fx * z, (v - cy) / fy * z, z], axis=-1)
-    seen = (cam @ np.asarray(rot, dtype=np.float64).T + np.asarray(pos, dtype=np.float64))[:, :2]
-    return np.where((d > 0)[:, None], seen, on_plane)
+def desk_error(world: np.ndarray, desk_z: float, region: Sequence[float]) -> float:
+    """m: how far above ``desk_z`` the (H, W, 3) ``world`` points of a depth frame put the desk, from
+    its cells in the bare xy ``region`` (x_min, x_max, y_min, y_max).
+
+    A depth bias and an error of the camera's height both lift or sink the whole frame, and 2 mm of
+    it is enough to read a brick as tall or the floor as a part. The median over the cells within
+    ``DESK_WINDOW_M`` of the desk drops what stands on it. 0 with under ``DESK_MIN_CELLS`` cells."""
+    x, y, z = world[..., 0], world[..., 1], world[..., 2]
+    x0, x1, y0, y1 = region
+    with np.errstate(invalid="ignore"):
+        off = z[
+            (x >= x0) & (x <= x1) & (y >= y0) & (y <= y1) & (np.abs(z - desk_z) < DESK_WINDOW_M)
+        ]
+    return float(np.median(off)) - desk_z if off.size >= DESK_MIN_CELLS else 0.0
 
 
 def blobs_above(
@@ -228,13 +234,13 @@ def _height(heights: np.ndarray) -> float:
 
 
 def slope_score(along: np.ndarray, heights: np.ndarray) -> float:
-    """|least-squares slope of height against the long-axis coordinate| times the length over
-    the height: about 1 for a ramp from the floor to the part's height, 0 for a flat top."""
+    """|least-squares slope of height against the coordinate ``along`` a side| times that
+    side over the height: about 1 for a ramp from the floor to the part's height, 0 for a flat top."""
     ok = np.isfinite(heights)
     if ok.sum() < 2 or np.ptp(along[ok]) == 0:
         return 0.0
     slope = np.polyfit(along[ok], heights[ok], 1)[0]
-    return float(abs(slope) * np.ptp(along) / _height(heights))
+    return float(abs(slope) * np.ptp(along) / max(_height(heights), MIN_PART_HEIGHT_M))
 
 
 def classify(size, slope_score: float) -> str:
@@ -244,24 +250,6 @@ def classify(size, slope_score: float) -> str:
     if size[2] >= TALL_MIN_M:
         return "tall"
     return "narrow" if size[1] <= NARROW_MAX_M else "wide"
-
-
-def part_detection(xy: np.ndarray, heights: np.ndarray, floor_z: float) -> dict:
-    """A wire detection from a part's mask: (N, 2) world xy of its cells and (N,) heights above
-    ``floor_z`` (NaN where the depth is invalid). The height is clamped to at least
-    ``MIN_PART_HEIGHT_M`` so a noisy mask never gives a flat part."""
-    _, _, yaw, length, width = min_area_rect(xy)
-    height = max(_height(heights), MIN_PART_HEIGHT_M)
-    cx, cy = xy.mean(axis=0)  # the spec's centre is the mask centroid
-    along = (xy[:, 0] - cx) * math.cos(yaw) + (xy[:, 1] - cy) * math.sin(yaw)
-    size = (length, width, height)
-    return {
-        "centre": [cx, cy, floor_z + height / 2],
-        "quat": [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)],
-        "size": list(size),
-        "cls": classify(size, slope_score(along, heights)),
-        "score": float(np.isfinite(heights).mean()),
-    }
 
 
 def _footprint(xy_top: np.ndarray, xy_foot: np.ndarray, nadir) -> tuple[float, ...]:
@@ -286,6 +274,35 @@ def _footprint(xy_top: np.ndarray, xy_foot: np.ndarray, nadir) -> tuple[float, .
         yaw = yaw - math.pi / 2 if yaw > 0 else yaw + math.pi / 2
         length, width = width, length
     return (float(centre[0]), float(centre[1]), yaw, float(length), float(width))
+
+
+def part_detection(pixels: np.ndarray, heights: np.ndarray, k, rot, pos, floor_z: float) -> dict:
+    """A wire detection from a part's mask: its (N, 2) (row, col) ``pixels`` and their (N,) heights
+    above ``floor_z`` (NaN where the depth is invalid). The height is clamped to at least
+    ``MIN_PART_HEIGHT_M`` so a noisy mask never gives a flat part.
+
+    The part is taken to stand on the floor. ``_footprint`` keeps the sides that an oblique camera
+    sees out of the footprint, and the slope score reads the heights over the footprint only."""
+    height = max(_height(heights), MIN_PART_HEIGHT_M)
+    u, v = pixels[:, 1] + 0.5, pixels[:, 0] + 0.5
+    top = _plane_xy(u, v, k, rot, pos, floor_z + height)
+    foot = _plane_xy(u, v, k, rot, pos, floor_z)
+    cx, cy, yaw, length, width = _footprint(top, foot, pos[:2])
+    c, s = math.cos(yaw), math.sin(yaw)
+    dx, dy = top[:, 0] - cx, top[:, 1] - cy
+    along, across = dx * c + dy * s, dy * c - dx * s
+    over = (np.abs(along) <= length / 2) & (np.abs(across) <= width / 2)
+    slope = slope_score(along[over], heights[over])
+    if length - width < SQUARE_TOL_M:
+        slope = max(slope, slope_score(across[over], heights[over]))
+    size = (length, width, height)
+    return {
+        "centre": [cx, cy, floor_z + height / 2],
+        "quat": [math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2)],
+        "size": list(size),
+        "cls": classify(size, slope),
+        "score": float(np.isfinite(heights).mean()),
+    }
 
 
 def box_detections(

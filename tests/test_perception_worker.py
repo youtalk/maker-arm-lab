@@ -111,6 +111,17 @@ def test_a_desk_under_the_base_moves_the_detections_down_with_it():
         assert b["size"] == pytest.approx(a["size"], abs=1e-6)
 
 
+@pytest.mark.parametrize("bias_mm", [-6, 6])
+def test_a_depth_bias_is_taken_off_with_the_bare_desk(bias_mm):
+    jpeg, depth = frame()
+    true = call("parts", jpeg, depth)[0]["detections"]
+    off = call("parts", jpeg, (depth.astype(int) + bias_mm).astype(np.uint16))[0]["detections"]
+    assert len(off) == len(true) == 2
+    for a, b in zip(true, off, strict=True):
+        assert b["centre"] == pytest.approx(a["centre"], abs=2e-4)
+        assert b["size"] == pytest.approx(a["size"], abs=5e-4) and b["cls"] == a["cls"]
+
+
 def test_boxes_returns_the_boxes_in_the_bands():
     jpeg, depth = frame()
     for depth_in in (depth, None):

@@ -98,22 +98,28 @@ def test_the_yaw_stays_in_the_half_open_range(yaw):
     assert math.sin(out - yaw) == pytest.approx(0.0, abs=0.02)
 
 
-def test_a_mask_with_no_valid_depth_still_gives_a_detection_from_the_floor():
-    xy = rotated_rect_points(0.032, 0.016, 0.0)
-    d = rules.part_detection(xy, np.full(len(xy), np.nan), floor_z=0.01)
-    assert d["centre"][2] == pytest.approx(0.01 + rules.BRICK_HEIGHT_M / 2) and d["score"] == 0.0
-    assert d["cls"] == "wide" and d["size"][2] == rules.BRICK_HEIGHT_M
+def mask_of(truth):
+    """The (n, 2) (row, col) pixels that see the flat top (cx, cy, yaw, length, width) of a brick."""
+    return np.argwhere(scene([(rules.BRICK_HEIGHT_M, truth)]) != 800)
+
+
+def test_a_mask_with_no_valid_depth_is_a_brick_on_the_floor():
+    truth = (0.17, -0.02, 0.4, 0.032, 0.016)
+    pixels = mask_of(truth)
+    d = rules.part_detection(pixels, np.full(len(pixels), np.nan), K, ROT, POS, floor_z=0.0)
+    assert d["centre"] == pytest.approx([*truth[:2], rules.BRICK_HEIGHT_M / 2], abs=0.002)
+    assert d["cls"] == "wide" and d["size"][2] == rules.BRICK_HEIGHT_M and d["score"] == 0.0
 
 
 def test_a_detection_carries_pose_size_and_score():
-    xy = rotated_rect_points(0.032, 0.008, 0.6, (0.2, 0.05))
-    heights = np.full(len(xy), 0.0096)
+    pixels = mask_of((0.2, 0.05, 0.6, 0.032, 0.008))
+    heights = np.full(len(pixels), 0.0096)
     heights[:10] = np.nan
-    d = rules.part_detection(xy, heights, floor_z=0.0)
-    assert d["quat"] == pytest.approx([math.cos(0.3), 0, 0, math.sin(0.3)], abs=0.01)
-    assert d["size"] == pytest.approx([0.032, 0.008, 0.0096], abs=0.001)
+    d = rules.part_detection(pixels, heights, K, ROT, POS, floor_z=0.0)
+    assert d["quat"] == pytest.approx([math.cos(0.3), 0, 0, math.sin(0.3)], abs=0.02)
+    assert d["size"] == pytest.approx([0.032, 0.008, 0.0096], abs=0.0025)
     assert d["centre"][:2] == pytest.approx([0.2, 0.05], abs=0.001)
-    assert d["cls"] == "narrow" and d["score"] == pytest.approx(1 - 10 / len(xy))
+    assert d["cls"] == "narrow" and d["score"] == pytest.approx(1 - 10 / len(pixels))
 
 
 def test_the_classes_follow_the_catalog_rule():
@@ -229,22 +235,9 @@ def test_a_tall_box_is_centred_on_its_walls_not_on_its_parallax(box):
     assert abs(math.degrees((found[0][2] - box[2] + math.pi / 4) % (math.pi / 2) - math.pi / 4)) < 2
 
 
-def test_a_mask_with_no_valid_depth_is_placed_by_the_floor_plane_ray():
-    truth = (0.17, -0.02, 0.4, 0.032, 0.016)
-    depth = scene([(rules.BRICK_HEIGHT_M, truth)])
-    rows, cols = np.nonzero(depth != 800)
-    pixels = np.stack([rows, cols], axis=-1)
-    xy = rules.mask_xy(pixels, np.zeros(len(pixels)), K, ROT, POS, rules.BRICK_HEIGHT_M)
-    det = rules.part_detection(xy, np.full(len(xy), np.nan), 0.0)
-    assert det["centre"][:2] == pytest.approx(truth[:2], abs=0.002)
-    assert det["centre"][2] == pytest.approx(rules.BRICK_HEIGHT_M / 2)
-    # with valid depth the same pixels deproject directly
-    seen = rules.mask_xy(pixels, depth[rows, cols], K, ROT, POS, 0.0)
-    assert seen.mean(axis=0) == pytest.approx(truth[:2], abs=0.002)
-
-
 WRIST_CAM = Pinhole(640, 480, 304.0, 304.0, 320.0, 240.0)
 WRIST_K = WRIST_CAM.matrix().ravel().tolist()
+PHONE_CAM = Pinhole(1920, 1440, 1397.0, 1397.0, 960.0, 720.0)
 BRICK = (0.0318, 0.0158, 0.0096)
 
 
@@ -258,8 +251,8 @@ def wrist_view(at, height=0.15, tilt=0.35, turn=0.0):
     return np.column_stack([right, np.cross(ahead, right), ahead]), pos
 
 
-def outline(rot, pos, part, size=BRICK, foot=0.0):
-    """The (n, 2) (row, col) pixels in which ``WRIST_CAM`` sees the box ``part`` (cx, cy, yaw)."""
+def outline(rot, pos, part, size=BRICK, foot=0.0, cam=WRIST_CAM):
+    """The (n, 2) (row, col) pixels in which ``cam`` sees the box ``part`` (cx, cy, yaw)."""
     cx, cy, yaw = part
     c, s = math.cos(yaw), math.sin(yaw)
     corners = [
@@ -268,12 +261,55 @@ def outline(rot, pos, part, size=BRICK, foot=0.0):
         for b in (-size[1] / 2, size[1] / 2)
         for z in (foot, foot + size[2])
     ]
-    hull = rules._hull(rules.project(np.array(corners), WRIST_K, rot, pos))
-    v, u = np.mgrid[0 : WRIST_CAM.height, 0 : WRIST_CAM.width] + 0.5
+    hull = rules._hull(rules.project(np.array(corners), cam.matrix().ravel(), rot, pos))
+    v, u = np.mgrid[0 : cam.height, 0 : cam.width] + 0.5
     inside = np.ones(u.shape, bool)
     for a, b in zip(hull, np.roll(hull, -1, axis=0), strict=True):
         inside &= (b[0] - a[0]) * (v - a[1]) - (b[1] - a[1]) * (u - a[0]) >= 0
     return np.argwhere(inside)
+
+
+PHONE_POS = np.array([0.65, 0.0, 0.95])
+
+
+def phone_view():
+    """(rot, pos) of the phone on its tripod, looking back at the desk 0.15 m ahead of the base."""
+    ahead = np.array([0.15, 0.0, 0.0]) - PHONE_POS
+    ahead /= np.linalg.norm(ahead)
+    right = np.array([0.0, 1.0, 0.0])
+    return np.column_stack([right, np.cross(ahead, right), ahead]), PHONE_POS
+
+
+@pytest.mark.parametrize("yaw", [-1.2, -0.4, 0.0, 0.8, 1.5])
+def test_a_part_seen_from_the_side_keeps_its_size_and_place(yaw):
+    """The phone sees the brick's near sides too: 5 mm of them at its 28 degrees off vertical."""
+    rot, pos = phone_view()
+    pixels = outline(rot, pos, (0.20, 0.03, yaw), cam=PHONE_CAM)
+    d = rules.part_detection(
+        pixels, np.full(len(pixels), 0.0096), PHONE_CAM.matrix().ravel(), rot, pos, 0.0
+    )
+    assert d["size"][:2] == pytest.approx(BRICK[:2], abs=0.002)
+    assert d["centre"][:2] == pytest.approx([0.20, 0.03], abs=0.001)
+    assert d["cls"] == "wide"
+
+
+@pytest.mark.parametrize("yaw", [0.0, math.pi / 2])
+def test_a_square_slope_is_a_slope_whichever_way_it_goes_down(yaw):
+    truth = (0.2, 0.0, 0.0, 0.016, 0.016)
+    pixels = mask_of(truth)
+    xy = rules._plane_xy(pixels[:, 1] + 0.5, pixels[:, 0] + 0.5, K, ROT, POS, 0.0096)
+    down = (xy[:, 0] - 0.2) * math.cos(yaw) + xy[:, 1] * math.sin(yaw)
+    d = rules.part_detection(pixels, 0.0048 + 0.6 * down, K, ROT, POS, 0.0)
+    assert d["cls"] == "slope"
+
+
+def test_the_bare_desk_gives_the_depths_height_error():
+    world = rules.deproject(scene([(0.05, (0.3, 0.0, 0.0, 0.04, 0.04))], 800), K, ROT, POS)
+    strip = (0.25, 0.35, -0.1, 0.1)
+    assert rules.desk_error(world, 0.0, strip) == pytest.approx(0.0, abs=1e-6)
+    assert rules.desk_error(world + [0, 0, 0.004], 0.0, strip) == pytest.approx(0.004, abs=1e-6)
+    assert rules.desk_error(world + [0, 0, 0.03], 0.0, strip) == 0.0  # not the desk
+    assert rules.desk_error(world * np.nan, 0.0, strip) == 0.0
 
 
 def test_the_wrist_reach_is_the_loops_association_radius():
@@ -397,8 +433,8 @@ def test_rendered_parts_are_detected_within_the_nominal_knobs():
         blobs = rules.blobs_above(masked, 0.0, (-1, 1, -1, 1), min_cells=20)
         assert blobs, part.name
         cells = max(blobs, key=len)
-        xy, heights = masked[cells[:, 0], cells[:, 1], :2], masked[cells[:, 0], cells[:, 1], 2]
-        det = rules.part_detection(xy, heights, 0.0)
+        heights = masked[cells[:, 0], cells[:, 1], 2]
+        det = rules.part_detection(cells, heights, K, ROT, POS, 0.0)
         pos = env.scene[f"brick_{b}"].data.root_pos_w[0].numpy()
         truth = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
         assert math.dist(det["centre"][:2], pos[:2]) < 0.003, part.name

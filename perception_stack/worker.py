@@ -47,6 +47,9 @@ CROP_MARGIN_PX = 20
 WRIST_CROP_MARGIN_M = 0.020  # INITIAL: the wrist read measures it
 """What a wrist look's crop shows around the part, m. The model sees a small image scaled up, so a
 tight crop gives the outline more of its pixels."""
+DESK_STRIP_M = (0.03, 0.13)  # INITIAL: plan task 9 (the empty read) measures it
+"""The bare desk that levels the depth: from here to there ahead of the tray's far edge, over the
+tray's width. The tray, the iPad and the boxes stay out of it."""
 BOX_BANDS = ((0.05, 0.21, 0.18, 0.22), (0.05, 0.21, -0.22, -0.18))
 """(x_min, x_max, y_min, y_max) of the two box side bands (MS5 design section 4.1)."""
 WORKER_ID = "perception-worker-1"
@@ -180,11 +183,12 @@ class Worker:
         cx, cy = rig["tray_centre"]
         hx, hy = rig["tray_interior"][0] / 2, rig["tray_interior"][1] / 2
         region = (cx - hx, cx + hx, cy - hy, cy + hy)
+        near, far = (cx + hx + d for d in DESK_STRIP_M)
+        world[..., 2] -= rules.desk_error(world, rig["desk_z"], (near, far, *region[2:]))
         blobs = rules.blobs_above(world, floor_z, region)
         if not blobs:
             return {"type": "parts", "detections": []}, {}
         prompts = [rules.grid_prompts(world[b[:, 0], b[:, 1]].astype(np.float64)) for b in blobs]
-        owner = np.repeat(np.arange(len(blobs)), [len(p) for p in prompts])
         points = rules.project(np.concatenate(prompts), k, rot, pos)
         corners = np.array(
             [(x, y, z) for x in region[:2] for y in region[2:] for z in (floor_z, floor_z + 0.03)]
@@ -209,10 +213,7 @@ class Worker:
         for i in rules.distinct_masks(masks, scores):
             pixels, drows, dcols = cells[i]
             heights = world[drows, dcols, 2] - floor_z
-            blob = blobs[owner[i]]
-            top = float(np.percentile(world[blob[:, 0], blob[:, 1], 2] - floor_z, 90))
-            xy = rules.mask_xy(pixels, depth[drows, dcols], k, rot, pos, floor_z + top)
-            det = rules.part_detection(xy, heights, floor_z)
+            det = rules.part_detection(pixels, heights, k, rot, pos, floor_z)
             if det["size"][0] <= longest[0] and det["size"][1] <= longest[1]:
                 detections.append(det)
         detections.sort(key=lambda d: -d["score"])
