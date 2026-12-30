@@ -68,6 +68,13 @@ class RigConfig:
     (``scripts/real_wrist_intrinsics.py``). None: the frames are not undistorted."""
     wrist_rot: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)  # INITIAL: A2 hand-eye
     """The real wrist camera's axes in the simulated mount's frame (``robots.frames``)."""
+    wrist_pos: tuple[float, float, float] | None = None
+    """m: the real wrist camera's position in ``link_007``, of the same hand-eye fit. The first arm's
+    is in ``docs/ms5-production-desk.md``, 5.6. None is the simulated mount's, about 70 mm away."""
+    wrist_latency_s: float = 0.0
+    """s: how long after its exposure a wrist frame arrives, 0.027 for the first arm's camera
+    (``docs/ms5-production-desk.md``, 6.6). ``RealEnv`` takes the arm's pose of the exposure for the
+    frame: at 0.1 m/s, 0.027 s are 3 mm."""
     wrist_device: str = "/dev/video0"  # INITIAL: A2 confirms the UVC device
     can_interface: str = "can0"
     rt: tuple[int, int] | None = (80, 5)

@@ -26,9 +26,10 @@ Every policy so far learned over a desk level with the arm's base, so the loop s
 wrong value costs parts, and one that is too deep presses on the desk.
 
 The loop asks the worker for the calls ``parts``, ``boxes``, ``wrist`` and ``lift``, and finds the
-gripper tag (``marker``) itself with the rig's ``tag_id`` and ``tag_offset``. ``--without`` names the
-ones to run without (``CALL_SWITCHES``). Before it connects the arm, the client refuses a worker or a
-rig that lacks one of the others.
+gripper tag (``marker``) itself with the rig's ``tag_id`` and ``tag_offset``. ``wrist`` needs the
+wrist camera's calibration in the rig. ``--without`` names the ones to run without
+(``CALL_SWITCHES``). Before it connects the arm, the client refuses a worker or a rig that lacks one
+of the others.
 
     source /opt/ros/jazzy/setup.zsh
     uv run python scripts/real_eval_heap.py --rig ~/data/maker-arm-ms5/rig.json --model MODEL \\
@@ -406,6 +407,18 @@ def check_tag(config, without) -> None:
         raise EvalFailure("tag", "no OpenCV here: uv sync --group real, or --without marker")
 
 
+def check_wrist(config, without) -> None:
+    """Refuse a rig that does not say where the wrist camera sits on the gripper, unless the loop
+    runs without the wrist look: from the simulator's mount a look is centimetres off."""
+    lacks = [k for k in ("wrist_k", "wrist_pos") if getattr(config, k) is None]
+    if "wrist" not in without and lacks:
+        raise EvalFailure(
+            "wrist",
+            f"{' and '.join(lacks)} not in the rig JSON: calibrate the wrist camera. --without wrist "
+            "runs without its look",
+        )
+
+
 def build_world(args, world: dict) -> None:
     """Fill ``world`` step by step, so that a failure halfway still finds the arm to hold."""
     import policy_client
@@ -425,6 +438,7 @@ def build_world(args, world: dict) -> None:
     check_desk(config)
     check_jaw(args, config)
     check_tag(config, args.without)
+    check_wrist(config, args.without)
     dynamics = load_model(args)
     if served.rig_view:
         view = camera_model.rig_view()

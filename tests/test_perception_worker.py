@@ -136,12 +136,68 @@ def test_hello_and_shutdown_answer_and_an_unsupported_call_replies_an_error():
     w = worker.Worker(FakeSegmenter(), RIG)
     reply, _ = w.handle({"type": "hello", "protocol": proto.PROTOCOL_VERSION}, {})
     assert reply["type"] == "hello_ack" and reply["worker_id"]
-    assert reply["serves"] == ["parts", "boxes"]
+    assert reply["serves"] == ["parts", "boxes", "wrist"]
     assert w.handle({"type": "shutdown"}, {})[0]["type"] == "shutdown_ack"
     for kind in ("parts", "boxes", "wrist", "lift"):
         reply, _ = w.handle({"type": kind}, {})  # an empty request: a served call fails on it
         assert reply["type"] == "error"
         assert (reply["error"] == "unsupported") == (kind not in worker.SERVES)
+
+
+WRIST_CAM = Pinhole(640, 480, 304.0, 304.0, 320.0, 240.0)
+WRIST_POS = np.array([0.20, 0.03, 0.15])
+
+
+def wrist_call(bricks, prior, size=(0.0318, 0.0158, 0.0096), pos=WRIST_POS):
+    """A ``wrist`` call on a drawn frame from a camera that looks straight down: each brick's top
+    in its own grey, without the side faces, which hardly show near the frame's middle."""
+    rgb = np.full((480, 640, 3), LEVELS[0], np.uint8)
+    quat = cameras.OVERHEAD_CAM_ROT
+    rot = quat_matrix(quat)
+    v, u = np.mgrid[0:480, 0:640] + 0.5
+    xy = worker.rules._plane_xy(u, v, WRIST_CAM.matrix().ravel(), rot, pos, size[2])
+    for level, (cx, cy, yaw) in zip(LEVELS[1:], bricks):
+        c, s = math.cos(yaw), math.sin(yaw)
+        dx, dy = xy[..., 0] - cx, xy[..., 1] - cy
+        on = (np.abs(dx * c + dy * s) <= size[0] / 2) & (np.abs(dy * c - dx * s) <= size[1] / 2)
+        rgb[on] = level
+    header = {
+        "type": "wrist",
+        "camera": camera_block(WRIST_CAM, pos, quat),
+        "prior": list(prior),
+        "size": list(size),
+    }
+    seg = LabelSegmenter()
+    reply, _ = worker.Worker(seg, RIG).handle(header, {"wrist_rgb": rgb})
+    assert reply["type"] == "wrist", reply
+    return reply["look"], seg
+
+
+def test_wrist_finds_the_target_again_beside_another_part():
+    target, beside = (0.200, 0.030, 0.3), (0.188, 0.051, 0.3)
+    for prior in ((0.200, 0.030), (0.205, 0.027), (0.197, 0.037)):
+        look, seg = wrist_call([target, beside], (*prior, 0.0048))
+        assert math.dist(look[:2], target[:2]) < 0.0015 and look[2] == pytest.approx(0.3, abs=0.05)
+        assert len(seg.labels) == 5
+
+
+def test_wrist_returns_null_where_the_target_is_not():
+    prior = (0.200, 0.030, 0.0048)
+    assert wrist_call([], prior)[0] is None  # every prompt returns the desk
+    assert wrist_call([(0.200, 0.055, 0.0)], prior)[0] is None  # another part
+    behind = np.array([0.2, 0.03, 0.002])  # the camera under the part's top
+    assert wrist_call([(0.2, 0.03, 0.0)], prior, pos=behind)[0] is None
+    look, seg = wrist_call([(0.2, 0.03, 0.0)], (0.6, 0.03, 0.0048))
+    assert look is None and seg.labels == []  # the prior is out of the frame
+
+
+def test_wrist_ignores_a_part_that_the_frame_cuts():
+    pos, plate = np.array([0.2, 0.03, 0.15]), (0.0318, 0.0158, 0.0010)  # flat: no side face to draw
+    edge = 0.03 + (320 / 304) * (0.15 - 0.0010)  # y of the frame's edge
+    inside, cut = (0.2, edge - 0.010, 0.0), (0.2, edge - 0.006, 0.0)
+    look, _ = wrist_call([inside], (*inside[:2], 0.0005), plate, pos)
+    assert math.dist(look[:2], inside[:2]) < 0.001
+    assert wrist_call([cut], (*cut[:2], 0.0005), plate, pos)[0] is None
 
 
 def test_the_worker_module_imports_no_torch_at_top_level():

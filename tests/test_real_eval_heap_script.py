@@ -293,6 +293,24 @@ def test_a_rig_without_the_gripper_tag_is_refused_unless_the_loop_runs_without_i
     assert err.value.reason == "tag" and "OpenCV" in err.value.detail
 
 
+def test_a_rig_without_the_wrist_cameras_calibration_is_refused_unless_the_loop_runs_without_it():
+    check, k, pos = (
+        real_eval_heap.check_wrist,
+        (300.0, 0, 320.0, 0, 300.0, 240.0, 0, 0, 1),
+        (0, 0, 0),
+    )
+    check(RigConfig(), ["wrist"])
+    check(RigConfig(wrist_k=k, wrist_pos=pos), [])
+    for config, lacks in (
+        (RigConfig(), "wrist_k and wrist_pos"),
+        (RigConfig(wrist_k=k), "wrist_pos"),
+        (RigConfig(wrist_pos=pos), "wrist_k"),
+    ):
+        with pytest.raises(EvalFailure) as err:
+            check(config, ["marker", "lift"])
+        assert err.value.reason == "wrist" and err.value.detail.startswith(f"{lacks} not")
+
+
 def test_the_payload_says_how_far_the_gripper_tag_read_from_the_arm():
     env, _, _ = make_env()
     assert real_eval_heap.marker_block(env) is None

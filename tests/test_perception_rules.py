@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from helpers import ROOT, load_script
-from maker_arm_lab.core import cameras, parts
+from maker_arm_lab.core import cameras, parts, perception
 from maker_arm_lab.core.layout import sample_run_draw
 from maker_arm_lab.core.quat import quat_mul
 from maker_arm_lab.mj.env import MjLegoSortEnv
@@ -241,6 +241,84 @@ def test_a_mask_with_no_valid_depth_is_placed_by_the_floor_plane_ray():
     # with valid depth the same pixels deproject directly
     seen = rules.mask_xy(pixels, depth[rows, cols], K, ROT, POS, 0.0)
     assert seen.mean(axis=0) == pytest.approx(truth[:2], abs=0.002)
+
+
+WRIST_CAM = Pinhole(640, 480, 304.0, 304.0, 320.0, 240.0)
+WRIST_K = WRIST_CAM.matrix().ravel().tolist()
+BRICK = (0.0318, 0.0158, 0.0096)
+
+
+def wrist_view(at, height=0.15, tilt=0.35, turn=0.0):
+    """(rot, pos) of a camera ``height`` over the desk that looks at the desk point ``at``, ``tilt``
+    off straight down, from the side ``turn`` of it."""
+    c, s = math.cos(tilt), math.sin(tilt)
+    ahead = np.array([-s * math.cos(turn), -s * math.sin(turn), -c])
+    right = np.array([-math.sin(turn), math.cos(turn), 0.0])
+    pos = np.array([*at, 0.0]) - ahead * (height / c)
+    return np.column_stack([right, np.cross(ahead, right), ahead]), pos
+
+
+def outline(rot, pos, part, size=BRICK, foot=0.0):
+    """The (n, 2) (row, col) pixels in which ``WRIST_CAM`` sees the box ``part`` (cx, cy, yaw)."""
+    cx, cy, yaw = part
+    c, s = math.cos(yaw), math.sin(yaw)
+    corners = [
+        (cx + c * a - s * b, cy + s * a + c * b, z)
+        for a in (-size[0] / 2, size[0] / 2)
+        for b in (-size[1] / 2, size[1] / 2)
+        for z in (foot, foot + size[2])
+    ]
+    hull = rules._hull(rules.project(np.array(corners), WRIST_K, rot, pos))
+    v, u = np.mgrid[0 : WRIST_CAM.height, 0 : WRIST_CAM.width] + 0.5
+    inside = np.ones(u.shape, bool)
+    for a, b in zip(hull, np.roll(hull, -1, axis=0), strict=True):
+        inside &= (b[0] - a[0]) * (v - a[1]) - (b[1] - a[1]) * (u - a[0]) >= 0
+    return np.argwhere(inside)
+
+
+def test_the_wrist_reach_is_the_loops_association_radius():
+    assert rules.WRIST_REACH_M == perception.ASSOCIATION_RADIUS_M
+
+
+@pytest.mark.parametrize("tilt", [0.1, 0.35, 0.6])
+def test_a_wrist_look_reads_the_part_under_its_side_faces(tilt):
+    """The mask holds the side faces that the camera sees, and the look is the part's own centre."""
+    for turn in (0.0, 0.8, 2.1, 4.0):
+        for foot in (0.0, -0.044):
+            part = (0.203, 0.028, 0.5)
+            rot, pos = wrist_view(part[:2], tilt=tilt, turn=turn)
+            pos = pos + [0.0, 0.0, foot]
+            prior = [0.199, 0.031, foot + BRICK[2] / 2]
+            mask = outline(rot, pos, part, foot=foot)
+            look = rules.wrist_look([mask], WRIST_K, rot, pos, prior, BRICK)
+            assert look is not None
+            assert math.dist(look[:2], part[:2]) < 0.0010
+            assert abs(math.remainder(look[2] - part[2], math.pi)) < math.radians(4.0)
+
+
+def test_a_wrist_look_takes_the_nearest_mask_of_the_parts_size():
+    part, beside = (0.200, 0.030, 0.0), (0.200, 0.050, 0.0)
+    rot, pos = wrist_view(part[:2])
+    prior = [0.203, 0.034, BRICK[2] / 2]
+    near, far = outline(rot, pos, part), outline(rot, pos, beside)
+    none = np.zeros((0, 2), int)
+    pair = np.unique(np.concatenate([near, far]), axis=0)  # two parts in one mask
+    half = near[near[:, 1] < np.median(near[:, 1])]  # a part that something hides
+
+    def look(*masks):
+        return rules.wrist_look(masks, WRIST_K, rot, pos, prior, BRICK)
+
+    assert math.dist(look(far, near, none)[:2], part[:2]) < 0.001
+    assert look(pair) is None and look(half) is None and look(none) is None and look() is None
+    prior[1] -= 0.020  # both parts are out of reach
+    assert look(far, near) is None
+
+
+def test_the_wrist_prompts_stand_on_the_parts_top():
+    points = rules.wrist_prompts([0.2, 0.03, -0.0392], BRICK)
+    assert points[0] == pytest.approx([0.2, 0.03, -0.0344]) and len(points) == 5
+    off = np.linalg.norm(points[1:] - points[0], axis=1)
+    assert off == pytest.approx([rules.WRIST_PROMPT_M] * 4)
 
 
 def test_the_rules_import_only_numpy_and_the_stdlib():
