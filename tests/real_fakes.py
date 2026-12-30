@@ -83,7 +83,7 @@ class FakeWorker:
         if kind == "parts":
             return {"type": "parts", "detections": self.detections}
         if kind == "wrist":
-            look = [*header["prior"], 0.0] if self.wrist == "prior" else self.wrist
+            look = [*header["prior"][:2], 0.0] if self.wrist == "prior" else self.wrist
             return {"type": "wrist", "look": look}
         if kind == "lift":
             return {"type": "lift", "cls": self.lift_cls}

@@ -14,7 +14,7 @@ here those reads take the rig's frames, not the simulator's truth:
   process, and keeps the running mean of look minus FK point, as ``perception.MarkerBias`` does.
   It compares the tag's centre, in x and y only, and only while the arm stands still.
 - ``wrist_look`` returns the frozen marker point, the selection's perceived centre, as the
-  look's prior; ``RealWrist.look`` finds the target near it in the wrist frame.
+  look's prior; ``RealWrist.look`` finds the part of the target's size near it in the wrist frame.
 - ``lift_class`` classifies the part between the jaws in the wrist frame observed at the
   step; the perceiver's ``classify`` returns that class as it is. ``RealClassViews.view``
   classifies the newest wrist frame for the third view (``env.wrist_frame(latest=True)``,
@@ -143,6 +143,9 @@ class RealPerceiver:
         self.views = None  # the loop sets ``class_views``' model here
         self._box_poses: tuple[tuple[float, float, float], ...] = ()
         self.last_look: OverheadLook | None = None
+        self.sizes: list[tuple[float, float, float]] = []
+        """The size in each slot of the last perceive call. The loop perceives only to select, so
+        through a cycle these are the ones its target was selected from."""
 
     @property
     def box_poses(self) -> tuple[tuple[float, float, float], ...]:
@@ -187,6 +190,7 @@ class RealPerceiver:
                     sim_index=slot,
                 )
             )
+        self.sizes = [d.size for d in detections]
         return PerceivedState(detections, self._box_poses)
 
     def classify(self, true_cls: str, part: int | None = None) -> str:
@@ -262,14 +266,26 @@ class RealMarker:
 
 
 class RealWrist:
-    """``perception.WristCamera``'s surface: the target near the prior in the wrist frame."""
+    """``perception.WristCamera``'s surface: the target near the prior in the wrist frame.
+
+    The look takes out the overhead camera's error, and most of an error of the arm's own angles: the
+    camera sees the part from the tool, and the jaws close by the same FK a few centimetres lower.
+    With the first arm's joint zeros 20 % wrong, 1.4 mm of 8.5 mm remain (rms, a calculation over 40
+    poses). It needs the camera's place on the gripper (``rig.wrist_pos`` and ``wrist_rot``) and the
+    frame's own time (``rig.wrist_latency_s``)."""
 
     def __init__(self, backend: RealPerception):
         self.backend = backend
 
     def look(self, xy, yaw: float, hidden: bool):
-        env = self.backend.env
-        header = {"camera": env.wrist_camera_header(), "prior": [float(xy[0]), float(xy[1])]}
+        """``xy`` is the prior's, and the backend has its z and the target's size
+        (``RealPerception.wrist_look``, which the loop calls right before)."""
+        env, (z, size) = self.backend.env, self.backend.wrist_target
+        header = {
+            "camera": env.wrist_camera_header(),
+            "prior": [float(xy[0]), float(xy[1]), z],
+            "size": list(size),
+        }
         reply, _ = self.backend.request("wrist", header, {"wrist_rgb": env.wrist_frame()})
         look = reply.get("look")
         if look is None:
@@ -303,6 +319,9 @@ class RealPerception:
         self.read_lift = read_lift
         self.last_marker: RealMarker | None = None
         """The episode's marker, for the payload."""
+        self.last_perceiver: RealPerceiver | None = None
+        self.wrist_target: tuple[float, tuple[float, float, float]] = (math.nan, (math.nan,) * 3)
+        """The z (in the arm's base frame) and the size of the wrist look's target."""
 
     def over_desk(self, point) -> tuple[float, float, float]:
         """A point of the arm's base frame with its z counted from the desk."""
@@ -310,7 +329,8 @@ class RealPerception:
         return x, y, z + self.env.base_z
 
     def perceiver(self, run_seed: int, i: int, scales: dict, class_names=()) -> RealPerceiver:
-        return RealPerceiver(self)
+        self.last_perceiver = RealPerceiver(self)
+        return self.last_perceiver
 
     def marker(self, perceiver, run_seed: int, i: int) -> RealMarker:
         self.last_marker = RealMarker(self, perceiver)
@@ -329,8 +349,10 @@ class RealPerception:
         return OverheadLook(frame.header, frame.arrays, tuple(rig.pick_point(i).tolist()))
 
     def wrist_look(self, env, rig, i: int, b: int):
-        """The prior of the look: the frozen marker point, not a truth read."""
-        x, y, _ = env.marker_points[i].tolist()
+        """The prior of the look: the frozen marker point, not a truth read. ``b`` is the target's
+        slot, whose size the worker looks for."""
+        x, y, z = env.marker_points[i].tolist()
+        self.wrist_target = (z - env.base_z, self.last_perceiver.sizes[b])
         return x, y, math.nan, False
 
     def lift_class(self, env, i: int):

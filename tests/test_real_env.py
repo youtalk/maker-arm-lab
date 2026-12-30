@@ -2,6 +2,7 @@
 
 import dataclasses
 import math
+import time
 
 import numpy as np
 import pytest
@@ -192,6 +193,40 @@ def test_the_wrist_camera_sits_on_its_mount():
     distance = np.linalg.norm(np.array(header["pose"]["pos"]) - tool)
     assert distance == pytest.approx(math.hypot(0.030, 0.169639 - 0.118), abs=1e-3)
     assert header["size"] == [224, 224]
+
+
+def test_the_rig_places_the_wrist_camera_on_the_gripper():
+    nominal, _, _ = make_env()
+    env, _, _ = make_env(rig=RigConfig(wrist_pos=(0.086, 0.003, -0.074)))
+    was, now = (e.wrist_camera_header()["pose"] for e in (nominal, env))
+    moved = np.subtract((0.086, 0.003, -0.074), (0.030, 0.0, -0.118))
+    assert math.dist(was["pos"], now["pos"]) == pytest.approx(np.linalg.norm(moved), abs=1e-6)
+    assert now["quat"] == was["quat"]
+
+
+def test_the_wrist_camera_stands_where_it_took_the_frame(monkeypatch):
+    """The arm moves between two steps: the pose of a frame that is ``age`` old and took
+    ``wrist_latency_s`` to arrive lies between the poses of the steps around that moment."""
+    now = [10**12]
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now[0])
+    env, _, _ = make_env(rig=RigConfig(wrist_latency_s=0.040))
+    first = env.wrist_camera_header()["pose"]
+    turn = _action()
+    turn[0, 0] += 0.2
+    now[0] += 100_000_000
+    env.step(turn)  # the fake arm is there at once, and a frame arrives now
+    late = env.wrist_camera_header()["pose"]
+    env.rig = RigConfig()
+    last = env.wrist_camera_header()["pose"]
+    base = np.array(first["pos"])
+    turned = math.atan2(last["pos"][1], last["pos"][0]) - math.atan2(base[1], base[0])
+    part = math.atan2(late["pos"][1], late["pos"][0]) - math.atan2(base[1], base[0])
+    assert abs(turned) == pytest.approx(0.2, abs=1e-3)
+    assert part / turned == pytest.approx(0.6, abs=0.01)
+    rot = camera_model.quat_matrix(late["quat"])
+    assert rot @ rot.T == pytest.approx(np.eye(3), abs=1e-9)
+    env.rig = RigConfig(wrist_latency_s=5.0)  # older than every kept step: the oldest one
+    assert env.wrist_camera_header()["pose"]["pos"] == pytest.approx(first["pos"])
 
 
 def _images(env):

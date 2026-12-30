@@ -424,6 +424,46 @@ Three more readings of the two runs:
 So the mask and the rule are good to about 0.5 mm on single bricks, and the camera's pose from
 the joints adds the rest. The play of the base is the largest part of that rest.
 
+### 6.6 The look in the perception worker
+
+The perception worker takes the look for the heap client (`perception_stack/rules.py`,
+`wrist_look`). It uses the rule of section 6.2. It differs from the pilot in two points:
+
+- It starts from the overhead camera's read of the part, which is some mm off. The pilot had one
+  point on each brick.
+- It accepts a mask only if both sides are within 4 mm of the size that the overhead camera read, and
+  the center is within 15 mm of the place. Otherwise there is no look.
+
+A read on 2026-12-29 ran this call on the recorded frames of both pilot runs, with the limits of
+section 6.4 written down before. The start of each read had an error of 4 mm per axis and the size an
+error of 1 mm per side (one standard deviation).
+
+| Run | Reads | Path | Misses | Spread, mm | Bias, mm | Worst, mm | Heading spread, degrees |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `wl1a` | 288 | frame | 0.014 | 0.63 | 0.33 | 6.88 | 1.8 |
+| `wl1a` | 288 | chain | 0.024 | 0.82 | 0.46 | 6.79 | 1.7 |
+| `wl1b` | 384 | frame | 0.031 | 0.71 | 0.46 | 9.58 | 2.5 |
+| `wl1b` | 384 | chain | 0.036 | 0.95 | 0.54 | 11.05 | 2.7 |
+
+All rows are inside the limits. More results of the same read:
+
+- The size check causes 32 of the 37 misses. It does not stop every bad mask: two of the 656 finds on
+  the frame path are 7 and 10 mm off, each a part of a brick with the gap beside it.
+- A check for false finds did not pass as written. It took 100 places over 25 mm from the four
+  bricks, and four gave a find. All four are real bricks beside the iPad, which the layout does not
+  list. A second check, set after this result, took 200 places on the glass only. It gave one find, a
+  black patch of a tag.
+- The ten bricks of the rest look (section 6.2) lie at 0.17 to 0.21 m, about the range of a look in
+  the heap. They gave one miss in 100 reads.
+- A call takes 14.5 ms (median, 48 ms at most) on the desktop GPU.
+
+A frame of this camera arrives 27 ms after its exposure (median over 142 moves of six runs, 10 to 35
+ms from the 5th to the 95th percentile), counted when OpenCV returns it. The rig key
+`wrist_latency_s` takes that value, because the arm moves while the client takes a look.
+
+This read does not cover a look with the gripper over a heap, other parts than the 2x4 brick, or
+parts that lie on other parts.
+
 ## 7. The wrist camera's USB link
 
 The camera failed in two ways.

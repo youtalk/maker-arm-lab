@@ -259,13 +259,17 @@ def test_the_workers_heights_are_lifted_from_the_arms_base_to_the_desk(rig_parts
 
 
 def test_the_wrist_look_is_found_near_the_frozen_marker(rig_parts):
-    worker, env, backend = rig_parts(wrist=[0.203, 0.031, 0.4])
-    env.marker_points[0] = torch.tensor([0.2, 0.03, 0.0057])
-    x, y, yaw, covered = backend.wrist_look(env, _Rig(), 0, 2)
+    found = [det(0.1, 0.0), {**det(0.2, 0.03), "size": [0.024, 0.008, 0.0096]}]
+    worker, env, backend = rig_parts(wrist=[0.203, 0.031, 0.4], detections=found)
+    env.base_z = 0.044
+    backend.perceiver(1, 0, {}).perceive(backend.overhead(env, _Rig(), 0))
+    env.marker_points[0] = torch.tensor([0.2, 0.03, 0.0057])  # from the desk
+    x, y, yaw, covered = backend.wrist_look(env, _Rig(), 0, 1)
     assert (x, y) == pytest.approx((0.2, 0.03)) and covered is False and math.isnan(yaw)
     assert backend.wrist(1, 0, {}).look((x, y), yaw, covered) == pytest.approx((0.203, 0.031, 0.4))
     kind, header, arrays = worker.requests[-1]
-    assert kind == "wrist" and header["prior"] == pytest.approx([0.2, 0.03])
+    assert kind == "wrist" and header["prior"] == pytest.approx([0.2, 0.03, 0.0057 - 0.044])
+    assert header["size"] == [0.024, 0.008, 0.0096]  # the target's slot
     assert arrays["wrist_rgb"].shape == (224, 224, 3)
 
 

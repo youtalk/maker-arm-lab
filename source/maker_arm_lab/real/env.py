@@ -130,6 +130,9 @@ TAG_STILL_S = 0.5
 frame's age cap plus 0.2 s for the way from the phone, which the age does not count."""
 TAG_STILL_M = 0.002
 """m: how far the FK tag centre may have moved in that time."""
+TOOL_TRACK_S = 1.0
+"""How long the tool's poses are kept for ``wrist_camera_header``: a frame may be as old as the age
+cap and its way from the camera, and the last step may be older than its period."""
 SLOT_PART = Part("rig_slot", "brick", 0, 0, (0.008, 0.008, 0.008), False, 0.0)
 """What every slot names: a rig knows no catalog part per slot. Only the blind metrics and the
 payload read it."""
@@ -318,6 +321,7 @@ class RealEnv:
         self._targets: deque = deque(maxlen=3)
         self._gc_in_wrist = _grasp_center_in_wrist()
         self._tag_track: deque = deque()  # (s, the FK tag centre) over the last ``TAG_STILL_S``
+        self._tool_track: deque = deque()  # (monotonic ns, FK pos, FK rot), ``TOOL_TRACK_S``
         self._wait_for_frames(clock, sleep)
         self._refresh(self.arm.read())
         self.pacer = pacing.Pacer(self.period, clock, sleep)
@@ -410,6 +414,7 @@ class RealEnv:
         pos, rot = self.ik.fk(torch.from_numpy(q))
         self._tool = (pos.numpy(), rot.numpy())
         self._track_tag()
+        self._track_tool()
         data.body_pos_w[0, 0] = pos.float()
         data.body_quat_w[0, 0] = torch.tensor(camera_model.matrix_quat(rot.numpy()))
         pick = pick_point(self.ik, q)
@@ -515,6 +520,23 @@ class RealEnv:
         while now - self._tag_track[0][0] > TAG_STILL_S:
             self._tag_track.popleft()
 
+    def _track_tool(self) -> None:
+        """Keep the tool pose of this step, on the clock of the frames' arrival."""
+        now = time.monotonic_ns()
+        self._tool_track.append((now, *self._tool))
+        while now - self._tool_track[0][0] > TOOL_TRACK_S * 1e9:
+            self._tool_track.popleft()
+
+    def _tool_at(self, t_ns: float) -> tuple[np.ndarray, np.ndarray]:
+        """The tool pose at ``t_ns``, between the two steps around it; the nearest one outside."""
+        track = self._tool_track
+        after = next((j for j, step in enumerate(track) if step[0] >= t_ns), len(track) - 1)
+        t1, pos1, rot1 = track[after]
+        t0, pos0, rot0 = track[max(after - 1, 0)]
+        w = min(max((t_ns - t0) / (t1 - t0), 0.0), 1.0) if t1 > t0 else 1.0
+        u, _, vt = np.linalg.svd((1.0 - w) * rot0 + w * rot1)  # the rotation nearest the mean
+        return (1.0 - w) * pos0 + w * pos1, u @ vt
+
     # -- what the perception backend reads -------------------------------------------------
 
     def gripper_tag(self) -> np.ndarray | None:
@@ -541,11 +563,15 @@ class RealEnv:
         return self._wrist_latest.raw
 
     def wrist_camera_header(self) -> dict:
-        """The wrist camera now, in the arm's base frame: FK to ``grasp_center``, back to
-        ``link_007``, then the mount (``robots.frames``) and the rig's hand-eye rotation."""
-        pos, rot = self._tool
+        """The wrist camera of the frame observed at the last step, in the arm's base frame, at the
+        moment the frame was taken (``rig.wrist_latency_s`` before it arrived): FK to
+        ``grasp_center``, back to ``link_007``, then the mount, which is the rig's ``wrist_pos`` (the
+        simulated one of ``robots.frames`` without it) and its hand-eye rotation."""
+        taken = self._wrist_latest.arrival_mono_ns - 1e9 * self.rig.wrist_latency_s
+        pos, rot = self._tool_at(taken)
         link = pos - np.array([0.0, 0.0, self.base_z]) - rot @ self._gc_in_wrist
-        cam_pos = link + rot @ np.asarray(WRIST_CAM_POS_IN_WRIST)
+        mount = WRIST_CAM_POS_IN_WRIST if self.rig.wrist_pos is None else self.rig.wrist_pos
+        cam_pos = link + rot @ np.asarray(mount)
         cam_rot = (
             rot
             @ camera_model.quat_matrix(WRIST_CAM_ROT_IN_WRIST)

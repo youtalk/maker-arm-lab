@@ -40,6 +40,17 @@ PART_MAX_FOOTPRINT_M = (0.0958, 0.0318)
 MASK_FOOTPRINT_MARGIN_M = 0.010  # INITIAL: plan task 9 (the cluster read) measures it
 MASK_IOU_MAX = 0.5  # INITIAL: plan task 9 (the cluster read) measures it
 """Two masks overlapping by more than this IoU are one part."""
+WRIST_PROMPT_M = 0.006  # INITIAL: the wrist read measures it
+"""A wrist look prompts the target's top at its prior centre and this far from it, along x and y:
+the prior is off by the overhead camera's error, and a narrow part is 8 mm wide."""
+WRIST_REACH_M = 0.015
+"""A part whose centre lies further than this from the prior is not the target. It is the radius in
+which the loop takes two detections for one part (``core.perception.ASSOCIATION_RADIUS_M``), pinned
+by tests/test_perception_rules.py."""
+WRIST_SIZE_TOL_M = 0.004  # INITIAL: the wrist read measures it
+"""How far each footprint side may be from the overhead camera's. A mask that lost an edge, to a
+neighbour or a jaw, or took one too many moves the centre by half of what the side is off, so this
+bounds that error at 2 mm."""
 
 
 def _intrinsics(k):
@@ -253,22 +264,22 @@ def part_detection(xy: np.ndarray, heights: np.ndarray, floor_z: float) -> dict:
     }
 
 
-def _box_walls(xy_rim: np.ndarray, xy_desk: np.ndarray, nadir) -> tuple[float, ...]:
-    """(centre x, centre y, yaw, length, width) of a box's outer walls from its dark blocks,
-    each projected onto the rim plane (``xy_rim``) and onto the desk (``xy_desk``).
+def _footprint(xy_top: np.ndarray, xy_foot: np.ndarray, nadir) -> tuple[float, ...]:
+    """(centre x, centre y, yaw, length, width) of an upright box shape, a desk box or a part, from
+    its image points, each projected onto the plane of its top (``xy_top``) and onto the plane it
+    stands on (``xy_foot``).
 
-    The rim-plane fit gives the box frame. The camera also sees each outer wall that faces its
-    ``nadir`` (its xy), and on the rim plane that wall falls short of the rim towards the nadir.
-    So each edge that faces the nadir is taken from the desk projection, where the wall meets the
-    desk, and each edge that faces away from the nadir from the rim projection, where the rim is
-    the outline."""
-    cx, cy, yaw, _, _ = min_area_rect(xy_rim)
+    The fit on the top plane gives the shape's frame. The camera also sees each side that faces its
+    ``nadir`` (its xy), and on the top plane that side falls short of the top's edge towards the
+    nadir. So each edge that faces the nadir is taken from the lower plane, where the side meets it,
+    and each edge that faces away from the nadir from the top plane, where the top is the outline."""
+    cx, cy, yaw, _, _ = min_area_rect(xy_top)
     centre = np.array([cx, cy])
     axes = np.array([[math.cos(yaw), math.sin(yaw)], [-math.sin(yaw), math.cos(yaw)]])
-    rim, desk = (xy_rim - centre) @ axes.T, (xy_desk - centre) @ axes.T
+    top, foot = (xy_top - centre) @ axes.T, (xy_foot - centre) @ axes.T
     to_nadir = (np.asarray(nadir, dtype=np.float64) - centre) @ axes.T
-    hi = np.where(to_nadir > rim.max(axis=0), desk.max(axis=0), rim.max(axis=0))
-    lo = np.where(to_nadir < rim.min(axis=0), desk.min(axis=0), rim.min(axis=0))
+    hi = np.where(to_nadir > top.max(axis=0), foot.max(axis=0), top.max(axis=0))
+    lo = np.where(to_nadir < top.min(axis=0), foot.min(axis=0), top.min(axis=0))
     centre = centre + ((hi + lo) / 2) @ axes
     length, width = hi - lo
     if width > length:  # the yaw is the long side's, in (-pi/2, pi/2] as min_area_rect's
@@ -294,7 +305,7 @@ def box_detections(
     The frame is block-averaged by ``step`` for speed. Dark blocks (at most ``BOX_DARK_MAX``)
     form 4-connected components inside a side band (x_min, x_max, y_min, y_max): a block is in
     the band when its projection onto the desk or onto the rim plane, z = ``desk_z`` +
-    ``interior[2]``, is (a box's far rim projects onto the desk past the band). ``_box_walls``
+    ``interior[2]``, is (a box's far rim projects onto the desk past the band). ``_footprint``
     fits the outer walls. It is a box when its outer size is the interior plus two ``wall_m``
     walls within ``BOX_SIZE_TOL_M``. ``depth_world`` (the ``deproject`` output, optional) is only
     a check: with at least ``BOX_DEPTH_MIN_CELLS`` valid cells in the component, the highest
@@ -320,7 +331,7 @@ def box_detections(
         grid = np.concatenate([desk, flag[..., None]], axis=-1)
         for cells in blobs_above(grid, 0.0, everywhere, 0.5, min_cells=MIN_PART_CELLS):
             r, c = cells[:, 0], cells[:, 1]
-            cx, cy, yaw, length, width = _box_walls(rim[r, c], desk[r, c], pos[:2])
+            cx, cy, yaw, length, width = _footprint(rim[r, c], desk[r, c], pos[:2])
             if max(abs(length - want[0]), abs(width - want[1])) > BOX_SIZE_TOL_M:
                 continue
             if depth_world is not None:
@@ -330,3 +341,36 @@ def box_detections(
                     continue
             out.append([cx, cy, yaw])
     return out
+
+
+def wrist_prompts(prior, size) -> np.ndarray:
+    """(5, 3) world points on the top of the part that the overhead camera put at ``prior`` (its
+    centre) with ``size``: over the centre, and ``WRIST_PROMPT_M`` off it both ways along x and y."""
+    x, y, z = prior
+    top, d = z + size[2] / 2, WRIST_PROMPT_M
+    return np.array([(x + a, y + b, top) for a, b in ((0, 0), (d, 0), (-d, 0), (0, d), (0, -d))])
+
+
+def wrist_look(masks: Sequence[np.ndarray], k, rot, pos, prior, size) -> list[float] | None:
+    """[x, y, yaw] of the part at ``prior`` from ``masks``, each the (n, 2) (row, col) pixels of one
+    wrist camera mask, or None where no mask is that part.
+
+    The wrist camera has no depth, so the overhead camera's ``prior`` and ``size`` give the heights:
+    the part's top and what it stands on. A mask is the part when its footprint has the sides of
+    ``size`` within ``WRIST_SIZE_TOL_M`` and its centre is within ``WRIST_REACH_M`` of the prior. The
+    nearest one wins. The yaw is the long side's, as a detection's is."""
+    top, foot = prior[2] + size[2] / 2, prior[2] - size[2] / 2
+    best, reach = None, WRIST_REACH_M
+    for pixels in masks:
+        if not len(pixels):
+            continue
+        u, v = pixels[:, 1] + 0.5, pixels[:, 0] + 0.5
+        cx, cy, yaw, length, width = _footprint(
+            _plane_xy(u, v, k, rot, pos, top), _plane_xy(u, v, k, rot, pos, foot), pos[:2]
+        )
+        if max(abs(length - size[0]), abs(width - size[1])) > WRIST_SIZE_TOL_M:
+            continue
+        off = math.hypot(cx - prior[0], cy - prior[1])
+        if off <= reach:
+            best, reach = [cx, cy, yaw], off
+    return best

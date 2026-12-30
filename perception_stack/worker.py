@@ -1,12 +1,14 @@
 """The perception worker (MS5 design section 4.2): parts and boxes from one overhead frame.
 
-It serves ``perception_protocol``'s wire on a REP socket. ``parts`` finds the depth blobs above
-the tray floor and prompts SAM 2.1, in one batch on a crop of the RGB frame, with one point per
+It serves ``perception_protocol``'s wire on a REP socket. ``parts`` finds the depth blobs above the
+tray floor and prompts SAM 2.1, in one batch on a crop of the RGB frame, with one point per
 ``rules.PROMPT_GRID_M`` square of each blob, so touching parts in one blob each get a prompt. It
-keeps the distinct masks (``rules.distinct_masks``), turns each into a detection with ``rules``
-and drops a mask larger than any base-class part (a prompt in a gap returns the background). ``boxes`` finds the dark box outlines with ``rules``
-alone. ``wrist`` and ``lift`` reply ``unsupported``. ``scripts/real_eval_heap.py --without
-wrist,lift`` runs the loop without them.
+keeps the distinct masks (``rules.distinct_masks``), turns each into a detection with ``rules`` and
+drops a mask larger than any base-class part (a prompt in a gap returns the background). ``boxes``
+finds the dark box outlines with ``rules`` alone. ``wrist`` finds one part again in a frame of the
+wrist camera: it prompts the model on a crop around the place where the overhead camera saw the
+part, and ``rules.wrist_look`` picks the mask of that part's size. ``lift`` replies ``unsupported``:
+``scripts/real_eval_heap.py --without lift`` runs the loop without it.
 
     perception_stack/.venv/bin/python perception_stack/worker.py --rig rig.json
 
@@ -42,10 +44,13 @@ rules = _sibling("rules")
 proto = _sibling("perception_protocol")
 
 CROP_MARGIN_PX = 20
+WRIST_CROP_MARGIN_M = 0.020  # INITIAL: the wrist read measures it
+"""What a wrist look's crop shows around the part, m. The model sees a small image scaled up, so a
+tight crop gives the outline more of its pixels."""
 BOX_BANDS = ((0.05, 0.21, 0.18, 0.22), (0.05, 0.21, -0.22, -0.18))
 """(x_min, x_max, y_min, y_max) of the two box side bands (MS5 design section 4.1)."""
 WORKER_ID = "perception-worker-1"
-SERVES = ("parts", "boxes")
+SERVES = ("parts", "boxes", "wrist")
 """The image calls that ``Worker.handle`` answers, as the ``hello_ack`` lists them."""
 
 
@@ -124,6 +129,8 @@ class Worker:
                 return self._parts(header, arrays)
             if kind == "boxes":
                 return self._boxes(header, arrays)
+            if kind == "wrist":
+                return self._wrist(header, arrays)
             return _error("unsupported", f"{kind!r} is not served in MS5")
         except Exception as err:  # noqa: BLE001  a bad request must not stop the worker
             return _error("failed", f"{type(err).__name__}: {err}")
@@ -210,6 +217,35 @@ class Worker:
                 detections.append(det)
         detections.sort(key=lambda d: -d["score"])
         return {"type": "parts", "detections": detections}, {}
+
+    def _wrist(self, header, arrays):
+        rgb = arrays["wrist_rgb"]
+        k, rot, pos = _camera(header["camera"])
+        prior, size = header["prior"], header["size"]
+        h, w = rgb.shape[:2]
+        reach = max(size[0], size[1]) / 2 + WRIST_CROP_MARGIN_M
+        prompts = rules.wrist_prompts(prior, size)
+        ends = (-reach, reach)
+        ring = [(prior[0] + a, prior[1] + b, prompts[0, 2]) for a in ends for b in ends]
+        world = np.concatenate([prompts, ring])
+        if ((world - pos) @ rot[:, 2]).min() <= 0:  # behind the camera
+            return {"type": "wrist", "look": None}, {}
+        px = rules.project(world, k, rot, pos)
+        points, ring = px[: len(prompts)], px[len(prompts) :]
+        points = points[((points >= 0) & (points < [w, h])).all(axis=1)]
+        if not len(points):
+            return {"type": "wrist", "look": None}, {}
+        x0, y0 = np.clip(np.floor(ring.min(0)), 0, [w - 1, h - 1]).astype(int)
+        x1, y1 = np.clip(np.ceil(ring.max(0)), 1, [w, h]).astype(int)
+        crop = np.ascontiguousarray(rgb[y0:y1, x0:x1])
+        cells = []
+        for mask in self.segmenter.masks(crop, points - [x0, y0]):
+            rows, cols = np.nonzero(mask)
+            # a mask that reaches the crop's edge is the desk, or a part that is only half in view
+            if len(rows) and not (mask[[0, -1]].any() or mask[:, [0, -1]].any()):
+                cells.append(np.stack([rows + y0, cols + x0], axis=-1))
+        look = rules.wrist_look(cells, k, rot, pos, prior, size)
+        return {"type": "wrist", "look": look}, {}
 
 
 class TokenArgumentParser(argparse.ArgumentParser):

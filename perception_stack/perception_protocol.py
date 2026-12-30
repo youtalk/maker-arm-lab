@@ -13,18 +13,19 @@ and ``quat`` (w, x, y, z)). ``k`` uses the lab convention, the centre of pixel (
     hello   {protocol}                                  -> hello_ack {protocol, worker_id, serves}
     boxes   {camera, depth_camera} + rgb_jpeg[, depth]   -> boxes {poses: [[x, y, yaw], ...]}
     parts   {camera, depth_camera} + rgb_jpeg[, depth]   -> parts {detections: [detection, ...]}
-    wrist   {camera, prior: [x, y]} + wrist_rgb          -> wrist {look: [x, y, yaw] | null}
+    wrist   {camera, prior: [x, y, z], size} + wrist_rgb -> wrist {look: [x, y, yaw] | null}
     lift    {camera} + wrist_rgb                          -> lift {cls: str | null}
     shutdown                                             -> shutdown_ack
 
 ``serves`` lists the image calls that the worker answers. The client asks for no other one: it
 refuses a worker that lacks a call its loop needs before the arm connects.
 
-A detection is ``{centre: [x, y, z], quat: [w, x, y, z], size: [3 extents along the body
-axes], cls: one of PART_CLASSES, score}``, in the worker's order of preference. ``wrist`` finds
-the part nearest ``prior`` in the wrist frame and returns its centre and the heading of its body x
-axis; ``lift`` classifies the part between the jaws. The gripper tag is no call: the client finds
-it (``real.perceive.RealMarker``), because only the client knows where the arm holds it.
+A detection is ``{centre: [x, y, z], quat: [w, x, y, z], size: [3 extents along the body axes], cls:
+one of PART_CLASSES, score}``, in the worker's order of preference. ``wrist`` finds the part of a
+detection again in the wrist frame: ``prior`` is the detection's centre, with any correction of the
+client's, and ``size`` its size. It returns the part's centre and the heading of its body x axis;
+``lift`` classifies the part between the jaws. The gripper tag is no call: the client finds it
+(``real.perceive.RealMarker``), because only the client knows where the arm holds it.
 ``depth_camera`` is null when no depth came with the frame. Errors reply ``{type: error, error,
 message}``. ``rgb_jpeg`` is the JPEG as a 1-D uint8 array, ``depth`` (H, W) uint16 millimetres (0
 invalid), ``wrist_rgb`` (H, W, 3) uint8.
