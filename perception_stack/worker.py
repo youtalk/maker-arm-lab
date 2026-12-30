@@ -199,23 +199,24 @@ class Worker:
         x1 = min(int(np.ceil(px[:, 0].max())) + CROP_MARGIN_PX, w)
         y1 = min(int(np.ceil(px[:, 1].max())) + CROP_MARGIN_PX, h)
         masks = self.segmenter.masks(rgb[y0:y1, x0:x1], points - [x0, y0])
+        # A cell belongs to the mask that its centre is in. Reading the nearest cell of each pixel
+        # would give a part the floor's height along its edges.
         dh, dw = depth.shape
-        cells = []
-        for mask in masks:
-            rows, cols = np.nonzero(mask)
-            pixels = np.stack([rows + y0, cols + x0], axis=-1)
-            drows = np.minimum((pixels[:, 0] + 0.5) * dh / h, dh - 1).astype(int)
-            dcols = np.minimum((pixels[:, 1] + 0.5) * dw / w, dw - 1).astype(int)
-            cells.append((pixels, drows, dcols))
-        scores = [np.isfinite(world[r, c, 2]).mean() if len(r) else 0.0 for _, r, c in cells]
+        rows = ((np.arange(dh) + 0.5) * h / dh).astype(int) - y0
+        cols = ((np.arange(dw) + 0.5) * w / dw).astype(int) - x0
+        inside = np.ix_((rows >= 0) & (rows < y1 - y0), (cols >= 0) & (cols < x1 - x0))
+        cells = world[inside]
+        rows, cols = rows[(rows >= 0) & (rows < y1 - y0)], cols[(cols >= 0) & (cols < x1 - x0)]
+        valid = np.isfinite(cells[..., 2])
+        on = [m[np.ix_(rows, cols)] for m in masks]
+        scores = [float(valid[m].mean()) if m.any() else 0.0 for m in on]
         longest = [m + rules.MASK_FOOTPRINT_MARGIN_M for m in rules.PART_MAX_FOOTPRINT_M]
         detections = []
         for i in rules.distinct_masks(masks, scores):
-            pixels, drows, dcols = cells[i]
-            heights = world[drows, dcols, 2] - floor_z
-            det = rules.part_detection(pixels, heights, k, rot, pos, floor_z)
+            pixels = np.argwhere(masks[i]) + [y0, x0]
+            det = rules.part_detection(pixels, cells[on[i] & valid], k, rot, pos, floor_z)
             if det["size"][0] <= longest[0] and det["size"][1] <= longest[1]:
-                detections.append(det)
+                detections.append(det | {"score": scores[i]})
         detections.sort(key=lambda d: -d["score"])
         return {"type": "parts", "detections": detections}, {}
 

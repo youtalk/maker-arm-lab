@@ -543,10 +543,15 @@ The call now works like this:
 - It levels every depth frame first. The median height of the bare desk, 3 to 13 cm ahead of the tray,
   must be the rig's `desk_z`. The difference counts as one bias of the depth, up to 40 mm, and comes
   off along each cell's ray. So nothing may lie on that strip of the desk.
-- The height of a flat part is the median over its footprint. Before, it was the 90th percentile of
-  the whole mask, which 1 mm of depth noise lifts by more than 1 mm. A slope keeps the percentile.
-- A part with a square footprint counts as a slope when it goes down along either side. Where a slope
-  goes down away from the camera, its far edge is read on the floor.
+- A depth cell belongs to the part whose mask its center is in. Before, each pixel took the nearest
+  cell, which gave a part the floor's height along its edges.
+- The height of a flat part is the median of the points on its top. Before, it was the 90th
+  percentile of the whole mask, which 1 mm of depth noise lifts by more than 1 mm.
+- A part is a slope when a 45-degree ramp up from one of its edges explains the points near that edge
+  better than a flat top does. The edge is one end of the long side, or any edge of a square. Where
+  the ramp goes down away from the camera, its edge is read on the floor. No slope is taller than one
+  brick. Before, the rule fitted one line over the whole length, so a 2x4 slope with its long flat
+  top always read as a brick.
 
 The table compares both versions on frames from an analytic drawing: the seven layouts of the iPad,
 four draws each, 1 mm of depth noise per cell and 1.2 mm of error in the camera's height (both one
@@ -557,11 +562,18 @@ standard deviation). The masks are exact, so the model's own errors are not in i
 | five with 2x4 bricks at a distance or in a cluster | before | 1.1 to 1.2 | 4.7 | 1.7 to 2.6 | 0.27 to 0.30 |
 | the same | now | -0.7 | 0.2 to 0.3 | 0.3 to 0.5 | 0.00 |
 | two with four kinds of parts | before | 1.2 | 4.8 | 7.3 | 0.69 |
-| the same | now | -0.7 | 0.5 | 0.6 | 0.00 |
+| the same | now | -0.7 | 0.4 | 0.6 | 0.00 |
 
-A depth bias of 20 mm in either direction gives the same numbers. With 2 mm of depth noise the size
-error is at most 1.1 mm and the wrong class at most 0.03. The limits of the read are 4.0 mm for the
-size and 0.12 for the class. Three points stay open for the real frames:
+A depth bias of 20 mm gives the same numbers. With 2 mm of depth noise the size error is at most
+0.8 mm and the wrong class at most 0.08. The limits of the read are 4.0 mm for the size and 0.12 for
+the class.
+
+A second drawing holds 216 parts of 17 kinds at any yaw, with the phone up to 5 cm off its place.
+Before, 118 of them were missed or got a wrong class. Now it is 12: seven slopes that go down away
+from the phone and read as `narrow`, and five 1x1 bricks that cover too few depth cells. With 2 mm of
+depth noise it is 33.
+
+These points stay open for the real frames:
 
 - The masks here are exact. The model can take two bricks that touch for one part, and then the
   heading and the size are wrong.
