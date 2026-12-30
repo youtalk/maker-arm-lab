@@ -298,20 +298,14 @@ def test_a_part_seen_from_the_side_keeps_its_size_and_place(yaw):
     assert d["cls"] == "wide"
 
 
-@pytest.mark.parametrize("yaw", [0.0, math.pi / 2])
-def test_a_square_slope_is_a_slope_whichever_way_it_goes_down(yaw):
-    truth = (0.2, 0.0, 0.0, 0.016, 0.016)
-    pixels = mask_of(truth)
-    xy = rules._plane_xy(pixels[:, 1] + 0.5, pixels[:, 0] + 0.5, K, ROT, POS, 0.0096)
-    down = (xy[:, 0] - 0.2) * math.cos(yaw) + xy[:, 1] * math.sin(yaw)
-    d = detect(pixels, np.clip(0.008 + down, 0.0, 0.0096))
-    assert d["cls"] == "slope"
-
-
-@pytest.mark.parametrize("length", [0.0158, 0.0318])
-@pytest.mark.parametrize("yaw", [0.0, 0.6, math.pi / 2, math.pi])
+@pytest.mark.parametrize(
+    ("yaw", "length"),
+    [(y, 0.0158) for y in (0.0, 0.6, math.pi / 2, math.pi)]
+    + [(y, 0.0318) for y in (math.pi / 2, 2.4, math.pi)],
+)
 def test_a_slope_seen_from_the_side_keeps_its_size_and_class(yaw, length):
-    """At yaw 0 the low edge is the far one: only the floor's plane has it in the right place."""
+    """At yaw 0 the low edge is the far one: only the floor's plane has it in the right place. The
+    rule takes such a ramp on a square part alone, so a long slope is not asked for there."""
     rot, pos = phone_view()
     size, k = (length, 0.0158, 0.0096), PHONE_CAM.matrix().ravel()
     pixels = outline(rot, pos, (0.20, 0.0, yaw), size, cam=PHONE_CAM, slope=True)
@@ -336,6 +330,21 @@ def test_depth_noise_does_not_lift_a_flat_brick():
     d = detect(pixels, heights, PHONE_CAM.matrix().ravel(), rot, pos)
     assert d["size"][2] == pytest.approx(0.0096, abs=5e-4)
     assert d["cls"] == "wide"
+
+
+@pytest.mark.parametrize("size", [BRICK, (0.0158, 0.0158, 0.0096)])
+@pytest.mark.parametrize("yaw", [0.0, 0.6, math.pi / 2, 2.4])
+def test_a_flat_brick_with_soft_depth_edges_is_no_slope(yaw, size):
+    """A depth averaged over 3 cells, 15 mm on the desk, falls to half the height at every edge."""
+    rot, pos = phone_view()
+    k = PHONE_CAM.matrix().ravel()
+    pixels = outline(rot, pos, (0.20, 0.0, yaw), size, cam=PHONE_CAM)
+    u, v = (pixels[::7, ::-1] + 0.5).T
+    xy = rules._plane_xy(u, v, k, rot, pos, size[2]) - [0.20, 0.0]
+    c, s = math.cos(yaw), math.sin(yaw)
+    inside = np.array(size[:2]) / 2 - np.abs(xy @ np.array([[c, -s], [s, c]]))
+    heights = size[2] * np.clip(0.5 + inside / 0.015, 0.0, 1.0).prod(axis=1)
+    assert detect(pixels, heights, k, rot, pos)["cls"] == "wide"
 
 
 @pytest.mark.parametrize("yaw", [0.0, 0.7, math.pi / 2, 2.4])

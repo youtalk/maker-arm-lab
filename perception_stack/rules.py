@@ -24,6 +24,8 @@ BRICK_HEIGHT_M = 0.0096  # INITIAL: plan task 9 (the sparse read) measures it
 TALL_MIN_M = 0.0116  # INITIAL: plan task 9 (the sparse read) measures it
 NARROW_MAX_M = 0.012  # INITIAL: plan task 9 (the sparse read) measures it
 SLOPE_MIN = 0.5  # INITIAL: plan task 9 (the sparse read) measures it
+SLOPE_LEAD = 0.4  # INITIAL: plan task 9 (the sparse read) measures it
+"""How much better the slope score of an edge must be than the opposite edge's."""
 BOX_MIN_HEIGHT_M = 0.02  # INITIAL: plan task 9 (the sparse read) measures it
 BOX_SIZE_TOL_M = 0.015  # INITIAL: plan task 9 (the sparse read) measures it
 BOX_DARK_MAX = 80  # INITIAL: plan task 9 (the sparse read) measures it
@@ -303,9 +305,11 @@ def _ramp(rect, xy_foot: np.ndarray, points: np.ndarray, height: float, nadir):
     """(rect, slope score, which points lie on the top) of the part with ``_footprint``'s ``rect``,
     from the best ramp down to one of its edges. ``points`` are (x, y, height) on the part.
 
-    A slope goes down along its long side, or along either side of a square one. Where it goes down
-    away from the camera, its far edge lies on the floor and not at the top's height, so that edge
-    is taken from the lower plane too."""
+    A slope goes down along its long side, or along either side of a square one, and to one edge
+    only: soft depth rounds a flat top off at every edge. Where it goes down away from the camera,
+    its far edge lies on the floor and not at the top's height, so that edge is taken from the lower
+    plane too. The camera sees such a ramp over about one depth cell, so there the outline must
+    agree and come out square."""
     centre, yaw, sides = np.array(rect[:2]), rect[2], np.array(rect[3:])
     axes = np.array([[math.cos(yaw), math.sin(yaw)], [-math.sin(yaw), math.cos(yaw)]])
     at, foot = (points[:, :2] - centre) @ axes.T, (xy_foot - centre) @ axes.T
@@ -316,18 +320,20 @@ def _ramp(rect, xy_foot: np.ndarray, points: np.ndarray, height: float, nadir):
     if height >= TALL_MIN_M:
         return rect, best, top  # a slope is one brick high
     for i, sign in ((0, 1), (0, -1), (1, 1), (1, -1)):
-        edge = sides[i] / 2
+        half = edge = sides[i] / 2
         if sign * to_nadir[i] < edge:
             edge = max(edge, (sign * foot[:, i]).max())
         moved = sides.copy()
-        moved[i] = edge + sides[i] / 2
-        if i == 1 and abs(moved[0] - moved[1]) >= SQUARE_TOL_M:
+        moved[i] = edge + half
+        far = edge - half > EDGE_M
+        if (i == 1 or far) and abs(moved[0] - moved[1]) >= SQUARE_TOL_M:
             continue
         score = slope_score(edge - sign * at[top, i], points[top, 2], height)
-        if score < SLOPE_MIN or score <= best:
+        other = slope_score(half + sign * at[top, i], points[top, 2], height)
+        if score < max(SLOPE_MIN, other + SLOPE_LEAD) or score <= best:
             continue
         best = score
-        cx, cy = centre + sign * (edge - sides[i] / 2) / 2 * axes[i]
+        cx, cy = centre + sign * (edge - half) / 2 * axes[i]
         length, width, turned = float(moved[0]), float(moved[1]), yaw
         if width > length:  # the yaw is the long side's, as ``_footprint``'s
             turned = yaw - math.pi / 2 if yaw > 0 else yaw + math.pi / 2

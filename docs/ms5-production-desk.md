@@ -548,10 +548,11 @@ The call now works like this:
 - The height of a flat part is the median of the points on its top. Before, it was the 90th
   percentile of the whole mask, which 1 mm of depth noise lifts by more than 1 mm.
 - A part is a slope when a 45-degree ramp up from one of its edges explains the points near that edge
-  better than a flat top does. The edge is one end of the long side, or any edge of a square. Where
-  the ramp goes down away from the camera, its edge is read on the floor. No slope is taller than one
-  brick. Before, the rule fitted one line over the whole length, so a 2x4 slope with its long flat
-  top always read as a brick.
+  better than a flat top does, and clearly better than at the opposite edge. The edge is one end of
+  the long side, or any edge of a square. No slope is taller than one brick. Before, the rule fitted
+  one line over the whole length, so a 2x4 slope with its long flat top always read as a brick.
+- A ramp that goes down away from the camera covers about one depth cell. Its edge is read on the
+  floor, and it counts only if the outline then comes out square.
 
 The table compares both versions on frames from an analytic drawing: the seven layouts of the iPad,
 four draws each, 1 mm of depth noise per cell and 1.2 mm of error in the camera's height (both one
@@ -565,19 +566,25 @@ standard deviation). The masks are exact, so the model's own errors are not in i
 | the same | now | -0.7 | 0.4 | 0.6 | 0.00 |
 
 A depth bias of 20 mm gives the same numbers. With 2 mm of depth noise the size error is at most
-0.8 mm and the wrong class at most 0.08. The limits of the read are 4.0 mm for the size and 0.12 for
+1.1 mm and the wrong class 0.02 to 0.13. The limits of the read are 4.0 mm for the size and 0.12 for
 the class.
 
 A second drawing holds 216 parts of 17 kinds at any yaw, with the phone up to 5 cm off its place.
-Before, 118 of them were missed or got a wrong class. Now it is 12: seven slopes that go down away
-from the phone and read as `narrow`, and five 1x1 bricks that cover too few depth cells. With 2 mm of
-depth noise it is 33.
+Before, 118 of them were missed or got a wrong class. Now it is 32: 27 slopes that read as bricks,
+and five 1x1 bricks that cover too few depth cells. No brick reads as a slope.
+
+The phone's depth may be softer than the drawn one. With each cell averaged over its 3x3 neighbors,
+15 mm on the desk, the 2x4 bricks keep their class and a size error of 2.5 mm. Slopes and the tall
+1x2x2 then read as plain bricks, and some of the small parts are missed. No rule can bring back what
+such a depth does not show. If the real frames look like that, the class of those parts must come
+from the wrist camera.
 
 These points stay open for the real frames:
 
 - The masks here are exact. The model can take two bricks that touch for one part, and then the
   heading and the size are wrong.
-- The drawing has no studs, no blur at the edges of the depth and no bias that changes over the image.
+- The drawing has no studs and no bias that changes over the image. How soft the phone's depth is has
+  not been measured.
 - The footprint rule takes every part to stand on the tray floor. A part on top of another one loses
   up to 5 mm on its near side. The old rule added about as much.
 
