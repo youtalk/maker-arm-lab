@@ -99,6 +99,16 @@ def test_parts_returns_one_valid_detection_per_part():
     assert scores == sorted(scores, reverse=True)
 
 
+def test_a_score_is_the_share_of_a_parts_cells_with_a_depth():
+    jpeg, depth = frame()
+    on = np.argwhere(depth[:, :] < 795)
+    holes = depth.copy()
+    holes[tuple(on[::2].T)] = 0
+    full, half = (call("parts", jpeg, d)[0]["detections"] for d in (depth, holes))
+    assert [d["score"] for d in full] == [1.0, 1.0]
+    assert all(0.3 < d["score"] < 0.7 for d in half) and len(half) == 2
+
+
 def test_a_desk_under_the_base_moves_the_detections_down_with_it():
     jpeg, depth = frame()
     level = call("parts", jpeg, depth)[0]["detections"]
