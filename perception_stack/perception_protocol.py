@@ -26,7 +26,7 @@ detection again in the wrist frame: ``prior`` is the detection's centre, with an
 client's, and ``size`` its size. It returns the part's centre and the heading of its body x axis;
 ``lift`` classifies the part between the jaws. The gripper tag is no call: the client finds it
 (``real.perceive.RealMarker``), because only the client knows where the arm holds it.
-``depth_camera`` is null when no depth came with the frame. Errors reply ``{type: error, error,
+``depth_camera`` is null when no depth came with the frame; ``parts`` does not use the depth. Errors reply ``{type: error, error,
 message}``. ``rgb_jpeg`` is the JPEG as a 1-D uint8 array, ``depth`` (H, W) uint16 millimetres (0
 invalid), ``wrist_rgb`` (H, W, 3) uint8.
 """
