@@ -514,9 +514,25 @@ The rig's geometry and session settings are one JSON file, `real.rig.RigConfig` 
 `real_eval_heap.py` never opens the CAN bus. It streams targets to the serve daemon (`real.arm.DaemonArm` over `maker_arm_rs.DaemonClient`), which must hold the arm already. The daemon has the joint signs, zeros, limits and caps of the arm in its profile, so the client and the policy speak URDF joint coordinates. The rig's `caps`, `calibration`, `gripper_map`, `rt` and `tracking_params` play no part there. Only one client at a time commands the daemon, so do not run the ROS 2 driver beside it. Before it sends a target the client refuses:
 
 - a run with no `--model`. The loop reads the contact force as the motor torque that the model does not explain, so give it the file that the daemon runs with `--dynamics`.
-- a rig JSON with no `jaw_open`, the position of one jaw with the jaws fully open (`maker-arm-cli status`, about 0.0398 m on the first arm). The simulator's jaws open to 0.0524 m. Up to 0.9 of the arm's travel a metre stays a metre, and the rest of the simulator's travel shrinks into the last tenth, so that fully open reads as fully open.
+- a rig JSON with no `jaw_open`, the position of one jaw with the jaws fully open (`maker-arm-cli status`, 0.0379 m on the first arm with the gripper map below). The simulator's jaws open to 0.0524 m. Up to 0.9 of the arm's travel a metre stays a metre, and the rest of the simulator's travel shrinks into the last tenth, so that fully open reads as fully open.
 - an arm with a joint over 0.35 rad from the pose where every demonstration began. The walk above goes there. It is the simulator's start pose (`robots.frames.HOME_JOINT_POS`) in the first arm's own angles, that is less its `joint_zeros`. Its J4 of -1.237 needs a PROFILE whose `joints[3].q_lo` is set to -1.6 rad. The vendor's limit of -1.138 is not the arm's stop, which is at -1.752 (measured by hand; see the README of maker-arm-rs). With the vendor's limit the daemon clamps such a target, and lower ones of the policy. On this walk the pick point stays 8 cm or more over the plane of the base, lowest in the folded rest itself, and the hand stays under x 0.35 m (computed with the first arm's `joint_zeros`, not yet seen on the arm). Clear the space in front of the arm anyway.
 - a motor at 45 C or more. From 60 C on, a run ends with the arm held.
+
+The gripper map of the first arm is in `scripts/real_steps/gripper.json`, with two corrections that stay apart. `b_true` makes the reading true to the millimetre between the pads. `sim_under` takes 1.5 mm off, because the simulator shows a gripped part that much narrower than it is, and the policy learned that. With a map that read 2 mm too wide, the policy gripped a brick and never lifted it: it lifts only when the gap reads at least 0.8 mm under the part's width. `scripts/real_steps/gripper_map.py` prints the numbers for `--gripper_map` and writes the rig's `jaw_open`. Measure `b_true` again after any change of the gripper.
+
+`scripts/real_steps/arm.sh` holds the steps of a run, one word per step:
+
+```bash
+export ARM_DATA=~/data/maker-arm   # profile.json, dynamics.json, rig.json, sheet.json, and arm.env with other names and flags
+scripts/real_steps/arm.sh check    # the daemon's start-up test
+scripts/real_steps/arm.sh look 2   # four boxes and two bricks? both cameras? moves nothing
+scripts/real_steps/arm.sh serve    # TORQUE ON, after a typed yes
+scripts/real_steps/arm.sh go 2     # walk, jaws, look, the client, and home
+scripts/real_steps/arm.sh release  # at once: at rest with torque on, motor 3 warms by 3 C a minute
+scripts/real_steps/arm.sh stop
+```
+
+`serve` refuses over 38 C. `go` does everything up to the client in one go, because the shoulder warms by 6 C in the first 25 s at the start pose and by 3 C a minute after that. After a normal end or a refusal the arm goes home by itself. After Ctrl-C or a watchdog it holds, and `home` folds it, up to 58 C. Each step first asks the daemon where the arm is, and refuses out of its order. `look` names a brick that lies up to 30 mm beside the picking area, and measures how far the camera stand has moved. The client runs under `film.py`, which keeps five pictures a second of each camera and the answers of the perception worker in `$ARM_DATA/runs`. `ARM_IF=sim` rehearses every step on the simulated arm. A person stands at the e-stop from `serve` to `release`.
 
 The rig key `keep_in`, `[x_lo, x_hi, y_lo, y_hi]` in m in the arm's base frame, bounds the place of the whole hand. The client holds the arm and ends the run (`watchdog_reach`) before it sends a target that takes a corner of the hand outside. Set it where a wall or a display stands near the arm. A policy can ask for any place, and neither the policy nor the daemon knows of a wall. The check covers the hand with its camera mount and both jaws, not the cables and not the elbow. On the simulator's heaps the teacher's hand stays under x 0.36 m and within 0.28 m to each side.
 

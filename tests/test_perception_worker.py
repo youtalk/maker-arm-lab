@@ -322,18 +322,34 @@ class LabelSegmenter:
         return out, np.full(len(points), 0.95)
 
 
-def test_touching_parts_each_give_one_detection():
+def _cluster_parts(seg, rig, **more):
     rgb = np.full((1440, 1920, 3), LEVELS[0], np.uint8)
     for level, (*pose, length, width) in zip(LEVELS[1:], CLUSTER, strict=True):
         rgb[footprint(IPHONE_RGB, (*pose, length, width), 0.0096)] = level
     buf = io.BytesIO()
     Image.fromarray(rgb).save(buf, "JPEG", quality=95)
-    seg = LabelSegmenter()
     camera = camera_block(IPHONE_RGB, POS, QUAT)
-    header = {"type": "parts", "camera": camera, "depth_camera": None}
+    header = {"type": "parts", "camera": camera, "depth_camera": None, **more}
     arrays = {"rgb_jpeg": np.frombuffer(buf.getvalue(), np.uint8)}
-    reply, _ = worker.Worker(seg, RIG).handle(header, arrays)
+    reply, _ = worker.Worker(seg, rig).handle(header, arrays)
     assert reply["type"] == "parts", reply
+    return reply
+
+
+def test_a_part_outside_the_picking_area_is_named_and_not_served():
+    (cx, cy), (lx, ly) = RIG["tray_centre"], RIG["tray_interior"]
+    cut = cx + lx / 2 - 0.218  # the area ends 3.5 mm short of the third part's middle
+    rig = {**RIG, "tray_centre": [cx - cut / 2, cy], "tray_interior": [lx - cut, ly]}
+    assert _cluster_parts(LabelSegmenter(), rig)["outside"] == []  # no prompt there
+    reply = _cluster_parts(LabelSegmenter(), rig, margin=0.03)
+    assert len(reply["detections"]) == 2 and len(reply["outside"]) == 1
+    assert reply["outside"][0] == pytest.approx(CLUSTER[2][:2], abs=0.003)
+
+
+def test_touching_parts_each_give_one_detection():
+    seg = LabelSegmenter()
+    reply = _cluster_parts(seg, RIG)
+    assert reply["outside"] == []
     assert sorted(set(seg.labels)) == [0, 1, 2, 3]  # every part was prompted, and a gap
     found = [d["centre"][:2] for d in reply["detections"]]
     assert len(found) == len(CLUSTER), found

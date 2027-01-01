@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# The powered motion of a run, ONE step per call:  arm.sh STEP
+#   check    the daemon's start-up test, no torque
+#   serve    TORQUE ON: the arm holds its rest     walk   rest -> start pose, jaws shut
+#   jaws     opens the jaws at the start pose      client one episode
+#   up       any pose -> start pose                back   start pose -> rest, jaws shut
+#   release  torque off over 2 s, at the rest      stop   ends the released daemon
+#   go [N]   walk, jaws, look, client, and home after a normal end or a refusal.
+#            After Ctrl-C, halt or a watchdog the arm HOLDS
+#   home     any pose -> start pose -> rest, also with warm motors (up to 58 C)
+#   look [N] the boxes and N bricks (default 3) in one picture, moves nothing
+#   status   the state, no command                 halt   ends the moving step, the arm HOLDS
+# Ctrl-C does the same as halt. The e-stop cuts the power: the arm FALLS. A person is at the e-stop
+# from serve to release. ARM_IF=sim rehearses every step on the simulated arm.
+set -u
+STEP=${1:-}
+BRICKS=${2:-3}
+HERE=$(cd "$(dirname "$0")" && pwd)
+LAB=$(cd "$HERE/../.." && pwd)
+
+# ---- The arm's own files and settings. $ARM_DATA/arm.env overrides everything down to the line.
+ARM_DATA=${ARM_DATA:-$HOME/data/maker-arm}
+ARM_IF=${ARM_IF:-can0}
+CLI=$HOME/opt/maker-arm-cli-pin/bin/maker-arm-cli
+PYTHON=$LAB/.venv/bin/python
+PROFILE=$ARM_DATA/profile.json  # of `maker-arm-cli export`, with J4's lower limit at -1.6 rad
+DYNAMICS=$ARM_DATA/dynamics.json
+RIG=$ARM_DATA/rig.json
+SHEET=$ARM_DATA/sheet.json
+GRIPPER=$HERE/gripper.json
+SERVE_FLAGS=(--rt)
+REST=0,-0.156,0.149,0,0,0
+START=0,-1.766,2.138,-1.237,-0.251,0  # robots.frames.HOME_JOINT_POS less the first arm's joint_zeros
+WORKER_PORT=${WORKER_PORT:-5611}
+POLICY_PORT=${POLICY_PORT:-5555}
+POLICY=${POLICY:-pi05_right}
+CLIENT_FLAGS=(--heap_k 3 --dilation 0.5 --run_seed 20265100 --without lift,marker)
+WRAP=("$HERE/film.py")  # programs that run the client and add to it
+# shellcheck source=/dev/null
+[ -f "$ARM_DATA/arm.env" ] && . "$ARM_DATA/arm.env"
+# ----
+
+SERVE_MAX_C=38  # the walk warms the shoulder, and the client starts only under 45 C
+HOME_MAX_C=58   # the way home is less load than holding: the client's 45 C must not lock it
+LOG=$ARM_DATA/runs
+SOCKET=$LOG/$ARM_IF.sock
+HALT=$LOG/$ARM_IF.halt
+RIG_RUN=$LOG/rig.$ARM_IF.json  # the rig file with the jaw_open of the gripper map
+AT_DAEMON=(--interface "$ARM_IF" --socket "$SOCKET")
+mkdir -p "$LOG"
+
+no() {
+  echo "NO: $*"
+  exit 1
+}
+
+# One line for people after the "|", before it the words that the steps ask for: where the arm is
+# (none, rest, start, between, other) and the daemon's mode.
+where() { "$CLI" status "${AT_DAEMON[@]}" 2> /dev/null | python3 "$HERE/where.py" "$REST" "$START"; }
+told() { where | cut -d'|' -f2-; }
+now() { read -r AT MODE _ <<< "$(where)"; }
+holds() {
+  now
+  [ "$AT" != none ] || no "no daemon runs, serve comes first"
+  [ "$MODE" = holding ] || no "the arm is $MODE, not holding"
+}
+stamp() { date +%H%M%S.%N; }
+
+# run_plan NAME FLAGS...: the plan only holds, the motion is in the flags (--home, --park, --jaw)
+run_plan() {
+  local plan=$LOG/hold.json
+  [ -f "$plan" ] || echo '[{"hold": 1.0}]' > "$plan"
+  "$CLI" run "${AT_DAEMON[@]}" --plan "$plan" --profile "$PROFILE" \
+    --marks "$LOG/$ARM_IF.$(stamp).$1.marks.json" --yes "${@:2}"
+}
+# move NAME PLACE FLAGS...: a motion that must end at PLACE
+move() {
+  run_plan "$1" "${@:3}" 2>&1 | grep -i "error\|warn"
+  now
+  if [ "$AT" = "$2" ] && [ "$MODE" = holding ]; then
+    echo "GOOD $1: $(told)"
+  else
+    echo "STOPPED $1, the arm holds if its mode says so: $(told)"
+    exit 1
+  fi
+}
+
+# A chain of steps, each in a shell of its own, so that Ctrl-C ends the step and is seen here too.
+step() { bash "$HERE/arm.sh" "$@"; }
+chain() {
+  [ -n "${CHAIN:-}" ] || rm -f "${HALT:?}"
+  export CHAIN=1
+  CUT=
+  trap 'CUT=1' INT
+}
+halted() { [ -n "$CUT" ] || [ -e "$HALT" ]; }
+stay() {
+  echo ">>> THE ARM HOLDS, and its motors get warm: $(told)"
+  echo ">>> Look at the arm, then type the step:  home"
+  exit 3
+}
+
+# The hottest motor while no daemon runs, in C. 0: no motor answers.
+hottest() {
+  if [ "$ARM_IF" = sim ]; then
+    echo "${SIM_TEMP_C:-35}"
+  else
+    timeout 20 "$CLI" scan --can "$ARM_IF" 2> /dev/null |
+      awk '$3 ~ /^RS0/ && $7 + 0 > m {m = $7 + 0} END {print m + 0}'
+  fi
+}
+# The cooling measured on the first arm in a room of 26 C: a time constant of 16 minutes.
+minutes_to_cool() { awk "BEGIN {printf \"%d\", 1 + 16 * log(($1 - 32) / ($SERVE_MAX_C - 32))}"; }
+
+lab_python() {
+  env -u LD_LIBRARY_PATH PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH="$LAB/source:$LAB/lerobot_stack" "$PYTHON" "$@"
+}
+
+case $STEP in
+  serve | check | walk | jaws | back | client | go | home)
+    # GMAP, OPEN, SHUT and STEPS
+    map=$(python3 "$HERE/gripper_map.py" "$GRIPPER" "$RIG" "$RIG_RUN") || no "no gripper map"
+    eval "$map"
+    DAEMON=(--profile "$PROFILE" --dynamics "$DYNAMICS" --gripper_map="$GMAP" "${SERVE_FLAGS[@]}")
+    ;;
+esac
+
+case $STEP in
+  check) "$CLI" serve --check --interface "$ARM_IF" "${DAEMON[@]}" ;;
+
+  serve)
+    now
+    [ "$AT" = none ] || no "a daemon runs already"
+    T=$(hottest)
+    awk "BEGIN {exit !($T > 0)}" || no "no motor answers: is the e-stop released?"
+    awk "BEGIN {exit !($T <= $SERVE_MAX_C)}" ||
+      no "the hottest motor is at $T C, and $SERVE_MAX_C C is the limit: wait about $(minutes_to_cool "$T") minutes"
+    read -r -p "Torque goes ON. Is a person at the e-stop, and is the shelf clear? Type yes: " ANSWER
+    [ "$ANSWER" = yes ] || no "nothing started"
+    L=$LOG/$ARM_IF.$(stamp)
+    [ "$ARM_IF" = sim ] && DAEMON+=(--persist)
+    rm -f "${SOCKET:?}"
+    # setsid and nohup: a lost ssh session sends SIGHUP, which ends the daemon, and then the arm falls
+    setsid nohup "$CLI" serve "${AT_DAEMON[@]}" "${DAEMON[@]}" --telemetry "$L.jsonl" \
+      > "$L.serve.log" 2>&1 < /dev/null &
+    for _ in {1..100}; do
+      grep -q "SERVE_READY\|SERVE_EXIT\|rror" "$L.serve.log" && break
+      sleep .1
+    done
+    grep -q SERVE_READY "$L.serve.log" || {
+      cat "$L.serve.log"
+      no "the daemon did not start"
+    }
+    sleep 1
+    setsid nohup python3 "$HERE/heat.py" "$CLI" "$ARM_IF" "$SOCKET" "$(tty)" \
+      > "$L.heat.log" 2>&1 < /dev/null &
+    echo "GOOD serve: $(told)"
+    ;;
+
+  walk)
+    holds
+    [ "$AT" = rest ] || no "the arm is not at its rest (it is: $AT)"
+    move walk start --home "$REST" --park "$START" --jaw="$SHUT"
+    ;;
+
+  jaws)
+    holds
+    [ "$AT" = start ] || no "the arm is not at the start pose (it is: $AT)"
+    # in steps: one jump of 38 mm drove the jaws into their stop with 7.5 N m (2026-12-30)
+    for J in $STEPS; do
+      run_plan "jaws$J" --jaw="$J" > /dev/null 2>&1 || no "the jaws stopped at a step, $(told)"
+    done
+    move jaws start --jaw="$OPEN"
+    ;;
+
+  up)
+    holds
+    [ "$AT" != rest ] || no "the arm is at its rest: walk"
+    move up start --park "$START" --start-temp "$HOME_MAX_C"
+    ;;
+
+  back)
+    holds
+    [ "$AT" = start ] || [ "$AT" = between ] ||
+      no "the arm is not on the way between rest and start pose (it is: $AT): up comes first"
+    move back rest --park "$REST" --jaw="$SHUT" --start-temp "$HOME_MAX_C"
+    ;;
+
+  home)
+    chain
+    holds
+    [ "$AT" != rest ] || {
+      echo "GOOD home: the arm is at its rest"
+      exit 0
+    }
+    [ "$AT" = start ] || [ "$AT" = between ] || step up || stay
+    halted && stay
+    step back || stay
+    halted && stay
+    echo "GOOD home. NOW the steps release and stop: with torque on, motor 3 warms by 3 C a minute here"
+    ;;
+
+  look)
+    lab_python "$HERE/look.py" --rig "$RIG" --out "$LOG/$ARM_IF.$(stamp).look.jpg" \
+      --bricks "$BRICKS" --worker "tcp://127.0.0.1:$WORKER_PORT" ${LOOK_IMAGE:+--image "$LOOK_IMAGE"} 2>&1 | grep -v -i "warn\|numpy"
+    exit "${PIPESTATUS[0]}"
+    ;;
+
+  client)
+    chain
+    holds
+    [ "$AT" = start ] || no "the arm is not at the start pose (it is: $AT)"
+    L=$LOG/$ARM_IF.$(stamp)
+    export FILM=$L.film
+    # the client's own advice after its token is to release the arm: here that would drop it
+    lab_python "${WRAP[@]}" "$LAB/scripts/real_eval_heap.py" --policy "$POLICY" --rig "$RIG_RUN" \
+      --socket "$SOCKET" --model "$DYNAMICS" --sheet "$SHEET" \
+      --server "tcp://127.0.0.1:$POLICY_PORT" --worker "tcp://127.0.0.1:$WORKER_PORT" \
+      --out "$L.client.json" "${CLIENT_FLAGS[@]}" 2>&1 |
+      (
+        trap '' INT
+        tee "$L.client.log" |
+          grep --line-buffered -v "maker-arm-cli release\|Support the arm" | cut -c1-300
+      )
+    echo "ENDED client: $(told)"
+    now
+    case $(grep -a "^EVAL_" "$L.client.log" | tail -1) in
+      EVAL_OK*)
+        halted && stay
+        echo ">>> The arm goes home in 3 s. Ctrl-C: it holds."
+        sleep 3
+        halted && stay
+        step home
+        ;;
+      *'"watchdog'* | *'"interrupted"'* | "") stay ;;
+      *)
+        halted && stay
+        [ "$AT" = start ] || stay
+        echo ">>> The client refused to start. The arm goes home."
+        step home
+        exit 1
+        ;;
+    esac
+    ;;
+
+  go)
+    chain
+    holds
+    [ "$AT" = rest ] || no "the arm is not at its rest (it is: $AT)"
+    step walk || {
+      now
+      [ "$AT" = rest ] && ! halted && exit 1
+      stay
+    }
+    halted && stay
+    step jaws || {
+      now
+      halted && stay
+      [ "$AT" = start ] && [ "$MODE" = holding ] || stay
+      echo ">>> The jaws did not open. The arm goes home."
+      step home
+      exit 1
+    }
+    halted && stay
+    SEEN=
+    for _ in 1 2 3; do
+      step look "$BRICKS" && {
+        SEEN=1
+        break
+      }
+      halted && stay
+    done
+    halted && stay
+    [ -n "$SEEN" ] || {
+      echo ">>> look said NO three times. The arm goes home."
+      step home
+      exit 1
+    }
+    step client
+    ;;
+
+  release)
+    now
+    [ "$AT" != none ] || no "no daemon runs"
+    [ "$MODE" != released ] || no "released already"
+    [ "$AT" = rest ] || [ "${FORCE:-}" = 1 ] ||
+      no "the arm would fall (it is: $AT). First the step home. Or hold the arm by hand and set FORCE=1"
+    "$CLI" release "${AT_DAEMON[@]}" --yes 2>&1 | grep -i "error\|refused\|failed"
+    now
+    [ "$MODE" = released ] || [ "$ARM_IF" = sim ] || no "NOT released: $(told)"
+    echo "GOOD release: the motors are off"
+    ;;
+
+  stop)
+    now
+    [ "$AT" != none ] || no "no daemon runs"
+    [ "$MODE" != holding ] || no "the arm still holds: release comes first"
+    "$CLI" stop "${AT_DAEMON[@]}" 2>&1 | grep -i "error"
+    now
+    [ "$AT" = none ] || no "the daemon still runs, $(told)"
+    echo "GOOD stop: no daemon runs"
+    ;;
+
+  status) told ;;
+
+  halt)
+    touch "$HALT"
+    pkill -INT -f -- "maker-arm-cli run --interface $ARM_IF " ||
+      pkill -INT -f -- "real_eval_heap.py .*--socket $SOCKET" || echo "nothing moves the arm"
+    sleep .5
+    told
+    ;;
+
+  *)
+    sed -n 2,14p "$0"
+    exit 2
+    ;;
+esac
