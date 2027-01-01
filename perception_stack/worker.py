@@ -4,12 +4,14 @@ It serves ``perception_protocol``'s wire on a REP socket. ``parts`` finds the pa
 alone, for the phone's depth does not show them. It prompts SAM 2.1, in batches on a crop of the
 frame, with one point per ``rules.PROMPT_GRID_M`` square of the tray floor, so touching parts each
 get a prompt. It keeps the distinct masks that the model is sure of (``rules.distinct_masks``), turns
-each into a detection with ``rules`` and
-drops a mask that is no base-class part's size (a prompt in a gap returns the background). ``boxes``
-finds the dark box outlines with ``rules`` alone. ``wrist`` finds one part again in a frame of the
-wrist camera: it prompts the model on a crop around the place where the overhead camera saw the
-part, and ``rules.wrist_look`` picks the mask of that part's size. ``lift`` replies ``unsupported``:
-``scripts/real_eval_heap.py --without lift`` runs the loop without it.
+each into a detection with ``rules`` and drops a mask that is no base-class part's size (a prompt in
+a gap returns the background), that does not fill its own outline (the shadow beside a part) or that
+lies outside the tray's interior (a tall box shows its wall there). ``boxes`` prompts the model over
+the two side bands and keeps the masks of a whole box's size, for a black box beside the black arm
+has no outline of its own in the brightness. ``wrist`` finds one part again in
+a frame of the wrist camera: it prompts the model on a crop around the place where the overhead
+camera saw the part, and ``rules.wrist_look`` picks the mask of that part's size. ``lift`` replies
+``unsupported``: ``scripts/real_eval_heap.py --without lift`` runs the loop without it.
 
     perception_stack/.venv/bin/python perception_stack/worker.py --rig rig.json
 
@@ -23,7 +25,6 @@ import argparse
 import importlib.util
 import io
 import json
-import math
 import os
 import sys
 import traceback
@@ -45,6 +46,9 @@ rules = _sibling("rules")
 proto = _sibling("perception_protocol")
 
 CROP_MARGIN_PX = 20
+BOX_CROP_MARGIN_PX = 90  # INITIAL: the box read measures it
+"""What the crop of a side band shows around its prompts. With 40 the model lost a box that the
+gripper hides in part."""
 WRIST_CROP_MARGIN_M = 0.020  # INITIAL: the wrist read measures it
 """What a wrist look's crop shows around the part, m. The model sees a small image scaled up, so a
 tight crop gives the outline more of its pixels."""
@@ -68,9 +72,12 @@ class Segmenter:
         self._predictor = SAM2ImagePredictor.from_pretrained(model_id, device=device)
         self._device = device
 
-    def masks(self, rgb: np.ndarray, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """(N, H, W) bool masks of an (H, W, 3) uint8 image, one per (x, y) point, and the (N,) IoU
-        that the model predicts for each."""
+    def masks(
+        self, rgb: np.ndarray, points: np.ndarray, each: int = 1
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """(N, H, W) bool masks of an (H, W, 3) uint8 image and the (N,) IoU that the model predicts
+        for each: one mask per (x, y) point, or with ``each`` 3 the model's three (the whole thing,
+        a part of it, a part of that)."""
         coords = np.asarray(points, np.float32).reshape(-1, 1, 2)
         masks, scores = [np.zeros((0, *rgb.shape[:2]), bool)], [np.zeros(0)]
         with (
@@ -84,10 +91,10 @@ class Segmenter:
                 m, iou, _ = self._predictor.predict(
                     point_coords=some,
                     point_labels=np.ones((len(some), 1), np.int32),
-                    multimask_output=False,
+                    multimask_output=each > 1,
                 )
-                masks.append(np.asarray(m).reshape(len(some), *rgb.shape[:2]).astype(bool))
-                scores.append(np.asarray(iou, np.float64).reshape(len(some)))
+                masks.append(np.asarray(m).reshape(-1, *rgb.shape[:2]).astype(bool))
+                scores.append(np.asarray(iou, np.float64).reshape(-1))
         return np.concatenate(masks), np.concatenate(scores)
 
 
@@ -106,6 +113,18 @@ def _camera(block: dict):
     """(k, rot, pos) of a wire camera block."""
     pose = block["pose"]
     return block["k"], _quat_matrix(pose["quat"]), np.array(pose["pos"], float)
+
+
+def _crop(rgb: np.ndarray, points: np.ndarray, margin: int):
+    """The part of ``rgb`` around the (x, y) ``points`` that lie in it, with ``margin`` px beside
+    them, those points in it, and its corner (x, y)."""
+    h, w = rgb.shape[:2]
+    points = points[((points >= 0) & (points < [w, h])).all(axis=1)]
+    if not len(points):
+        return rgb[:0, :0], points, (0, 0)
+    x0, y0 = np.maximum(np.floor(points.min(0)) - margin, 0).astype(int)
+    x1, y1 = np.ceil(points.max(0)).astype(int) + margin
+    return np.ascontiguousarray(rgb[y0:y1, x0:x1]), points - [x0, y0], (x0, y0)
 
 
 def _error(error: str, message: str) -> tuple[dict, dict]:
@@ -144,33 +163,25 @@ class Worker:
             return _error("failed", f"{type(err).__name__}: {err}")
 
     def _boxes(self, header, arrays):
-        rgb = np.asarray(Image.open(io.BytesIO(arrays["rgb_jpeg"].tobytes())).convert("L"))
+        rig, desk_z, interior = self.rig, self.rig["desk_z"], self.rig["box_interior"]
+        wall_m = rig.get("box_wall", rules.BOX_WALL_M)
+        rgb = np.asarray(Image.open(io.BytesIO(arrays["rgb_jpeg"].tobytes())).convert("RGB"))
         k, rot, pos = _camera(header["camera"])
-        depth_world = None
-        if header.get("depth_camera") is not None and "depth" in arrays:
-            dk, drot, dpos = _camera(header["depth_camera"])
-            world = rules.deproject(arrays["depth"], dk, drot, dpos)
-            # nearest-neighbour resample to the luma grid: depth is only a check
-            rows = np.arange(rgb.shape[0]) * world.shape[0] // rgb.shape[0]
-            cols = np.arange(rgb.shape[1]) * world.shape[1] // rgb.shape[1]
-            depth_world = world[np.ix_(rows, cols)]
-        interior = self.rig["box_interior"]
-        half_diag = math.hypot(interior[0], interior[1]) / 2
-        bands = [
-            (x0 - half_diag, x1 + half_diag, y0 - half_diag, y1 + half_diag)
-            for x0, x1, y0, y1 in BOX_BANDS
-        ]
-        poses = rules.box_detections(
-            rgb,
-            k,
-            rot,
-            pos,
-            self.rig["desk_z"],
-            bands,
-            tuple(interior),
-            depth_world,
-            wall_m=self.rig.get("box_wall", rules.BOX_WALL_M),
-        )
+        poses = []
+        for band in BOX_BANDS:
+            region = rules.grown_band(band, interior, wall_m)
+            points = rules.project(rules.box_prompts(region, desk_z, interior), k, rot, pos)
+            crop, points, (x0, y0) = _crop(rgb, points, BOX_CROP_MARGIN_PX)
+            masks, scores = self.segmenter.masks(crop, points, each=3)
+            found = [
+                rules.box_from_mask(
+                    rules.row_ends(mask) + [y0, x0], k, rot, pos, desk_z, interior, wall_m
+                )
+                for mask in masks[scores >= rules.MASK_SCORE_MIN]
+            ]
+            # the arm's base plate, beside the band, can have the size of a box
+            boxes = rules.distinct_boxes(found, min(interior[:2]))
+            poses += [b for b in boxes if rules.in_region(b, region)]
         return {"type": "boxes", "poses": poses}, {}
 
     def _parts(self, header, arrays):
@@ -200,9 +211,24 @@ class Worker:
         sure = scores >= rules.MASK_SCORE_MIN
         masks, scores = masks[sure], scores[sure]
         detections = []
-        for i in rules.distinct_masks(masks, scores):
-            det = rules.part_detection(np.argwhere(masks[i]) + [y0, x0], k, rot, pos, floor_z)
-            if rules.is_part(det["size"]):
+        distinct = rules.distinct_masks(masks, scores)
+        # the shadow beside a part, or a part that another one covers. A brick's own mask often takes
+        # its shadow too, which moves the brick by 6 mm
+        sliver = np.zeros(masks.shape[1:], bool)
+        full = [i for i in distinct if rules.mask_fill(masks[i]) >= rules.MASK_FILL_MIN]
+        for i in set(distinct) - set(full):
+            sliver |= masks[i]
+        for i in full:
+            pixels = np.argwhere(masks[i] & ~sliver) + [y0, x0]
+            if not len(pixels):
+                continue
+            pixels = rules.without_shadow(pixels, rgb)
+            det = rules.part_detection(pixels, k, rot, pos, floor_z)
+            # a tall box, or the arm, that stands behind the tray region in the picture gets prompts
+            # too: what is found there projects outside the region
+            size = rules.catalogue_size(det["size"])
+            if size and rules.is_part(det["size"]) and rules.in_region(det["centre"], region):
+                det |= {"size": size, "cls": rules.classify(size)}
                 detections.append(det | {"score": min(float(scores[i]), 1.0)})
         return {"type": "parts", "detections": detections}, {}
 
