@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import types
 import xml.etree.ElementTree as ET
@@ -201,7 +202,36 @@ def test_the_router_ends_with_a_killed_viewer():
     assert child.exists()
     viewer.kill()
     viewer.communicate()
-    _until(lambda: not child.exists() or child.read_text().split()[2] == "Z")
+
+    def gone():
+        try:
+            return child.read_text().split()[2] == "Z"
+        except (FileNotFoundError, ProcessLookupError):
+            return True
+
+    _until(gone)
+
+
+def test_the_log_says_when_a_camera_is_lost_and_when_it_is_back(monkeypatch, capsys):
+    script = load_script("real_view")
+    monkeypatch.setattr(script, "LOST_S", 0.2)
+    stop, began = threading.Event(), time.monotonic()
+
+    class Hanging:
+        name = "overhead"
+
+        def picture(self):
+            at = time.monotonic() - began
+            if at > 0.8:
+                stop.set()
+            return None if at < 0.5 else (np.zeros((4, 4, 3), np.uint8), time.time_ns())
+
+        def close(self):
+            pass
+
+    script.watch(Hanging(), lambda *_: None, stop, {"overhead": 0})
+    lost, back = capsys.readouterr().out.splitlines()
+    assert lost.endswith("the overhead camera gives no picture") and "is back after" in back
 
 
 def test_the_viewer_sends_small_pictures():

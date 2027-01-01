@@ -42,6 +42,8 @@ sys.path.insert(0, str(ROOT / "source"))
 
 REOPEN_S = 2.0
 """Between two tries to open a camera that did not open."""
+LOST_S = 3.0
+"""A camera with no picture for so long gets a line in the log, and one more when it is back."""
 POLL_S = 0.05
 """Between two looks for a program's next copy."""
 JPEG_QUALITY = 80
@@ -294,13 +296,23 @@ def watch(camera: Camera, send, stop: threading.Event, sent: dict) -> None:
     """Send the camera's pictures until ``stop``. An error costs one picture."""
     from maker_arm_lab.real import view
 
-    wait_s = 0.0
+    wait_s, last, lost = 0.0, time.monotonic(), False
+    say = lambda what: print(
+        f"{time.strftime('%F %T')} the {camera.name} camera {what}", flush=True
+    )
     try:
         while not stop.wait(wait_s):
             wait_s = POLL_S
             try:
                 got = camera.picture()
+                dark_s = time.monotonic() - last
+                if got is None and not lost and dark_s > LOST_S:
+                    lost = True
+                    say("gives no picture")
                 if got is not None:
+                    if lost:
+                        say(f"is back after {dark_s:.0f} s")
+                    last, lost = time.monotonic(), False
                     wait_s = 0.75 * view.PERIOD_NS / 1e9  # the rest goes into the next frame
                     send(camera.name, encode(got[0]), got[1])
                     sent[camera.name] += 1
