@@ -16,19 +16,29 @@ from maker_arm_lab.mj.env import MjLegoSortEnv
 from maker_arm_lab.mj.scene import overhead_camera_pose
 from maker_arm_lab.mj.stress import Stress
 from maker_arm_lab.real.camera_model import (
+    LEFT_OVERHEAD_OFFSET,
     RIG_OVERHEAD_FOV_DELTA,
     RIG_OVERHEAD_OFFSET,
+    RIGHT_OVERHEAD_OFFSET,
+    SHELF_OVERHEAD_OFFSET,
+    SIDE_OVERHEAD_FOV_DELTA,
+    STAND_OVERHEAD_FOV_DELTA,
+    STAND_OVERHEAD_OFFSET,
     Pinhole,
     Pose,
     ViewWarp,
+    left_view,
     matrix_quat,
     overhead_warp,
     plane_homography,
     project,
     quat_matrix,
     rig_view,
+    right_view,
     rotation_homography,
+    shelf_view,
     sim_overhead,
+    stand_view,
     wrist_warp,
 )
 from test_mj_heap_env import _can_render
@@ -189,18 +199,27 @@ def test_a_lower_desk_under_the_same_camera_height_gives_the_same_view():
     assert low / low[2, 2] == pytest.approx(level / level[2, 2])
 
 
-def test_the_rig_view_is_the_camera_the_simulator_recorded_the_demonstrations_with():
+@pytest.mark.parametrize(
+    "overhead, offset, fov_delta, learned",
+    [
+        ("phone", RIG_OVERHEAD_OFFSET, RIG_OVERHEAD_FOV_DELTA, rig_view),
+        ("stand", STAND_OVERHEAD_OFFSET, STAND_OVERHEAD_FOV_DELTA, stand_view),
+        ("left", LEFT_OVERHEAD_OFFSET, SIDE_OVERHEAD_FOV_DELTA, left_view),
+        ("right", RIGHT_OVERHEAD_OFFSET, SIDE_OVERHEAD_FOV_DELTA, right_view),
+        ("shelf", SHELF_OVERHEAD_OFFSET, SIDE_OVERHEAD_FOV_DELTA, shelf_view),
+    ],
+)
+def test_a_learned_view_is_the_camera_the_simulator_recorded_the_demonstrations_with(
+    overhead, offset, fov_delta, learned
+):
     """The offsets are the script's, and the simulator's own code puts its camera there."""
     text = (ROOT / "lerobot_stack" / "colab_rig_view.sh").read_text()
-    offset = re.search(r"--overhead_offset=(\S+)", text)[1]
-    assert tuple(float(v) for v in offset.split(",")) == RIG_OVERHEAD_OFFSET
-    assert float(re.search(r"--overhead_fov_delta=([-\d.]+)", text)[1]) == RIG_OVERHEAD_FOV_DELTA
-
-    stress = Stress(
-        overhead_offset=RIG_OVERHEAD_OFFSET,
-        overhead_fov_delta=RIG_OVERHEAD_FOV_DELTA,
-        native_view=True,
+    flags = re.search(
+        rf"{overhead}\) .*--overhead_offset=(\S+) --overhead_fov_delta=([-\d.]+)", text
     )
+    assert tuple(float(v) for v in flags[1].split(",")) == offset and float(flags[2]) == fov_delta
+
+    stress = Stress(overhead_offset=offset, overhead_fov_delta=fov_delta, native_view=True)
     draw = {"overhead_cam_dpos": (0.0,) * 3, "overhead_cam_drot_deg": (0.0,) * 3}
     nominal = overhead_camera_pose(draw, cameras.OVERHEAD_B2_BACK_M)  # --release_lean's
     model = types.SimpleNamespace(cam_pos={}, cam_quat={}, cam_fovy={})
@@ -209,20 +228,59 @@ def test_the_rig_view_is_the_camera_the_simulator_recorded_the_demonstrations_wi
     env._overhead_pose = lambda i: nominal
     MjLegoSortEnv._stress_cameras(env, 0)
 
-    view = rig_view()
+    view = learned()
     assert view.pose.pos == pytest.approx(model.cam_pos[0]) and view.row_pos == tuple(nominal[0])
     half_turn = quat_matrix(cameras.ROS_TO_MUJOCO_CAM)
     assert np.allclose(view.pose.rot @ half_turn, quat_matrix(model.cam_quat[0]))
     assert view.camera == Pinhole.sim(model.cam_fovy[0])
 
 
-def test_the_rig_view_looks_back_over_the_desk_from_the_tripod():
-    view = rig_view()
-    assert view.pose.pos == pytest.approx((0.65, 0.0, 0.95), abs=1e-3)
+@pytest.mark.parametrize("learned, height", [(rig_view, 0.95), (stand_view, 0.597)])
+def test_a_learned_view_looks_back_over_the_desk(learned, height):
+    view = learned()
+    assert view.pose.pos == pytest.approx((0.65, 0.0, height), abs=1e-3)
     assert project(view.camera, view.pose, (0.15, 0.0, 0.0)) == pytest.approx((112, 112), abs=0.2)
     base, far = (project(view.camera, view.pose, (x, 0.0, 0.0)) for x in (0.05, 0.25))
     assert base[1] > 112 > far[1]  # the base is at the bottom, as in the nominal view
     assert project(view.camera, view.pose, (0.15, 0.1, 0.0))[0] < 112  # and +y to the left
+
+
+def test_the_shelf_view_is_the_right_one_at_the_measured_place():
+    view, right = shelf_view(), right_view()
+    assert view.pose.pos == pytest.approx((0.2895, -0.5775, 0.6183), abs=1e-3)
+    assert view.camera == right.camera
+    aim = project(view.camera, view.pose, (0.18, -0.05, 0.0))
+    assert aim == pytest.approx((112, 112), abs=0.5)
+    corners = [(x, y, 0.08) for x in (0.03, 0.23) for y in (-0.23, 0.23)]
+    pixels = np.array([project(view.camera, view.pose, c) for c in corners])
+    assert pixels.min() > 0 and pixels.max() < view.camera.width
+
+
+@pytest.mark.parametrize("learned, side", [(left_view, 1.0), (right_view, -1.0)])
+def test_a_side_view_holds_the_boxes_and_the_kits_camera_covers_it(learned, side):
+    """The stand's lens is 42.2 degrees off the vertical and faces the arm. The plate may stand 6 cm
+    off on each axis and turned by 5 degrees."""
+    view = learned()
+    assert view.pose.pos == pytest.approx((0.25, 0.55 * side, 0.6), abs=1e-3)
+    assert project(view.camera, view.pose, (0.18, 0.05 * side, 0.0)) == pytest.approx(
+        (112, 112), abs=0.5
+    )
+    base, far = (project(view.camera, view.pose, (x, 0.0, 0.0)) for x in (0.05, 0.25))
+    assert base[1] > 112 > far[1]
+    corners = [(x, y, 0.08) for x in (0.03, 0.23) for y in (-0.23, 0.23)]
+    pixels = np.array([project(view.camera, view.pose, c) for c in corners])
+    assert pixels.min() > 0 and pixels.max() < view.camera.width
+
+    camera, tilt = Pinhole(1920, 1080, 685.3, 685.6, 945.9, 563.7), math.radians(42.2)
+    down = np.array([0.0, -side * math.sin(tilt), -math.cos(tilt)])
+    right = np.array([side, 0.0, 0.0])
+    lens = np.column_stack([right, np.cross(down, right), down])
+    for dx, dy, turn in ((0, 0, 0), (0.06, 0.06, 5), (-0.06, -0.06, -5), (0.06, -0.06, -5)):
+        yaw = quat_matrix(
+            (math.cos(math.radians(turn / 2)), 0, 0, math.sin(math.radians(turn / 2)))
+        )
+        pose = Pose(yaw @ lens, view.pose.pos + np.array([dx, dy, 0.0]))
+        assert overhead_warp(camera, pose, 0.0, view).coverage == 1.0, (dx, dy, turn)
 
 
 def test_the_warp_to_the_rig_view_takes_out_the_phones_turn_and_place():
@@ -241,6 +299,22 @@ def test_the_warp_to_the_rig_view_takes_out_the_phones_turn_and_place():
         seen = project(phone, pose, (x, y, height - 0.044))
         # the phone has about 4.9 of its pixels to one of the view
         assert np.hypot(*(source[:2] / source[2] - seen)) / 4.87 <= tolerance
+
+
+def test_the_kits_camera_on_its_stand_covers_the_view_of_the_stand():
+    """The stand holds the lens 42.2 degrees off the vertical and the view looks 40 degrees off it.
+    The frame covers the view with the plate 6 cm off on each axis and turned by 5 degrees too."""
+    view = stand_view()
+    camera = Pinhole(1920, 1080, 684.5, 684.7, 981.0, 545.0)
+    aim = math.degrees(math.atan2(0.5, 0.597))
+    level = Pose(view.pose.rot @ _rz(180.0) @ _rx(42.2 - aim), view.pose.pos)
+    assert -level.rot[2, 2] == pytest.approx(math.cos(math.radians(42.2)), abs=1e-3)
+    for dx, dy, turn in ((0, 0, 0), (0.06, 0.06, 5), (-0.06, -0.06, -5), (0.06, -0.06, -5)):
+        yaw = quat_matrix(
+            (math.cos(math.radians(turn / 2)), 0, 0, math.sin(math.radians(turn / 2)))
+        )
+        pose = Pose(yaw @ level.rot, level.pos + np.array([dx, dy, 0.0]))
+        assert overhead_warp(camera, pose, 0.0, view).coverage == 1.0, (dx, dy, turn)
 
 
 def test_a_half_resolution_decode_warps_to_the_same_view():

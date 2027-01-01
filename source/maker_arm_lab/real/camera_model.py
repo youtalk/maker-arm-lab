@@ -13,8 +13,9 @@ bilinearly and averaged over a supersampling grid. The overhead warp is the desk
 homography from the real camera to the simulator's nominal overhead camera: exact on the
 plane ``z = plane_z``, off it by the parallax of a part's height between the two camera
 centres, and good for any mount yaw and a small tilt. A policy adapted to the rig's own cameras
-learned another overhead view (``rig_view``), and the same homography brings the frame to that
-one: the real camera stands about there, so little parallax is left. The wrist warp is the rotation
+learned another overhead view (``rig_view``, ``stand_view``, ``left_view``, ``right_view``,
+``shelf_view``), and the same homography brings the frame to that one: the real camera stands about
+there, so little parallax is left. The wrist warp is the rotation
 homography from the real wrist camera to the simulated one, exact at every depth when the two
 share a centre. A view the source frame does not cover stays black; ``coverage`` says how
 much of it the frame covers.
@@ -37,6 +38,23 @@ RIG_OVERHEAD_FOV_DELTA = -18.0
 """The overhead view of the rig-view demonstrations, ``--overhead_offset`` and
 ``--overhead_fov_delta`` of ``lerobot_stack/colab_rig_view.sh`` (a test pins the two): a phone on
 a tripod at (0.65, 0, 0.95) m over the desk, cropped to 42 degrees."""
+STAND_OVERHEAD_OFFSET = (-39.95, 0.0, 0.0, 0.4879, 0.0, -0.1159)
+STAND_OVERHEAD_FOV_DELTA = -6.0
+"""The same with ``OVERHEAD=stand``: the kit's USB camera on the kit's camera stand, its lens at
+(0.65, 0, 0.597) m over the desk, turned in software to look at x = 0.15 m and cropped to 54
+degrees. The stand's joints are fixed, so the height and the lens's own 42 degrees off the vertical
+come from its parts."""
+LEFT_OVERHEAD_OFFSET = (-6.65, 39.62, 4.25, 0.0879, 0.55, -0.1129)
+RIGHT_OVERHEAD_OFFSET = (-6.65, -39.62, -4.25, 0.0879, -0.55, -0.1129)
+SIDE_OVERHEAD_FOV_DELTA = -20.0
+"""The same with ``OVERHEAD=left`` and ``right``: that camera and stand beside the arm, for a desk
+with a wall ahead. The lens stands at (0.25, +-0.55, 0.6) m, turned in software to look at
+(0.18, +-0.05) m and cropped to 40 degrees, with the base at the bottom as in the other views."""
+SHELF_OVERHEAD_OFFSET = (-10.05, -40.03, -6.5, 0.1274, -0.5775, -0.0946)
+"""The same with ``OVERHEAD=shelf``: the stand at the arm's right where it was clamped on
+2026-12-30 and measured, the lens at (0.290, -0.578, 0.618) m over the desk, with the aim and the
+crop of ``right``. A hand 150 mm over the desk shows 3.9 px of 224 off in the view of ``right`` and
+where it belongs in this one."""
 
 
 @dataclass(frozen=True)
@@ -166,17 +184,40 @@ def sim_view(back_m: float = 0.0) -> OverheadView:
     return OverheadView(camera, pose, tuple(float(v) for v in pose.pos))
 
 
-def rig_view() -> OverheadView:
-    """The view of the policies trained on the rig-view demonstrations. The simulator recorded it
-    from a moved camera (``--native_view``) and left the nominal camera in the context row, the
-    release lean's (``cameras.OVERHEAD_B2_BACK_M``)."""
+def _moved_view(offset: Sequence[float], fov_delta: float) -> OverheadView:
+    """The view of demonstrations that the simulator recorded from a moved camera
+    (``--native_view``). It left the nominal camera in the context row, the release lean's
+    (``cameras.OVERHEAD_B2_BACK_M``)."""
     nominal = sim_view(cameras.OVERHEAD_B2_BACK_M).row_pos
-    turn, shift = RIG_OVERHEAD_OFFSET[:3], RIG_OVERHEAD_OFFSET[3:]
     pose = Pose.from_pos_quat(
-        np.add(nominal, shift), offset_rotation(cameras.OVERHEAD_CAM_ROT, *turn)
+        np.add(nominal, offset[3:]), offset_rotation(cameras.OVERHEAD_CAM_ROT, *offset[:3])
     )
-    camera = Pinhole.sim(cameras.OVERHEAD_FOV_DEG + RIG_OVERHEAD_FOV_DELTA)
-    return OverheadView(camera, pose, nominal)
+    return OverheadView(Pinhole.sim(cameras.OVERHEAD_FOV_DEG + fov_delta), pose, nominal)
+
+
+def rig_view() -> OverheadView:
+    """The view of the policies trained on the demonstrations of the phone on its tripod."""
+    return _moved_view(RIG_OVERHEAD_OFFSET, RIG_OVERHEAD_FOV_DELTA)
+
+
+def stand_view() -> OverheadView:
+    """The view of the policies trained on the demonstrations of the kit's camera stand."""
+    return _moved_view(STAND_OVERHEAD_OFFSET, STAND_OVERHEAD_FOV_DELTA)
+
+
+def left_view() -> OverheadView:
+    """The view of the kit's camera stand at the arm's left (+y)."""
+    return _moved_view(LEFT_OVERHEAD_OFFSET, SIDE_OVERHEAD_FOV_DELTA)
+
+
+def right_view() -> OverheadView:
+    """The view of the kit's camera stand at the arm's right (-y)."""
+    return _moved_view(RIGHT_OVERHEAD_OFFSET, SIDE_OVERHEAD_FOV_DELTA)
+
+
+def shelf_view() -> OverheadView:
+    """The view of the kit's camera stand as it stands at the arm's right since 2026-12-30."""
+    return _moved_view(SHELF_OVERHEAD_OFFSET, SIDE_OVERHEAD_FOV_DELTA)
 
 
 def _plane_to_image(camera: Pinhole, pose: Pose, plane_z: float) -> np.ndarray:

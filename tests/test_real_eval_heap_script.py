@@ -1,6 +1,7 @@
 """MS5 design sections 7 and 8: the real eval client's token contract, its hold and release."""
 
 import ast
+import dataclasses
 import io
 import json
 import math
@@ -219,10 +220,14 @@ def test_pi05_is_served_as_its_reads_were():
     client = shlex.split(re.search(r'"(--retry_noise_at .*?)"', text)[1])
     added = {k.strip("-"): float(v) for k, v in zip(*[iter(client)] * 2)}
     pi05 = real_eval_heap.POLICIES["pi05_rig"]
-    assert pi05.switches == {**real_eval_heap.SERVED_SWITCHES, **added} and pi05.rig_view
+    assert pi05.switches == {**real_eval_heap.SERVED_SWITCHES, **added}
+    assert pi05.view == "rig_view"
+    for place in ("stand", "left", "right"):
+        served = real_eval_heap.POLICIES[f"pi05_{place}"]
+        assert served == dataclasses.replace(pi05, view=f"{place}_view")
     act = real_eval_heap.POLICIES["act_s"]
     assert act == real_eval_heap.Served(
-        real_eval_heap.SERVED_INFERENCE, real_eval_heap.SERVED_SWITCHES, False, 0.0
+        real_eval_heap.SERVED_INFERENCE, real_eval_heap.SERVED_SWITCHES, "", 0.0
     )
 
 

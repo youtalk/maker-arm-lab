@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -105,21 +106,44 @@ def test_every_refusal_ends_in_its_token(run, tmp_path):
         (["data"], {"DRIVE_DIR": tmp_path / "none"}, "set DRIVE_DIR"),
         (["data"], {"CORPUS": tmp_path}, "set CORPUS"),
         (["data"], {"FEW": 10}, "want 1 <= FEW < HEAPS"),
+        (["data"], {"OVERHEAD": "tripod"}, "OVERHEAD is phone, stand, left, right or"),
         (["read"], {}, "set ADAPTER"),
     ):
         code, out, _ = run(*args, **extra)
         assert code == 1 and out.splitlines()[-1].startswith(f"RIG_VIEW_FAIL status=1 {reason}")
 
 
-def test_the_script_and_the_heap_clients_agree_on_the_view():
-    """The two views of the script parse, for the recorder and for the readiness suite."""
+@pytest.mark.parametrize(
+    "extra, offset",
+    [
+        ({}, "-27.76,0,0,"),
+        ({"OVERHEAD": "stand"}, "-39.95,0,0,"),
+        ({"OVERHEAD": "shelf", "TEACHER": "--flow --descend_speed 2.5"}, "-10.05,-40.03,-6.5,"),
+    ],
+)
+def test_data_records_the_view_of_the_chosen_overhead_camera(run, extra, offset):
+    code, out, rows = run("data", **extra)
+    assert code == 0, out
+    for *_, args in rows:
+        assert "--native_view" in args
+        assert sum(a.startswith(f"--overhead_offset={offset}") for a in args) == 1
+        # The caller's teacher stands behind the script's own flags: argparse takes the last.
+        pace = [b for a, b in pairwise(args) if a == "--descend_speed"]
+        assert pace == (["3.0", "2.5"] if "TEACHER" in extra else ["3.0"])
+        assert ("--flow" in args) == ("TEACHER" in extra)
+
+
+@pytest.mark.parametrize("overhead", ["phone", "stand", "shelf"])
+def test_the_script_and_the_heap_clients_agree_on_the_view(overhead):
+    """The views of the script parse, for the recorder and for the readiness suite."""
     import re
     import shlex
 
     from helpers import load_script
 
     text = SCRIPT.read_text()
-    cameras = shlex.split(" ".join(re.findall(r'^CAMERAS\+?="(.*)"$', text, re.MULTILINE)))
+    wrist = re.search(r'^CAMERAS="(.*)"$', text, re.MULTILINE)[1]
+    cameras = shlex.split(wrist + re.search(rf'{overhead}\) CAMERAS\+="(.*)" ;;', text)[1])
     assert len(cameras) == 3
     batch, supervisor = load_script("mj_generate_batch"), load_script("run_gate_eval")
     scene = ["--out_dir", "/tmp/x", "--heap_k", "10", "--tray", "--sparse_gap", "0.035"]
