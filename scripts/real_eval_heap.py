@@ -63,6 +63,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import math
 import os
 import random
 import signal
@@ -630,6 +631,16 @@ def check_wrist(config, without) -> None:
         )
 
 
+def reach_the_tray(config) -> None:
+    """Widen this process's reach when the rig's tray has a corner beyond it. The selector skips a
+    part out of reach, and a rig that lays parts there has a policy that learned to fetch them."""
+    from maker_arm_lab.core import layout
+
+    corner = [abs(c) + side / 2 for c, side in zip(config.tray_centre, config.tray_interior)]
+    if math.hypot(*corner) > layout.SCATTER_MAX_RADIUS:
+        layout.reach_wide()
+
+
 def selector(env, rng, budget: int):
     """The factory of the ``HeapOracle`` that selects each target on ``env``, a rig."""
     from maker_arm_lab.core.heap_oracle import HeapOracle
@@ -667,6 +678,7 @@ def build_world(args, world: dict) -> None:
     served = POLICIES[args.policy]
     config = RigConfig.from_json(Path(args.rig).expanduser()) if args.rig else RigConfig()
     check_desk(config)
+    reach_the_tray(config)
     check_camera_path(args, config)
     check_jaw(args, config)
     check_tag(config, args.without)
