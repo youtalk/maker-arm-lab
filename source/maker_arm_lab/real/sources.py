@@ -8,7 +8,8 @@ calibrated camera; a later one that moves fx, fy, cx or cy past ``K_REBUILD_PX``
 the warp, and every one records how far fx drifted (ARKit refocuses). Each JPEG is decoded at
 the warp's DCT reduction and warped. ``on_image`` takes a USB camera's frame as it was read
 instead (``real.uvc.UvcOverhead``): it is reduced by the same factor, warped through OpenCV, and
-its JPEG is made only when a look asks for it (``LazyJpeg``). A JPEG or a frame before any
+its JPEG is made only when a look asks for it (``LazyJpeg``); the look's stand fit then reads
+the frame itself, and no JPEG is decoded for it. A JPEG or a frame before any
 camera model, or of another
 size than the camera's, is dropped (``dropped``, ``error``); so is a message whose
 conversion or callback raised (``on_error``, which ``real.ros.ConduitSubscriber`` calls), so
@@ -47,9 +48,15 @@ K_REBUILD_PX = 0.5
 """A camera info whose fx, fy, cx or cy moves more than this many pixels rebuilds the warp."""
 
 
+def grey_of_jpeg(data: bytes) -> np.ndarray:
+    """A JPEG as a grey picture, (H, W) uint8."""
+    return np.asarray(Image.open(io.BytesIO(data)).convert("L"))
+
+
 class LazyJpeg:
     """The JPEG of a frame in OpenCV's channel order, encoded when ``bytes()`` first asks for
-    it. The loop needs an overhead frame's JPEG only at a look, and a frame at every step."""
+    it. The loop needs an overhead frame's JPEG only at a look, and a frame at every step.
+    The frame is let go once its JPEG is made."""
 
     def __init__(self, bgr: np.ndarray, encode=encode_jpeg):
         self._bgr, self._encode = bgr, encode
@@ -61,6 +68,16 @@ class LazyJpeg:
             if self._data is None:
                 self._data, self._bgr = self._encode(self._bgr), None
             return self._data
+
+    def grey(self) -> np.ndarray:
+        """The frame as a grey picture, (H, W) uint8: from the frame itself while it is held,
+        with the weights a JPEG's decoding has, and from the JPEG after that."""
+        import cv2
+
+        with self._lock:
+            if self._bgr is not None:
+                return cv2.cvtColor(self._bgr, cv2.COLOR_BGR2GRAY)
+            return grey_of_jpeg(self._data)
 
 
 @dataclass(frozen=True)
@@ -207,9 +224,12 @@ class ConduitOverhead:
         self.frames.put(Latest(view, raw, frame.at.arrival_mono_ns, frame.at.stamp_ns))
 
     def bundle(self, latest: Latest) -> FrameBundle:
+        # A frame that came with no JPEG on its way is read before its JPEG lets it go.
+        direct = self._stand is not None and isinstance(latest.raw, LazyJpeg)
+        grey = latest.raw.grey() if direct else None
         jpeg = bytes(latest.raw)
         if self._stand is not None:
-            grey = np.asarray(Image.open(io.BytesIO(jpeg)).convert("L"))
+            grey = grey_of_jpeg(jpeg) if grey is None else grey
             fit = self._stand.fit(grey, self.camera, self.pose)
             self.stand_moves.append(None if fit is None else round(fit[1], 1))
             self._stands = self._stands if fit is None else fit[0]
