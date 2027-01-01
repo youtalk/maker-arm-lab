@@ -386,11 +386,11 @@ LOOP_SETTINGS = ("rake_cap", "retry_noise_at")
 """The heap loop's integer settings, recorded and matched like the switches; 0 is off.
 ``retry_noise_at`` (MS7h) reaches the client through --client_flags, as --replan_on_switch does,
 and is recorded only when on."""
-LOOP_MARGINS = {"guard_margin": 0.010, "level_desk": 0.0}
+LOOP_MARGINS = {"guard_margin": 0.010, "level_desk": 0.0, "square_above": 0.040}
 """The heap loop's float settings and their defaults, recorded only off the default and matched
 like the switches. ``guard_margin`` (MS7h) reaches the client through --client_flags; its default
 is ``core.loop.GUARD_BOX_MARGIN_M``, copied and pinned by the test. ``level_desk`` is 0 when
-off."""
+off. The default of ``square_above`` is a copy of ``core.loop.SQUARE_ABOVE``, pinned by the test."""
 PERCEPTION_KNOBS = (
     "pos",
     "heading",
