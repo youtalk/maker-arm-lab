@@ -3,8 +3,8 @@
     python3 gripper_map.py GRIPPER.json RIG_IN.json RIG_OUT.json
 
 It prints shell assignments (``GMAP`` for ``maker-arm-cli serve --gripper_map``, and the jaw
-positions ``OPEN``, ``SHUT`` and ``STEPS`` in m) and writes the rig file with the ``jaw_open`` that
-fits them. ``gripper.json`` keeps two corrections apart:
+positions ``OPEN`` and ``SHUT`` in m) and writes the rig file with the ``jaw_open`` that fits them.
+``gripper.json`` keeps two corrections apart:
 
 - ``b_true``: ``gap = a * angle + b_true`` is what stands between the pads. The first arm's earlier
   offset of -1.733 mm read a brick 3.7 mm too wide by hand and 2.2 mm too wide under the closing
@@ -21,8 +21,6 @@ import json
 import sys
 from pathlib import Path
 
-OPENING_STEPS = 5
-
 
 def jaw_map(gripper: dict) -> dict:
     """``a`` and ``b`` of the gap, and one jaw's position (half the gap) shut and open, m."""
@@ -37,12 +35,7 @@ def main() -> None:
     rig = json.loads(rig_in.read_text())
     rig["jaw_open"] = round(m["open"], 5)
     rig_out.write_text(json.dumps(rig, indent=2))
-    way = (m["open"] - m["shut"]) / OPENING_STEPS
-    steps = " ".join(f"{m['shut'] + way * k:.4f}" for k in range(1, OPENING_STEPS))
-    print(
-        f"GMAP={m['a']:.6f},{m['b']:.6f}; OPEN={m['open']:.5f}; SHUT={m['shut']:.5f};"
-        f" STEPS='{steps}'"
-    )
+    print(f"GMAP={m['a']:.6f},{m['b']:.6f}; OPEN={m['open']:.5f}; SHUT={m['shut']:.5f}")
 
 
 if __name__ == "__main__":

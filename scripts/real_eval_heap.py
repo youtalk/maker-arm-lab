@@ -248,7 +248,8 @@ CAMERA_WAIT_S = 5.0
 """From the open camera to its first picture: 1 s goes to the exposure (``real.uvc``)."""
 
 LOOKS = 3
-"""How often the shelf may fail the check before the run is refused."""
+"""How many pictures of the shelf may fail the check before the run is refused. From the second on the
+worker also names what lies beside the picking area, which takes it 0.8 s more."""
 
 
 class TokenArgumentParser(argparse.ArgumentParser):
@@ -539,9 +540,9 @@ def look(env, want: int) -> None:
 
     backend = env.perception_backend
     moves = getattr(env.overhead_source, "stand_moves", [])
-    for _ in range(LOOKS):
+    for n in range(LOOKS):
         before = len(moves)
-        bricks, outside = backend.warm_up()
+        bricks, outside = backend.warm_up(shelf.BESIDE_M if n else 0.0)
         why, remark = [], ""
         if moves:  # one per picture, for a rig that has the shelf's edges
             seen = [px for px in moves[before:] if px is not None]

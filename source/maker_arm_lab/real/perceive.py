@@ -52,7 +52,6 @@ from maker_arm_lab.real import tags, view
 from maker_arm_lab.real.arm_shape import ArmShape
 from maker_arm_lab.real.camera_model import Pinhole, Pose, quat_matrix
 from maker_arm_lab.real.rig import NUM_BOXES, fold_box_yaw, label_boxes
-from maker_arm_lab.real.shelf import BESIDE_M
 
 PERCEPTION_STACK = Path(__file__).resolve().parents[3] / "perception_stack"
 WARM_UP_TIMEOUT_MS = 10_000
@@ -169,10 +168,10 @@ class OverheadLook:
     arrays: dict
     pick: tuple[float, float, float]
     arm: list[np.ndarray] | None = None
-    """The arm in the frame (``RealEnv.overhead_arm``) of a look taken ahead, None for the last
-    step's."""
+    """The arm in the frame (``RealEnv.overhead_arm``) of a look taken during a carry, None for the
+    last step's."""
     reply: Future | None = None
-    """The worker's answer to a look taken ahead, which may still be on its way."""
+    """The worker's answer to a look taken ahead, which may still be on its way, or to the warm-up's."""
 
 
 def add_boxes(known, seen) -> list:
@@ -366,8 +365,8 @@ class RealMarker:
         """``fk_point``, the pick point, is ``MarkerBias``'s and is not read: the tag has its own."""
         env, last = self.backend.env, self.perceiver.last_look
         env.ticks.note_perception()
-        # The arm was on its way in a look taken ahead, and the FK below is the last step's.
-        fk = env.gripper_tag() if last.reply is None else None
+        # The arm was on its way in a look taken during a carry, and the FK below is the last step's.
+        fk = env.gripper_tag() if last.arm is None else None
         seen = None if fk is None else self._find(last, float(fk[2]))
         if seen is None:
             self.misses += 1
@@ -589,23 +588,31 @@ class RealPerception:
             self.env.trip("perception", f"lift class {cls!r}")
         return str(cls), 0
 
-    def warm_up(self) -> tuple[list, list]:
+    def warm_up(self, margin: float = 0.0) -> tuple[list, list]:
         """Before the first tick: one ``parts`` call, and the boxes, each kept from the first picture
         that shows it. The first call of a freshly started worker took 1.3 s (2026-12-30), over the
-        cap of a perception tick. Returns the places of the parts, and of those that lie up to
-        ``BESIDE_M`` beside the picking area: nothing but the check of the shelf reads them."""
+        cap of a perception tick. Nothing moves from here to the first look, which takes this answer.
+
+        Returns the places of the parts, and of those that lie up to ``margin`` beside the picking
+        area. With 3 cm of it the worker takes 2.0 s and not 1.2 (2027-01-01)."""
         frame = self.env.overhead_frame()
+        header = {**frame.header, "margin": margin} if margin else frame.header
         try:
-            header = {**frame.header, "margin": BESIDE_M}
-            seen, _ = self.client.call("parts", header, frame.arrays, WARM_UP_TIMEOUT_MS)
+            answer = self.client.call("parts", header, frame.arrays, WARM_UP_TIMEOUT_MS)
             for _ in range(BOX_LOOKS):
-                frame = self.env.overhead_frame(latest=True)
-                reply, _ = self.client.call("boxes", frame.header, frame.arrays, WARM_UP_TIMEOUT_MS)
+                latest = self.env.overhead_frame(latest=True)
+                reply, _ = self.client.call(
+                    "boxes", latest.header, latest.arrays, WARM_UP_TIMEOUT_MS
+                )
                 self.boxes = add_boxes(self.boxes, reply.get("poses", []))
                 if len(self.boxes) >= NUM_BOXES:
                     break
         except WorkerError as err:
             self.env.trip("perception", f"the warm-up: {err}")
+        call = Future()
+        call.set_result(answer)
+        self._ahead = OverheadLook(frame.header, frame.arrays, (math.nan,) * 3, reply=call)
+        seen = answer[0]
         parts = [d["centre"] for d in seen["detections"] if self.env.rig.may_lie(d["size"])]
         return parts, seen.get("outside", [])
 

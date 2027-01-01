@@ -153,7 +153,7 @@ drop_client() {
 
 case $STEP in
   serve | check | walk | jaws | back | client | go | home)
-    # GMAP, OPEN, SHUT and STEPS
+    # GMAP, OPEN and SHUT
     map=$(python3 "$HERE/gripper_map.py" "$GRIPPER" "$RIG" "$RIG_RUN") || no "no gripper map"
     eval "$map"
     DAEMON=(--profile "$PROFILE" --dynamics "$DYNAMICS" --gripper_map="$GMAP" "${SERVE_FLAGS[@]}")
@@ -202,10 +202,8 @@ case $STEP in
   jaws)
     holds
     [ "$AT" = start ] || no "the arm is not at the start pose (it is: $AT)"
-    # in steps: one jump of 38 mm drove the jaws into their stop with 7.5 N m (2026-12-30)
-    for J in $STEPS; do
-      run_plan "jaws$J" --jaw="$J" > /dev/null 2>&1 || no "the jaws stopped at a step, $(told)"
-    done
+    # a cli before maker-arm-rs #65 opens them in one jump, which drove them into their stop with 7.5 N m
+    "$CLI" run --help | grep -q -- "--jaw.*smoothly" || no "$CLI is older than the lab's pin"
     move jaws start --jaw="$OPEN"
     ;;
 
