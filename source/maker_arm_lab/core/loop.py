@@ -279,6 +279,13 @@ first. On a rig-view read of 2027-01-01 with white and clear bricks the pi0.5 po
 the 20 tries that ran out of steps, 5 to 46 mm up, and in 2 of the 134 that it ended well by itself.
 The census rows then carry ``grip_guard``, whether this rule asked for the cycle's handoff.
 
+``up_limit`` N (with ``carry_guard``; 0 is off) hands a part to the rig once closed jaws held it for
+N steps in a row and the detector read no lift. The rig lifts it straight up first. It ends the
+hover that neither ``lift_limit`` nor ``grip_guard`` sees: the jaws stay closed, and the part is
+over ``LIFT_BEGUN_M`` up. On the rig-view reads of 2027-01-01 the pi0.5 policy stood so, 20 to 36 mm
+up, to the end of the cycle's 800 steps in 2 to 6 of 200 tries. Of the tries that it ended well by
+itself in three reads, 1 of 439 took 120 steps.
+
 ``close_on`` (continuous gripper, served row; off by default) closes the jaws further when they come
 to rest at their close command with nothing between them (``closed_on_gap``). The close is 6 mm under
 the served width, and a part that is narrower than the row says is only touched by it. On the first
@@ -1473,11 +1480,10 @@ class Cycle:
     close_on: float | None = None  # m, ``close_on``: the gap it commands, None before it begins
     flat_hold: int = 0  # ``lift_limit``: steps in a row held with no rise begun
     shut_low: float = math.inf  # m, the pick point's lowest height since the jaws closed
+    grip_run: int = 0  # ``grip_guard``, ``up_limit``: steps in a row held by closed jaws
     # ``grip_guard`` (None and unexported without it): whether the rule asked for the cycle's
-    # handoff; the steps in a row with a part held by closed jaws, and whether the last step's
-    # command would have opened them.
+    # handoff, and whether the last step's command would have opened the jaws.
     grip_guard: bool | None = None
-    grip_run: int = 0
     grip_due: bool = False
     lift_seen: bool = False  # the census read the cycle's first lift (detector or carry)
     lift_part: int = -1  # the contact-held part at that lift
@@ -2679,6 +2685,7 @@ def rollout(
     clear_enough: float = 0.0,
     carry_limit: int = 0,
     lift_limit: int = 0,
+    up_limit: int = 0,
     close_on: bool = False,
     grip_guard: bool = False,
     late_look: int = 0,
@@ -2877,7 +2884,8 @@ def rollout(
         raise EvalFailure("retry_noise_at", "reads carry_guard's stall and asks by the replan flag")
     if not 0.0 <= guard_margin < math.inf:
         raise EvalFailure("guard_margin", "must be a finite margin of 0 m or more")
-    for name, limit in (("carry_limit", carry_limit), ("lift_limit", lift_limit)):
+    limits_held = {"carry_limit": carry_limit, "lift_limit": lift_limit, "up_limit": up_limit}
+    for name, limit in limits_held.items():
         if limit < 0 or (limit and not carry_guard):
             raise EvalFailure(name, "is 0 steps or more and hands over as carry_guard does")
     if late_look < 0 or (late_look and not (perceived and replan_on_switch and policy is not None)):
@@ -3159,6 +3167,8 @@ def rollout(
         switches["carry_limit"] = int(carry_limit)
     if lift_limit:
         switches["lift_limit"] = int(lift_limit)
+    if up_limit:
+        switches["up_limit"] = int(up_limit)
     if close_on:
         switches["close_on"] = True
     if grip_guard:
@@ -3624,17 +3634,17 @@ def rollout(
                     due = air or c.guard_run >= GUARD_STALL_STEPS or c.rim_due
                     if carry_limit and c.first_hold_at is not None:
                         due |= step - c.start_step - c.first_hold_at >= carry_limit
-                    stuck = False
+                    up = d.lifted or (c.carried and not c.carry_released)
+                    low = not up and (c.grip_due or 0 < up_limit <= c.grip_run)
                     if lift_limit:
                         shut = gap_cmd[i] < c.close_below
-                        stuck = flat_hold_step(c, shut, d.holding, top_picks[i][2]) >= lift_limit
-                    low = stuck or (c.grip_due and not d.lifted)  # not up yet: straight up first
+                        low |= flat_hold_step(c, shut, d.holding, top_picks[i][2]) >= lift_limit
                     if d.holding and (due or low) and not voting:
                         if c.rim_due:
                             c.release_handoff = True
                         if c.grip_due:
                             c.grip_guard = True
-                        _hand_off(st, rig, i, d, float(gaps[i]), up=low)
+                        _hand_off(st, rig, i, d, float(gaps[i]), up=low)  # straight up first
                     elif air and not d.holding:
                         c.stall_open = True
                         st.fail_mem.book(c.target_xy)
@@ -3792,9 +3802,9 @@ def rollout(
                 if guarding:
                     gap, kept = guarded_gap(gap, float(gaps[i]), gap_cmd[i], c.guard_gap)
                 c.guard_gap = kept
+                shut = d.holding and gap_cmd[i] < c.close_below
+                c.grip_run = c.grip_run + 1 if shut else 0
                 if grip_guard:
-                    shut = d.holding and gap_cmd[i] < c.close_below
-                    c.grip_run = c.grip_run + 1 if shut else 0
                     opens = gap >= c.close_below and not lifted and c.handoff is None
                     c.grip_due = opens and c.grip_run >= GRIP_GUARD_STEPS
                     if c.grip_due:  # the next step hands the part to the rig

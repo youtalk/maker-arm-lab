@@ -167,6 +167,7 @@ SERVED_PI05_SWITCHES = {
     "guard_margin": 0.020,
     "lift_budget": 300,
     "lift_limit": 45,
+    "up_limit": 120,
     "close_on": True,
     "grip_guard": True,
     "square_above": 0.080,
@@ -180,7 +181,8 @@ askew: 52 of 608 against 100 of 605. With both, 544 of 600 parts were stowed, an
 A part held for ``lift_limit`` steps with no rise begun, 3 s at half pace, goes to the rig. On the
 simulator the policy of ``pi05_flow`` began to rise after 17 steps at the median and 22 at p90. It
 stood 45 steps in 30 of 1,052 tries, each with the target in the jaws, and 16 of them ended with no
-stow. ``close_on`` grips a brick that lies on its long side, 10 mm between the jaws and not 12.
+stow. One held for ``up_limit`` steps in a row and not 5 cm up, 8 s at half pace, goes there too.
+``close_on`` grips a brick that lies on its long side, 10 mm between the jaws and not 12.
 ``grip_guard`` keeps a part that the policy would let go on its way up: with white and clear bricks,
 40 % of them turned over or on a side, 189 of 200 parts went into the right box with it and 184
 without, in 200 tries and not 222. No rake: with no grip possible the loop would sweep the closed
