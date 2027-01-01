@@ -49,8 +49,8 @@ def test_the_tick_log_tags_one_tick_and_starts_the_next_clean():
 def test_the_caps_split_by_perception():
     assert pacing.over_cap(pacing.Tick(0.099, False, None)) is None
     assert "100 ms" in pacing.over_cap(pacing.Tick(0.101, False, None))
-    assert pacing.over_cap(pacing.Tick(0.9, True, None)) is None
-    assert "perception" in pacing.over_cap(pacing.Tick(1.1, True, None))
+    assert pacing.over_cap(pacing.Tick(1.9, True, None)) is None
+    assert "perception" in pacing.over_cap(pacing.Tick(2.1, True, None))
 
 
 def test_a_forward_tick_gets_the_policys_allowance():
@@ -59,11 +59,11 @@ def test_a_forward_tick_gets_the_policys_allowance():
     assert pacing.over_cap(pacing.Tick(0.49, False, forward), 0.4) is None
     over = pacing.over_cap(pacing.Tick(0.51, False, forward), 0.4)
     assert over == "forward tick of 510 ms over 500 ms"
-    assert pacing.over_cap(pacing.Tick(1.3, True, forward), 0.4) is None
-    assert "1400 ms" in pacing.over_cap(pacing.Tick(1.5, True, forward), 0.4)
+    assert pacing.over_cap(pacing.Tick(2.3, True, forward), 0.4) is None
+    assert "2400 ms" in pacing.over_cap(pacing.Tick(2.5, True, forward), 0.4)
     for policy_ms in (pop, None):  # no forward ran: the caps stay
         assert "over 100 ms" in pacing.over_cap(pacing.Tick(0.2, False, policy_ms), 0.4)
-        assert "over 1000 ms" in pacing.over_cap(pacing.Tick(1.1, True, policy_ms), 0.4)
+        assert "over 2000 ms" in pacing.over_cap(pacing.Tick(2.1, True, policy_ms), 0.4)
 
 
 def test_the_summary_reads_plain_perception_and_forward_ticks_apart():

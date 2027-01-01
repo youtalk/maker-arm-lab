@@ -130,11 +130,11 @@ whose ``config.json`` has ``n_action_steps`` 25, behind ``pi05_server.py --noise
 --still_noise_scale 1.0 --jaw_noise_abs 1 --jaw_latch 15 --retry_noise_scale 1.0``."""
 SERVED_PI05_SWITCHES = {**SERVED_SWITCHES, "retry_noise_at": 20, "guard_margin": 0.020}
 """S's switches and the two that the pi0.5 reads add (MS7h)."""
-PI05_FORWARD_S = 0.4
+PI05_FORWARD_S = 0.9
 """What a refill of the pi0.5 queue may add to a tick. It runs up to two forwards, because a still
-chunk is drawn again, and one took at most 166 ms on an idle RTX 5090
-(docs/ms7k-pi05-accuracy-sim2real.md, section 7). The arm holds its last row meanwhile, as through
-a perception call."""
+chunk is drawn again. One took at most 166 ms on an idle RTX 5090
+(docs/ms7k-pi05-accuracy-sim2real.md, section 7) and 372 ms (p99) on the Jetson Thor. The arm holds
+its last row meanwhile, as through a perception call."""
 CALL_SWITCHES = {"marker": "marker_bias", "wrist": "wrist_fix", "lift": "class_views"}
 """The looks that the loop can run without, and the switch that goes off with each. The client takes
 the ``marker`` look itself (``real.perceive.RealMarker``) and the worker the other two. With no
@@ -174,7 +174,7 @@ OVERHEAD_OFF_MAX_M = 0.06
 """How far from the learned place the overhead camera may stand for a policy with a ``Served.view``,
 per axis. The reads at ``--camera_spread 3`` moved it by up to this. The warp corrects the turn and
 the desk plane, so what is left is the parallax of what stands over the desk."""
-START_OFF_MAX_RAD = 0.35  # INITIAL: the arm's own J4 stops 0.16 rad short of the start pose
+START_OFF_MAX_RAD = 0.35  # INITIAL: 20 degrees, no read measured what the policy takes
 """How far each joint may stand from the pose where every demonstration began
 (``robots.frames.HOME_JOINT_POS``). From the folded rest the policy has seen nothing, and its first
 targets are far away."""
@@ -488,6 +488,7 @@ def build_world(args, world: dict) -> None:
     env.perception_backend = RealPerception(
         env, client, env.cfg.num_bricks, read_lift="lift" not in args.without
     )
+    env.perception_backend.warm_up()
     rng = random.Random(args.run_seed)
 
     def factory(i, bl, episode_draw):

@@ -360,6 +360,7 @@ def test_build_world_checks_and_warms_the_server_before_it_connects_the_arm():
     connect = next(i for i, text in enumerate(body) if "connect_arm(" in text)
     assert check < body.index("server.warm_up()") < connect
     assert body.index("check_worker_calls(client.serves, args.without)") < connect
+    assert "env.perception_backend.warm_up()" in body
     assert body[-4:] == [
         "world['policy'] = TimedPolicy(server, env.ticks, env.trip)",
         "gc.collect()",

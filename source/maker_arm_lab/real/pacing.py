@@ -20,8 +20,10 @@ from maker_arm_lab.real.latency import percentile
 CONTROL_HZ = 30.0
 TICK_CAP_S = 0.100
 """MS5 design section 8: a tick without a perception call over this holds the arm."""
-PERCEPTION_TICK_CAP_S = 1.0
-"""MS5 design section 8: a tick with a perception call over this holds the arm."""
+PERCEPTION_TICK_CAP_S = 2.0
+"""A tick with a perception call over this holds the arm. The MS5 design (section 8) set 1 s. A
+``parts`` call takes 0.3 s on an RTX 5090 and 1.1 to 1.6 s on the Jetson Thor, and the arm holds
+its last row meanwhile."""
 FORWARD_MS = 2.0
 """A policy call over this many ms ran a forward; a queue pop takes microseconds."""
 LATE_SLACK_S = 0.002
