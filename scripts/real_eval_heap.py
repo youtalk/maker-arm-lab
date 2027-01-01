@@ -557,13 +557,14 @@ def look(env, want: int) -> None:
     moves = getattr(env.overhead_source, "stand_moves", [])
     for n in range(LOOKS):
         before = len(moves)
-        bricks, outside = backend.warm_up(shelf.BESIDE_M if n else 0.0)
+        bricks, seen = backend.warm_up(shelf.BESIDE_M if n else 0.0)
         why, remark = [], ""
         if moves:  # one per picture, for a rig that has the shelf's edges
-            seen = [px for px in moves[before:] if px is not None]
-            moved, remark = shelf.camera_moved(seen[-1] if seen else None)
+            px = [px for px in moves[before:] if px is not None]
+            moved, remark = shelf.camera_moved(px[-1] if px else None)
             why = [moved] if moved else []
-        why += shelf.faults(backend.boxes, bricks, outside, want, env.rig)
+        why += shelf.faults(backend.boxes, bricks, seen.get("outside", []), want, env.rig)
+        remark += shelf.pull(shelf.far_edge(seen, env.rig), env.rig)
         print(shelf.verdict(why, backend.boxes, bricks, remark), flush=True)
         if not why:
             return

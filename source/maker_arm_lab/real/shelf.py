@@ -14,6 +14,9 @@ BOX_OFF_M = 0.010
 BESIDE_M = 0.03
 """How far beside the picking area a brick is looked for, to say that it lies outside."""
 
+EDGE_M = 0.02
+"""How far inside the far edge the middle of a brick has to lie to be seen whole, half a 2x4 and some."""
+
 MOVED_PX, MOVED_MAX_PX = 2.0, 10.0
 """From the first on a remark, past the second a NO. One pixel is about 0.9 mm on the shelf. The places
 are corrected, but the policy sees the picture as from the calibrated place."""
@@ -56,6 +59,31 @@ def faults(boxes: list, bricks: list, outside: list, want: int, rig: RigConfig) 
                 f"OUTSIDE the picking area (x {ax0} to {ax1}, y {ay0} to {ay1} mm): {mm(outside)}"
             )
     return why
+
+
+def far_edge(reply: dict, rig: RigConfig) -> list:
+    """The places of the bricks that the loop leaves at the far edge of the picking area. ``reply`` is
+    the worker's to ``parts``. Their middle lies outside, or the edge cuts them and they read as another
+    size. In a run of 2027-01-01 two of six bricks lay so, and nothing said it. Beside the area the
+    boxes' rims read as bricks, so only the far edge counts."""
+    (cx, cy), (lx, ly) = rig.tray_centre, rig.tray_interior
+    cut = [d["centre"] for d in reply["detections"] if not rig.may_lie(d["size"])]
+    return [
+        p
+        for p in [*cut, *reply.get("outside", [])]
+        if p[0] > cx + lx / 2 - EDGE_M and abs(p[1] - cy) <= ly / 2
+    ]
+
+
+def pull(far: list, rig: RigConfig) -> str:
+    """A remark on the bricks of ``far_edge``, or ""."""
+    if not far:
+        return ""
+    off = max(p[0] for p in far) - (rig.tray_centre[0] + rig.tray_interior[0] / 2 - EDGE_M)
+    return (
+        f" | {len(far)} MORE at the far edge, which the arm leaves: pull them "
+        f"{math.ceil(round(100 * off, 1))} cm toward the arm"
+    )
 
 
 def camera_moved(px: float | None) -> tuple[str, str]:

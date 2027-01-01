@@ -442,8 +442,12 @@ def test_the_warm_up_waits_longer_than_a_tick_and_is_none(rig_parts):
 
 def test_the_first_look_takes_the_warm_ups_answer(rig_parts):
     worker, env, backend = rig_parts(detections=[det(0.2, 0.03)])
-    places, outside = backend.warm_up()
-    assert places == [d["centre"] for d in worker.detections] and outside == []
+    places, seen = backend.warm_up()
+    assert (
+        places
+        == [d["centre"] for d in worker.detections]
+        == [d["centre"] for d in seen["detections"]]
+    )
     assert all("margin" not in header for kind, header, *_ in worker.requests if kind == "parts")
     perceiver = backend.perceiver(1, 0, {})
     for looks in (1, 2):  # the next look asks again
