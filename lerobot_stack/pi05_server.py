@@ -69,12 +69,18 @@ horizon H (0: unguided). Its policy id part is ``+rtc``, last, and the inference
 25, for example), each chunk arrival triggers the next forward at once, so a chunk plays only D
 actions (a forward every D calls), where a chunked row at the same serving plays
 n_action_steps - D. Neither the policy id nor the inference block records this cadence.
+At that cadence the guidance ends where the played rows begin: they follow the picture of D steps
+ago alone. In run 8 of the first arm (2026-12-31, D = 12) a carry began within those D steps, the next
+chunk did not know it, and the hand turned back 67 mm. --eager, below, closes that gap.
 --background makes that delay real. The forward runs in a thread of its own while the lane plays
 on, and its chunk arrives at the same call as under the emulation, so the arm of a real rig moves
 through a forward and the simulator's read of the same D counts for it. A forward that is not
 done D calls after its observation holds up that one reply, whose policy_ms is the wait. One
 client only, of one env. The policy id ends in ``+bg`` and the inference block gains
 ``"background": true``.
+--eager starts the next forward as soon as a chunk arrived, however long the queue. With a checkpoint
+of n_action_steps 50 and D = 12 each chunk then plays its actions 12 to 23, as with n_action_steps 25,
+but the RTC guidance covers them: H is 25 instead of 13. ``+eager``, and ``"eager": true``.
 MS7i Run A (the heap loop's ``--pi05_prompt``) sends each env's subtask id under the wire's
 optional ``prompt`` key. The server reads a row's id only when it refills that row's queue, so a
 new id between two refills changes nothing and never forces a replan: the chunk in play, its
@@ -270,6 +276,7 @@ class SharedServer:
         rtc: bool = False,
         infer_delay_jitter: int = 0,
         background: bool = False,
+        eager: bool = False,
     ):
         if not ACTION_WARP_MIN <= action_warp <= ACTION_WARP_MAX:
             raise ValueError(
@@ -308,7 +315,9 @@ class SharedServer:
         self._delay = infer_delay
         self._jitter = infer_delay_jitter
         self._rtc = rtc
-        self._refill = RTC_HORIZON if rtc else None
+        self._refill = self._n if eager else RTC_HORIZON if rtc else None
+        if eager:
+            self._inference["eager"] = True
         self._width = ACTION_SHAPE[0] * (2 if rtc else 1)
         self._lines: dict[bytes, DelayLine] = {}  # lane identity -> its env rows' queues
         self.forward_sizes: list[int] = []  # rows of each forward, for the log and the tests
@@ -699,6 +708,7 @@ def main() -> int:
     parser.add_argument("--infer_delay_jitter", type=int, default=0, help="MS7k: delay +- J")
     parser.add_argument("--rtc", action="store_true", help="MS7j: real-time chunking")
     parser.add_argument("--background", action="store_true", help="forward while the lane plays on")
+    parser.add_argument("--eager", action="store_true", help="forward as soon as a chunk arrived")
     try:
         args = parser.parse_args()
         if args.num_steps is not None and args.num_steps < 1:
@@ -722,6 +732,8 @@ def main() -> int:
         if args.rtc and not (1 <= args.infer_delay <= RTC_HORIZON and args.action_warp == 1.0):
             # the leftover is cut at RTC_HORIZON, so a longer delay leaves frozen rows unguided
             parser.error(f"--rtc needs --infer_delay in [1, {RTC_HORIZON}] and --action_warp 1.0")
+        if args.eager and not args.infer_delay:
+            parser.error("--eager needs an --infer_delay: a forward at each step otherwise")
         if args.background and not args.infer_delay:
             parser.error("--background needs an --infer_delay, the calls that a forward may take")
         predict_chunk, n_action_steps, inference, gripper, sampling = load_pi05(
@@ -745,6 +757,7 @@ def main() -> int:
         policy_id += f"+jitter{args.infer_delay_jitter}" if args.infer_delay_jitter else ""
         policy_id += "+rtc" if args.rtc else ""
         policy_id += "+bg" if args.background else ""
+        policy_id += "+eager" if args.eager else ""
         server = SharedServer(
             predict_chunk,
             policy_id,
@@ -759,6 +772,7 @@ def main() -> int:
             args.rtc,
             args.infer_delay_jitter,
             args.background,
+            args.eager,
         )
         socket = zmq.Context.instance().socket(zmq.ROUTER)
         socket.bind(f"tcp://127.0.0.1:{args.port}")

@@ -227,7 +227,8 @@ def test_pi05_is_served_as_its_reads_were():
     for place in ("stand", "left", "right"):
         served = real_eval_heap.POLICIES[f"pi05_{place}"]
         assert served == dataclasses.replace(pi05, view=f"{place}_view")
-    moving = {**served.inference, "infer_delay": 12, "rtc": 25, "background": True}
+    moving = {**served.inference, "n_action_steps": 50, "infer_delay": 12, "rtc": 25}
+    moving |= {"background": True, "eager": True}
     assert real_eval_heap.POLICIES["pi05_right_moving"] == dataclasses.replace(
         served,
         inference=moving,

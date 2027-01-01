@@ -695,6 +695,7 @@ STILL_ON = ["--still_noise_scale", "0.7", "--still_rad", "0.1", "--still_open", 
         (["--infer_delay", "0"], "", {}),
         (["--jaw_latch", "10", "--infer_delay", "6"], "+latch10+delay6", {}),
         (["--infer_delay", "6", "--infer_delay_jitter", "3"], "+delay6+jitter3", {}),
+        (["--infer_delay", "6", "--eager"], "+delay6+eager", {}),
     ],
 )
 def test_the_policy_id_names_each_switch_off_its_default(
@@ -720,6 +721,7 @@ def test_the_policy_id_names_each_switch_off_its_default(
     assert ready["inference"].get("retry_noise_scale") == (1.0 if "+retry" in tail else None)
     assert ready["inference"].get("infer_delay") == (6 if "+delay" in tail else None)
     assert ready["inference"].get("infer_delay_jitter") == (3 if "+jitter" in tail else None)
+    assert ready["inference"].get("eager") == (True if "+eager" in tail else None)
     names = ("still_noise_scale", "still_rad", "still_open")
     assert {k: v for k, v in ready["inference"].items() if k in names} == dict(zip(names, block))
 
@@ -744,6 +746,7 @@ def test_the_policy_id_names_each_switch_off_its_default(
         ["--retry_noise_scale", "nan"],
         ["--infer_delay", "-1"],
         ["--background"],  # no calls for the forward to take
+        ["--eager"],
         ["--infer_delay_jitter", "1"],  # no delay to vary
         ["--infer_delay_jitter", "3", "--infer_delay", "2"],
         ["--infer_delay_jitter", "-1", "--infer_delay", "2"],

@@ -129,9 +129,18 @@ SERVED_PI05_INFERENCE = {
 """The same for the pi0.5 policies, as ``colab_rig_view.sh`` read them: a merged checkpoint
 whose ``config.json`` has ``n_action_steps`` 25, behind ``pi05_server.py --noise_scale 0
 --still_noise_scale 1.0 --jaw_noise_abs 1 --jaw_latch 15 --retry_noise_scale 1.0``."""
-SERVED_PI05_MOVING = {**SERVED_PI05_INFERENCE, "infer_delay": 12, "rtc": 25, "background": True}
-"""The same policy with the arm moving through each forward: ``--infer_delay 12 --rtc --background``.
-At half pace 12 steps are 0.8 s, and a guided forward has to fit in them (``pi05_server.py``)."""
+SERVED_PI05_MOVING = {
+    **SERVED_PI05_INFERENCE,
+    "n_action_steps": 50,
+    "infer_delay": 12,
+    "rtc": 25,
+    "background": True,
+    "eager": True,
+}
+"""The same policy with the arm moving through each forward: ``--infer_delay 12 --rtc --background
+--eager``, and ``n_action_steps`` 50 in its ``config.json``. At half pace 12 steps are 0.8 s, and a
+guided forward has to fit in them (``pi05_server.py``). With 25 the guidance ends where the played
+actions begin, and in run 8 of the first arm (2026-12-31) the hand went back and forth on its way."""
 SERVED_PI05_SWITCHES = {
     **SERVED_SWITCHES,
     "retry_noise_at": 20,
