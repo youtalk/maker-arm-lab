@@ -16,6 +16,7 @@ from maker_arm_lab.core.quat import quat_mul
 from maker_arm_lab.mj.env import MjLegoSortEnv
 from maker_arm_lab.mj.stress import Stress
 from maker_arm_lab.real.camera_model import Pinhole, quat_matrix
+from maker_arm_lab.real.rig import PART_SIZE_TOL_M
 
 RULES = ROOT / "perception_stack" / "rules.py"
 rules = load_script(RULES)
@@ -467,6 +468,58 @@ def test_a_mask_loses_the_shadow_and_keeps_the_brick(colour):
     kept = rules.without_shadow(mask, rgb)
     assert (kept.min(0), kept.max(0)) == (pytest.approx([20, 25]), pytest.approx([35, 56]))
     assert len(kept) == 16 * 32
+
+
+def lies_on_the_shelf(*layers):
+    """(pixels of all layers, picture): ``(part, size, colour)`` each, the later ones on top."""
+    rot, pos = stand_view()
+    rgb = np.full((STAND_CAM.height, STAND_CAM.width, 3), SHELF, np.uint8)
+    masks = [silhouette(rot, pos, part, size) for part, size, _ in layers]
+    for mask, (_, _, colour) in zip(masks, layers, strict=True):
+        rgb[mask] = colour
+    return np.argwhere(np.any(masks, axis=0)), rgb
+
+
+TWO_BY_FOUR = BRICK[:2]
+
+
+def cut(pixels, rgb, parts=(TWO_BY_FOUR,)):
+    rot, pos = stand_view()
+    k = STAND_CAM.matrix().ravel()
+    det = rules.cut_detection(pixels, rgb, k, rot, pos, 0.0, parts)
+    return det["centre"][:2], rules.catalogue_size(det["size"])[:2]
+
+
+@pytest.mark.parametrize("yaw", [0.0, 0.7, 1.4])
+def test_a_brick_with_its_underside_up_keeps_its_rim(yaw):
+    """Run of 2027-01-01, 14:40: the dark hollow has the most tint, and the pale rim was cut off as
+    a shadow. The purple brick read 27 by 11 mm and was left."""
+    at = (0.21, -0.02, yaw)
+    rim, hollow = (118, 92, 124), (45, 18, 62)
+    pixels, rgb = lies_on_the_shelf((at, BRICK, rim), (at, (0.0268, 0.0108, 0.0096), hollow))
+    assert cut(pixels, rgb, parts=())[1] != pytest.approx(TWO_BY_FOUR)
+    centre, size = cut(pixels, rgb)
+    assert size == pytest.approx(TWO_BY_FOUR)
+    assert math.dist(centre, at[:2]) < 0.002
+
+
+def test_a_brick_beside_its_shadow_keeps_the_strong_cut():
+    at = (0.21, -0.02, 0.0)
+    shadow = (0.221, -0.02, 0.0)
+    pixels, rgb = lies_on_the_shelf((shadow, BRICK, (60, 52, 46)), (at, BRICK, (200, 50, 50)))
+    centre, size = cut(pixels, rgb)
+    assert size == pytest.approx(TWO_BY_FOUR)
+    assert math.dist(centre, at[:2]) < 0.002
+
+
+def test_a_mask_that_is_no_listed_part_reads_as_without_a_list():
+    at = (0.21, -0.02, 0.3)
+    pixels, rgb = lies_on_the_shelf((at, (0.0638, 0.0158, 0.0096), (200, 50, 50)))
+    assert cut(pixels, rgb) == cut(pixels, rgb, parts=())
+
+
+def test_the_size_tolerance_is_the_rigs():
+    assert rules.PART_SIZE_TOL_M == PART_SIZE_TOL_M
 
 
 def test_a_black_brick_keeps_its_mask():
