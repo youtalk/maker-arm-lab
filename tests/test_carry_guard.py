@@ -8,16 +8,25 @@ import math
 from types import SimpleNamespace
 from typing import ClassVar
 
+import mujoco
 import pytest
 import torch
 
 from helpers import load_script
 from maker_arm_lab.core import desk_boxes, grasp, loop, oracle, parts
 from maker_arm_lab.core.hold import MIN_EXCESS
-from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import OracleRig
+from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import CARRY_VIA_POINT, OracleRig
 from test_classifier_loop import SWITCHES, _classifier, _scene
 from test_ms7f_stack import _gate_argv, ge
-from test_perceived_loop import ZERO, _carry_scene, _rollout, _run, _Teacher, _teacher_scene
+from test_perceived_loop import (
+    ZERO,
+    _carry_scene,
+    _env_and_rig,
+    _rollout,
+    _run,
+    _Teacher,
+    _teacher_scene,
+)
 from test_run_gate_eval import _heap_payload
 from test_thin_snap import _same
 
@@ -160,18 +169,40 @@ class _Detector(loop.HoldDetector):
 
 def test_an_air_stall_with_a_held_part_hands_it_to_the_rig(monkeypatch):
     """A stall read while the detector holds a lifted part hands the part to the rig with no
-    guard step. At zero noise the first carry is the teacher's own and the rig places it; a
-    later one starts beside box 2 bound for box 1 across the base, where only the leg by way of
-    ``CARRY_VIA_POINT`` plans (it was declined without it), and the jaws it takes are already
-    empty there, so it ends lifted_lost."""
+    guard step. At zero noise the first carry is the teacher's own and the rig places it. A
+    later one starts over box 2 bound for box 1 across the base. The jaws it takes are already
+    empty there, so its hold ends over the box where it starts."""
     _Detector.made = []
     monkeypatch.setattr(loop, "HoldDetector", _Detector)
     monkeypatch.setattr(loop, "AirStall", _StalledWhileLifted)
     on, _ = _run(_teacher_scene, monkeypatch, noise_scales=ZERO, carry_guard=True)
     rows = on["episodes"][0]["cycle_census"]
     handed = [row for row in rows if row["handoff"] is not None]
-    assert [row["handoff"] for row in handed] == ["placed", "lifted_lost"], rows
-    assert all(row["guard_steps"] == 0 for row in handed)
+    assert [row["handoff"] for row in handed] == ["placed", "placed"], rows
+    assert handed[0]["guard_steps"] == 0 and handed[0]["release_place"] == "right_box"
+
+
+def test_a_carry_that_does_not_plan_goes_by_way_of_the_via_point(monkeypatch):
+    """The leg to the box is refused once, so the rig goes to ``CARRY_VIA_POINT`` first and from there
+    to the box."""
+    env, rig = _env_and_rig()
+    plan, goals = OracleRig._plan_carry, []
+
+    def refused_once(self, i, goal, *args, **kwargs):
+        goals.append(goal.target_pos.tolist())
+        return (None, 0.0, False) if len(goals) == 1 else plan(self, i, goal, *args, **kwargs)
+
+    monkeypatch.setattr(OracleRig, "_plan_carry", refused_once)
+    rig.idle[0] = True
+    box = (0.201, -0.192, 0.10)
+    carry = (box, 0.0145, SimpleNamespace(holding=True))
+    assert rig.resume(0, scene=rig.snapshot(0), carry=carry)
+    for _ in range(600):
+        if len(goals) == 3:
+            break
+        rig.step()
+    assert goals == [pytest.approx(p) for p in (box, CARRY_VIA_POINT, box)]
+    env.close()
 
 
 class _Hovering(loop.AirStall):
@@ -305,6 +336,27 @@ def test_the_rollout_refuses_a_retry_noise_at_without_its_guard_or_its_flag(monk
             _rollout(env, rig, policy, budget=budget, perceived=True, **kwargs)
         env.close()
         assert err.value.reason == "retry_noise_at", kwargs
+
+
+def test_the_rigs_carry_starts_at_the_lean_of_the_hand(monkeypatch):
+    """A policy's carry near its box, as on the real arm at 10:38:50 of 2027-01-01: the tool leans
+    21 degrees toward the box. The first heading has to plan, with no ladder and no fallback."""
+    env, rig = _env_and_rig()
+    d, joints = env.datas[0], list(env.handles.joint_qpos)
+    d.qpos[joints[:6]] = [math.radians(v) for v in (40, -84, 76, -52, -3, -26)]
+    mujoco.mj_forward(env.models[0], d)
+    env.scene["robot"].refresh(0)
+    plan, headings = OracleRig._plan_cartesian, []
+    monkeypatch.setattr(
+        OracleRig,
+        "_plan_cartesian",
+        lambda self, *a, **k: headings.append(a[8]) or plan(self, *a, **k),
+    )
+    rig.idle[0] = True
+    carry = ((0.201, -0.192, 0.0663), 0.0145, SimpleNamespace(holding=True))
+    assert rig.resume(0, scene=rig.snapshot(0), carry=carry)
+    assert len(headings) == 1 and rig.stats[0]["direct_legs"] == 0
+    env.close()
 
 
 def test_a_part_held_past_the_carry_limit_goes_to_the_rigs_carry(monkeypatch):
@@ -532,7 +584,8 @@ def test_a_release_on_the_rim_band_goes_to_the_rig_at_once(monkeypatch):
     assert all(row["guard_rim_steps"] == 1 for row in rows)
     assert [row["handoff"] for row in rows] == ["placed"] * (len(rows) - 1) + ["carrying"]
     assert ep["done_reason"] == "all_stowed"
-    assert ep["bricks_stowed"] > off["episodes"][0]["bricks_stowed"]
+    assert ep["bricks_stowed"] == off["episodes"][0]["bricks_stowed"]
+    assert ep["steps"] < off["episodes"][0]["steps"]
     assert on["inference"]["loop"]["release_handoff"] is True
     base, base_served = _run(_teacher_scene, monkeypatch, **switches)
     same, same_served = _run(_teacher_scene, monkeypatch, **switches, release_handoff=True)

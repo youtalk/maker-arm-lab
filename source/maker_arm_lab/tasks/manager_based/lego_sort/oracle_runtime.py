@@ -117,6 +117,12 @@ from maker_arm_lab.robots.frames import (
 # `scripts/scripted_grasp_check.py` states its own; both cite core.global_ik, which carries
 # the measurement.
 LEAN_AZIMUTH = 0.0
+
+# A hand that tilts less has no lean to speak of. `_enter_carry` starts at the lean of a hand that
+# tilts more: a policy carries with the tool toward its box, and a path from LEAN_AZIMUTH asked for
+# another wrist at its first point. Of 109 carry poses of the real arm 49 planned at no heading, and
+# the 33 refusals took 0.7 s on the Jetson Thor (2027-01-01).
+LEAN_MIN_TILT_RAD = 0.05
 # MS7e design section 4.5 (rung B2): under the rig's ``release_lean`` switch, EXTEND alone leans
 # toward the box it releases over, at ``atan2(box_y, box_x)`` from the arm base. EXTEND sweeps
 # the lean from +x to that azimuth along its leg and RETREAT sweeps it back, so every other leg
@@ -2205,6 +2211,9 @@ class OracleRig:
         self.idle[i] = False
         self.single_cycle[i] = True
         self.takeover_result[i] = None
+        hand = self.ik.pose_of(self.q_cmd[i])
+        if hand.tilt > LEAN_MIN_TILT_RAD:
+            self.commanded_lean[i] = hand.lean_azimuth
         if up:
             x, y, _ = self.pick_point(i).tolist()
             orc.release_point = torch.tensor([x, y, oracle.LIFT_HEIGHT])
