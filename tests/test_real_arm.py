@@ -198,7 +198,7 @@ def test_the_daemon_arm_starts_only_a_held_and_cool_arm():
     for snap, why in (
         ({"mode": "released"}, "released"),
         ({"mode": "fault", "fault": 7}, "fault 7"),
-        ({"temperatures": [30.0, 30.0, 45.0, 30.0, 30.0, 30.0, 30.0]}, "link_004_joint is at 45"),
+        ({"temperatures": [30.0, 30.0, 50.0, 30.0, 30.0, 30.0, 30.0]}, "link_004_joint is at 50"),
         ({"temperatures": silent}, "nan C"),
     ):
         client = _Client(**snap)
@@ -217,13 +217,13 @@ def test_the_daemon_arm_reads_as_enabled_only_while_the_daemon_follows_a_cool_ar
     client = _Client()
     arm = real_arm.DaemonArm(client)
     arm.start()
-    client.snap["temperatures"] = [30.0, 59.9, math.nan, 30.0, 30.0, 30.0, 30.0]
+    client.snap["temperatures"] = [30.0, 54.9, math.nan, 30.0, 30.0, 30.0, 30.0]
     assert arm.read().state == "enabled"
-    client.snap["temperatures"] = [30.0, 30.0, 60.0, 30.0, 30.0, 30.0, 30.0]
+    client.snap["temperatures"] = [30.0, 30.0, 55.0, 30.0, 30.0, 30.0, 30.0]
     hot = arm.read()
-    assert hot.state == "hot" and "link_004_joint at 60.0 C" in hot.fault
+    assert hot.state == "hot" and "link_004_joint at 55.0 C" in hot.fault
     client.snap["temperatures"] = [30.0] * 7
-    assert arm.telemetry()["hottest_c"] == 60.0 and arm.telemetry()["clamped"] == 4
+    assert arm.telemetry()["hottest_c"] == 55.0 and arm.telemetry()["clamped"] == 4
     client.snap["age"] = 0.3
     assert not arm.read().alive
     client.snap |= {"age": 0.004, "following": False, "mode": "refused", "error": "refused a row"}
