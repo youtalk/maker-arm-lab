@@ -279,13 +279,19 @@ class GlobalIK:
 
     ``base_z`` is the height of the arm's base origin in the world, m. The solver works in the
     base frame, and every position that enters or leaves this class is in the world.
+    ``wrist_max`` lowers the wrist roll's upper stop to that angle, rad: a solve then finds only
+    the branches under it, and ranks them by their distance to it too.
     """
 
-    def __init__(self, urdf: Path = VENDORED_URDF, base_z: float = 0.0) -> None:
+    def __init__(
+        self, urdf: Path = VENDORED_URDF, base_z: float = 0.0, wrist_max: float | None = None
+    ) -> None:
         self.base_z = base_z
         limits = arm_joint_limits(urdf)
         self.lower = torch.tensor([lo for lo, _ in limits], dtype=torch.float64)
         self.upper = torch.tensor([hi for _, hi in limits], dtype=torch.float64)
+        if wrist_max is not None:
+            self.upper[-1] = min(float(self.upper[-1]), wrist_max)
         self._kin = Kinematics(
             mount_rpy=tuple(MOUNT_RPY),
             links=chain_links(_CHAIN, urdf),

@@ -28,6 +28,7 @@ teacher reads no image, so the same seeds record the same motion in any view.
 
 import argparse
 import json
+import math
 import os
 import random
 import sys
@@ -41,9 +42,11 @@ from maker_arm_lab.core.batch_loop import (
     add_batch_arguments,
     add_ms7e_arguments,
     add_ms7f_arguments,
+    add_teacher_motion_arguments,
     build_run,
     check_ms7e,
     check_ms7f,
+    check_teacher_motion,
     check_teacher_waits,
     heap_classes,
     heap_cycle_budget,
@@ -108,6 +111,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         help='the perception knob scales under --perceived, e.g. "pos=2,miss=0" or "all=0"; '
         "a knob not named stays at 1 (nominal)",
     )
+    add_teacher_motion_arguments(parser)
     add_stress_arguments(parser)
     parser.add_argument(
         "--headless", action="store_true", help="accepted for Isaac-command parity; no effect"
@@ -132,6 +136,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     serving = {"book_miss", "missed_lift", "cell_failure_cap", "vote_weights", "cls_flip"}
     check_ms7f(parser, args, (MS7F_READY - serving) | {"transport_speed"})
     check_teacher_waits(parser, args)
+    check_teacher_motion(parser, args)
     for name in ("lift_budget", "stall_end"):
         if getattr(args, name):
             parser.error(f"--{name} cuts a served cycle: the recorder serves no policy")
@@ -250,6 +255,8 @@ def run(args: argparse.Namespace) -> tuple[bool, int, int]:
         landing_steps=args.landing_steps,
         net_stall=args.net_stall,
         near_tracking=args.near_tracking,
+        flow=args.flow,
+        wrist_max=None if args.wrist_max_deg is None else math.radians(args.wrist_max_deg),
     )
     install_heap_events(env, rig, args.box_empty)  # MS7f: the refill and the box emptying
     meta = run_meta(

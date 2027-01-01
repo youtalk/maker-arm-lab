@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import time
 from collections import Counter
@@ -23,6 +24,7 @@ from pathlib import Path
 
 import torch
 
+from maker_arm_lab.assets.urdf_prep import arm_joint_limits
 from maker_arm_lab.core import desk_boxes, layout, oracle, perception, trajectory
 from maker_arm_lab.core import loop as _loop
 from maker_arm_lab.core import parts as _parts
@@ -230,6 +232,39 @@ def check_teacher_waits(parser, args) -> None:
     for name in TEACHER_WAITS:
         if getattr(args, name) < 1:
             parser.error(f"--{name} must be at least 1")
+
+
+def add_teacher_motion_arguments(parser) -> None:
+    """How the recorder's teacher moves: ``OracleRig``'s ``flow`` and ``wrist_max``."""
+    parser.add_argument(
+        "--flow",
+        action="store_true",
+        help="a leg starts before the one before it has ended, so the arm stops only where the "
+        "jaws close and open; LIFT then walks at --descend_speed too (OracleRig._flows_on)",
+    )
+    parser.add_argument(
+        "--wrist_max_deg",
+        type=float,
+        default=None,
+        help="pick with the wrist roll (link_007_joint) at or under this angle, where a branch "
+        "of the arm allows it. The jaws are the same after a half turn, so a window of 180 deg "
+        "and more loses no pick. Default: the branch furthest from every stop",
+    )
+
+
+def check_teacher_motion(parser, args) -> None:
+    """Refuse a wrist window under a half turn with ``parser.error``."""
+    low = math.degrees(arm_joint_limits()[-1][0])
+    if args.wrist_max_deg is not None and args.wrist_max_deg < low + 180.0:
+        parser.error(f"--wrist_max_deg leaves under a half turn: at least {low + 180.0:.1f}")
+
+
+def teacher_motion(args) -> dict:
+    """The teacher's motion switches as a run's meta records them."""
+    return {
+        "flow": bool(getattr(args, "flow", False)),
+        "wrist_max_deg": getattr(args, "wrist_max_deg", None),
+    }
 
 
 def teacher_waits(orc, args):
@@ -697,6 +732,7 @@ def run_meta(
         # MS7e design section 10.1: the MS7e switches, every one off on an MS7d run.
         "ms7e": ms7e_switches(args),
         "ms7f": ms7f_switches(args),  # MS7f design section 12.1, every one off on an MS7e run
+        "teacher_motion": teacher_motion(args),
         "deep_box_floor": bool(getattr(args, "deep_box_floor", False)),
         # MS7c design section 7.1: the rows, the marker and the box row as recorded from the
         # perceived state at these knob scales; each episode counts its perceived selections
