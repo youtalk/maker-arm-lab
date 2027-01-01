@@ -4,7 +4,7 @@ Date: 2027-01-01.
 
 From 2026-12-30 to 2027-01-01 a π0.5 policy drove the real Maker Arm through the heap loop of
 `core/loop.py`. It picked LEGO 2x4 bricks from a shelf and put them into a desk box. This report
-records the nine runs, what stopped or spoiled each one, and the change that followed. The policy
+records the eleven runs, what stopped or spoiled each one, and the change that followed. The policy
 saw no real picture in its training.
 
 These are single runs with two or three bricks, started and judged by a person. They show causes. They
@@ -30,7 +30,7 @@ Terms used below:
    teacher that does not stop at every leg.
 4. The age of the picture behind a row sets how far the hand can go back in a carry. Two thirds of
    that age are the delay that the policy's forward needs.
-5. A rehearsal on the simulated arm must go to the true end of a run. The one stop of the last run
+5. A rehearsal on the simulated arm must go to the true end of a run. The one stop of run 9
    came from the empty shelf, which no rehearsal had reached.
 
 ## 2. Set-up
@@ -65,6 +65,8 @@ hottest motor and holds the arm at 60 C. These limits protect the printed housin
 | 7 | 12-31 18:59 | moves through the forward | 2 of 2 | 8 | 33 | by itself, with the last of four tries |
 | 8 | 12-31 20:42 | waits over the brick for the measured tip | 2 of 2 | 2 | 42 | by itself. The hand went forward and back in the carry |
 | 9 | 01-01 07:20 | the clockwise policy, short forward, glide | 2 of 2 | 2 | 38 | `watchdog_tick`, 2 s after the last release (section 6) |
+| 10 | 01-01 08:45 | delay of 6 rows, no JPEG on the overhead path, ends on the empty shelf | 2 of 2 | 2, and 2 more on a shadow | 39 | a person stopped it: it went for a brick that was not there (section 7) |
+| 11 | 01-01 09:33 | only the brick sizes that the rig names, the client loads before the walk, smooth jaws | 2 of 2 | 2 | 41 | by itself, 1.4 s after the last release |
 
 A descent counts when the measured tip goes under 28 mm over the shelf, and again only after it was over
 45 mm. The boxes were read from the films, because no grader sees them. One more start before run 6
@@ -152,16 +154,48 @@ before any picture is read. That takes 13 ms. The cap did not change.
 
 On the simulated arm with the rig's computer and cameras, and with the shelf emptied as in run 9, six
 looks were put off one after another. The slowest step without a call to the worker took 70 ms, and
-the run ended by itself. The real arm has not run with this form yet.
+the run ended by itself.
 
 Such a run still waits over the box for 12 to 14 s, until the arm no longer hides the shelf. Two more
 changes take most of that away. The loop keeps the places that an earlier look saw empty. And the gap
 between the open jaws counts as the hand, because the segmenter cut the bare shelf there out as a brick
 in three runs. In a replay of the recorded looks of runs 6, 8 and 9 the run then ends at the first look,
 0.3 to 0.9 s after the last release. In the four replayed runs no look called the shelf empty while a
-brick still lay there. Neither change has run on the real arm yet.
+brick still lay there. On the real arm run 11 ended 1.4 s after its last release, with one look.
 
-## 7. Reads in the simulator with the rig's error
+## 7. Runs 10 and 11
+
+Run 10 put both bricks into the box in 23 s. Then the hand went on to a third one that was not there. The
+first look had read a bright strip beside a box's shadow as a brick of 80 x 32 mm. In every later look the
+hand or its shadow lay over that place, so the loop kept the strip as a part that the arm hides. The rig
+file now names the sizes of the bricks that may lie on the shelf (`parts`), and the loop drops every other
+size. In a replay of the recorded looks run 10 then ends right after its second release, and no real whole
+brick of runs 6 to 10 is lost.
+
+Two more starts were refused before run 11. The operator had typed three bricks with two in reach, and a
+box stood 3 mm outside its band. The number is now an option, and a box may stand 10 mm outside.
+
+| | run 9 | run 10 | run 11 |
+| --- | --- | --- | --- |
+| open jaws to the first command, s | 19.6 | 18.7 | 4.9 |
+| first command to release 1, release 1 to release 2, s | 9.8, 15.1 | 8.7, 14.7 | 8.9, 16.4 |
+| the arm stands after release 1, s | 2.3 | 2.2 | 1.7 |
+| turns in the approach, in the carry | 2, 0 | 1, 0 | 1, 0 |
+| jerk of the commanded tip, rms and 99th percentile, m/s³ | 5.1, 21 | 4.8, 19 | 3.7, 16 |
+| picture age at the first and the last row of a chunk, p95, s | 0.73, 1.13 | 0.61, 0.94 | 0.60, 0.94 |
+| longest forward, ms | 313 | 356 | 364 |
+
+The times and the jerk count from the first command that went out to the arm, and in section 5 from the
+end of the first look. Each column is one run with two bricks, so a second more or less in a part of it says little.
+
+The jaws opened in five steps before run 11, and each step overshot by 4 to 6 mm of gap. They now open
+along one smooth curve (maker-arm-rs #65), with no overshoot and 0.54 N m at most.
+
+The wait before the first motion was the step `look` (10 s) and the start of the client (7.5 s). The client
+now loads while the arm rests, opens its cameras during the walk, and judges the shelf itself. Of the 4.9 s
+that are left, the perception worker's first answer takes 2.0 s and the first look 1.0 s.
+
+## 8. Reads in the simulator with the rig's error
 
 200 parts each, four draws of 50, graded by the simulator's truth.
 
@@ -193,15 +227,11 @@ shorter delay and lose no parts, so the 160 comes from the 5 played rows and not
 rig serves a delay of 6 since run 10: the longest forward there took 356 ms, and 6 rows are 400 ms at half
 pace.
 
-## 8. Open items
+## 9. Open items
 
-- The rows are still played from pictures over 0.7 s old. The camera path and the pauses between the
-  forwards are the next two parts.
+- The rows are still played from pictures 0.6 to 0.9 s old. The policy's forward is the largest part.
 - The arm stands 3 to 4 mm off its command, and the loop corrects only the last way down. The correction
   belongs in the controller of maker-arm-rs.
-- The jaws opened in five steps, because one jump of 38 mm drove them into their stop with 7.5 N m. Each
-  step overshot by 4 to 6 mm. `maker-arm-cli run` now moves the jaw along one smooth curve of 1.8 s
-  (maker-arm-rs #65). That has run on the simulated arm only.
 - `--look_ahead` and `--carry_limit` have not run on the real arm. The arm still stands over the box for
   1.2 s and more at each release.
 - All runs had 2x4 bricks that lay alone. Other parts, touching parts and a full heap are not tried.
