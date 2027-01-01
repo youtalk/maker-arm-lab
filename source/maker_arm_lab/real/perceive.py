@@ -150,6 +150,16 @@ class WorkerClient:
         self._socket.close(0)
 
 
+FEW_HIDDEN = 5
+"""Of the 49 points of ``Hidden.area``. A call to the worker holds the arm for 1.1 s. So with no part
+left the loop goes on without one while the arm still hides more than these of what no look saw."""
+ONE_PLACE = 1
+"""Of the same points, 23 by 30 mm apart: one that no look saw does not keep the run going. The hand
+over the shelf hides one for seconds, and a part that any look saw is remembered under the arm."""
+SKIPS_MAX = 6
+"""The most looks that are put off so: 2 s at ``real.env.LOOK_AGAIN_EVERY`` and half pace."""
+
+
 @dataclass(frozen=True)
 class OverheadLook:
     """One perceive call's input: the frame bundle and the FK pick point."""
@@ -187,8 +197,9 @@ class Hidden:
         self._covers = lambda p: backend.arm_shape.covers(p - self._down, camera, pose, poses)
         (cx, cy), (lx, ly) = env.rig.tray_centre, env.rig.tray_interior
         area = Detection((cx, cy, 0.0), (1.0, 0.0, 0.0, 0.0), (lx, ly, 0.0), "", -1)
-        self.any = bool(self._covers(self._grid(area)).any())
-        """Whether the arm hides any of the area."""
+        self.area = np.asarray(self._covers(self._grid(area)), bool)
+        """Which points of the area's grid the arm hides."""
+        self.any = bool(self.area.any())
 
     @staticmethod
     def _grid(d: Detection) -> np.ndarray:
@@ -214,6 +225,11 @@ class RealPerceiver:
         """The size in each slot of the last perceive call. The loop perceives only to select, so
         through a cycle these are the ones its target was selected from."""
         self._seen: list[Detection] = []
+        self._unseen = np.True_
+        """The points of the area (``Hidden.area``) that the arm hid in every look of a streak with no
+        part. In run 8 of the first arm (2026-12-31) the hand hovered over the empty shelf, hid
+        another piece of it each time, and the loop looked six times more, for 12 s."""
+        self._skips = 0
         self.took = False
         """Whether the last cycle lifted its target. The loop sets it before each look."""
         self.not_parts = 0
@@ -249,7 +265,21 @@ class RealPerceiver:
             self.backend.env.trip("boxes", str(err))
         view.put_scene((), self._box_poses)
 
-    def perceive(self, look: OverheadLook) -> PerceivedState:
+    def put_off(self) -> bool:
+        """Put the next look off if the arm still hides most of what no look of the streak saw. It
+        takes the arm's place of this step and the camera's of the last look, and no picture."""
+        if self._seen or not np.ndim(self._unseen) or self._skips >= SKIPS_MAX:
+            return False
+        hidden = self.backend.hidden(replace(self.last_look, arm=None))
+        off = bool((self._unseen & hidden.area).sum() > FEW_HIDDEN)
+        self._skips += off
+        return off
+
+    def perceive(self, look: OverheadLook | None) -> PerceivedState:
+        """What ``look`` shows. None is a look that was put off (``RealPerception.overhead``)."""
+        if look is None:
+            return PerceivedState([], self._box_poses, covered=True)
+        hidden = self.backend.hidden(look)
         self.last_look = look
         if look.reply is None:
             reply, _ = self.backend.request("parts", look.header, look.arrays)
@@ -270,7 +300,6 @@ class RealPerceiver:
                     sim_index=-1,
                 )
             )
-        hidden = self.backend.hidden(look)
         seen = [d for d in found if not hidden(d)]
         # A part under the arm is unknown, not gone: it stays where the last look saw it, unless
         # it was the target (the frozen marker) of a cycle that lifted it.
@@ -280,10 +309,15 @@ class RealPerceiver:
         ]
         self.not_parts += sum(hidden(d) for d in found)
         detections = [replace(d, sim_index=j) for j, d in enumerate(seen[: self.backend.num_slots])]
+        empty = not detections and not self._seen
+        self._unseen = self._unseen & hidden.area if empty else hidden.area
+        self._skips = self._skips if empty else 0
         self._seen = detections
         self.sizes = [d.size for d in detections]
         view.put_scene(detections, self._box_poses)
-        return PerceivedState(detections, self._box_poses, covered=hidden.any)
+        return PerceivedState(
+            detections, self._box_poses, covered=bool(self._unseen.sum() > ONE_PLACE)
+        )
 
     def classify(self, true_cls: str, part: int | None = None) -> str:
         """The wrist class ``lift_class`` measured, as it is."""
@@ -479,11 +513,19 @@ class RealPerception:
     def wrist(self, run_seed: int, i: int, scales: dict) -> RealWrist:
         return RealWrist(self)
 
-    def overhead(self, env, rig, i: int) -> OverheadLook:
-        """The look taken ahead if there is one, else the last step's frame."""
+    def overhead(self, env, rig, i: int) -> OverheadLook | None:
+        """The look taken ahead if there is one, else the last step's frame, or None when the
+        perceiver puts the look off. That has to come before the picture is read: its camera's place
+        is found in it (``real.stand``), which takes 0.16 s on a Jetson Thor, and a step without a call
+        to the worker has 0.1 s. Run 9 of the first arm (2027-01-01) stopped there."""
         if self._ahead is not None:
             look, self._ahead = self._ahead, None
             return look
+        if self.last_perceiver is not None and self.last_perceiver.put_off():
+            return None
+        return self._picture(env, rig, i)
+
+    def _picture(self, env, rig, i: int) -> OverheadLook:
         frame = env.overhead_frame()
         return OverheadLook(frame.header, frame.arrays, tuple(rig.pick_point(i).tolist()))
 
@@ -502,7 +544,7 @@ class RealPerception:
         ):
             return
         self._settle()
-        look = self.overhead(env, rig, i)
+        look = self._picture(env, rig, i)
         call = self.submit("parts", look.header, look.arrays)
         self._ahead = replace(look, arm=env.overhead_arm(), reply=call)
 

@@ -19,7 +19,7 @@ from maker_arm_lab.core.perception import PARKED_CENTRE
 from maker_arm_lab.real import tags
 from maker_arm_lab.real.frames import FrameBundle
 from maker_arm_lab.real.pacing import TickLog
-from maker_arm_lab.real.perceive import BOX_LOOKS, RealPerception, WorkerClient, proto
+from maker_arm_lab.real.perceive import BOX_LOOKS, SKIPS_MAX, RealPerception, WorkerClient, proto
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
 from real_fakes import FakeWorker, make_env, tag_corners
 
@@ -492,6 +492,20 @@ def run4(rig_parts):
     return perceiver, env, look
 
 
+@pytest.fixture()
+def worker_calls(run4):
+    """How many pictures the worker of ``run4`` was asked about."""
+    client, n = run4[0].backend.client, [1]
+    ask = client.call
+
+    def call(*args, **kwargs):
+        n[0] += 1
+        return ask(*args, **kwargs)
+
+    client.call = call
+    return lambda: n[0]
+
+
 def _places(state):
     assert [d.sim_index for d in state.detections] == list(range(len(state.detections)))
     return [d.centre[:2] for d in state.detections]
@@ -513,6 +527,55 @@ def test_a_part_under_the_arm_stays_and_one_missing_in_plain_view_is_gone(run4):
     assert _places(look(RELEASE, [])) == [BLUE]
     gone = look(START, [])
     assert _places(gone) == [] and not gone.covered
+
+
+# The looks after the last release of run 8, 2026-12-31: over the box, on the way back, over the shelf.
+OVER_BOX, ON_THE_WAY, OVER_SHELF = (
+    [*q, 0.019, 0.019]
+    for q in (
+        (0.7881, -1.5705, 1.4283, -0.8962, -0.0054, 0.0201),
+        (0.698, -1.3388, 1.2603, -0.9545, -0.0475, 0.1322),
+        (0.0896, -0.9729, 1.126, -1.202, -0.018, -0.2948),
+    )
+)
+
+
+def test_an_empty_shelf_is_empty_once_every_place_was_seen(run4, worker_calls):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took = torch.tensor([[*RED, 0.005]]), True
+    assert look(START, [BLUE]).detections
+    env.marker_points = torch.tensor([[*BLUE, 0.005]])
+    assert look(OVER_BOX, []).covered and worker_calls() == 3
+    # The arm hides most of what no look saw: the loop goes on, and the worker is not asked.
+    assert look(OVER_BOX, []).covered and look(ON_THE_WAY, []).covered and worker_calls() == 3
+    # Here the arm hides one place that no look saw, and one is not enough to go on for.
+    last = look(OVER_SHELF, [])
+    assert worker_calls() == 4 and not last.detections and not last.covered
+
+
+def test_a_look_that_is_put_off_reads_no_picture(run4, worker_calls):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took = torch.tensor([[*BLUE, 0.005]]), True
+    look(START, [BLUE])
+    look(OVER_BOX, [])
+    pictures, read = [], env.overhead_frame
+    env.overhead_frame = lambda *args, **kwargs: pictures.append(1) or read(*args, **kwargs)
+    asked = worker_calls()
+    assert look(OVER_BOX, []).covered and worker_calls() == asked and not pictures
+    assert not look(OVER_SHELF, []).covered and worker_calls() == asked + 1 and pictures
+
+
+def test_looks_are_put_off_only_for_a_while_and_a_found_part_starts_anew(run4, worker_calls):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took = torch.tensor([[*BLUE, 0.005]]), True
+    look(START, [BLUE])
+    look(OVER_BOX, [])
+    for _ in range(SKIPS_MAX):
+        assert look(OVER_BOX, []).covered and worker_calls() == 3
+    assert look(OVER_BOX, []).covered and worker_calls() == 4
+    assert _places(look(OVER_SHELF, [BLUE])) == [BLUE]
+    env.marker_points = torch.tensor([[0.5, 0.5, 0.005]])
+    assert _places(look(OVER_BOX, [])) == [BLUE]
 
 
 @pytest.mark.parametrize("took", [True, False])
