@@ -20,7 +20,7 @@ import pytest
 
 from helpers import ROOT, load_script
 from maker_arm_lab.core.eval_loop import EvalFailure
-from maker_arm_lab.real import camera_model
+from maker_arm_lab.real import camera_model, shelf
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
 from real_fakes import HOME, FakeArm, FakeClock, make_env
 from test_perceived_loop import MS7D_ON
@@ -450,9 +450,10 @@ def test_a_camera_without_a_picture_is_refused_before_the_arm_is_taken():
 def test_the_client_looks_at_the_shelf_before_it_moves(capsys):
     boxes = [(0.1, 0.2, 0.0), (0.2, 0.2, 0.0), (0.1, -0.2, 0.0), (0.2, -0.2, 0.0)]
     answers = iter([([(0.15, 0.0)], []), ([(0.15, 0.0), (0.2, 0.05)], [])])
-    moves = []
+    moves, margins = [], []
 
-    def warm_up():
+    def warm_up(margin):
+        margins.append(margin)
         moves.extend([3.0, None])
         return next(answers)
 
@@ -466,7 +467,8 @@ def test_the_client_looks_at_the_shelf_before_it_moves(capsys):
     first, second = capsys.readouterr().out.splitlines()
     assert first.startswith("NO look: 1 bricks, not 2") and second.startswith("GOOD look")
     assert second.endswith("the camera moved by 3 px since its calibration, corrected")
-    backend.warm_up = lambda: ([], [])
+    assert margins == [0.0, shelf.BESIDE_M]  # the slower question only after a NO
+    backend.warm_up = lambda margin: ([], [])
     with pytest.raises(EvalFailure) as err:
         real_eval_heap.look(env, 0)
     assert err.value.reason == "look" and "no brick" in err.value.detail
