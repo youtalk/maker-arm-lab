@@ -634,6 +634,32 @@ def test_a_delayed_chunk_starts_d_calls_later_without_its_first_d_actions():
     assert served[17:] == [(2, t) for t in range(3, 10)]  # and the queue never runs dry
 
 
+def test_obs_calls_counts_the_calls_since_the_observation_behind_the_served_row():
+    queues, step, _ = _delayed(3)
+    ages = []
+    for call in range(18):
+        step(call)
+        ages += queues._line.obs_calls()
+    assert ages[:10] == list(range(10))  # A came from call 0 and serves at once
+    assert ages[10:17] == list(range(3, 10))  # B came from call 7 and starts 3 calls later
+    assert ages[17] == 3  # C, from call 14
+
+
+def test_obs_calls_keeps_counting_on_a_repeated_action_and_is_minus_one_before_a_chunk():
+    from policy_server import DelayLine
+
+    line = DelayLine(3)
+    line.due(np.zeros(2, bool))
+    assert line.obs_calls() == [-1, -1]
+    queues, step, _ = _delayed(3)
+    ages = []
+    for call in range(12):
+        step(call, np.array([call == 8]))
+        ages += queues._line.obs_calls()
+    assert ages[10] == 10  # A9 again: A's observation is 10 calls old
+    assert ages[11] == 3  # the call-8 forward
+
+
 def test_an_empty_queue_repeats_the_last_action():
     _, step, calls = _delayed(3)
     served = [step(call, np.array([call == 8]))[0] for call in range(12)]

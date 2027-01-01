@@ -51,6 +51,10 @@ operator releases it with ``maker-arm-cli release``, which the client prints. On
 the motors are disabled on the operator's typed ``RELEASE`` or end of input (``--release prompt``,
 the default) or at once (``--release now``). The payload's truth metrics are blind (``RealEnv``): the
 operator's box count grades the episode, and the payload says ``real.graded: false``.
+
+``--loop_record PATH`` writes one row per policy call, on a failure too: the frames the call read,
+how many calls old the observation behind its action is, and when its row went out.
+``scripts/real_loop_age.py`` reads the picture age of the played rows from it.
 """
 
 import argparse
@@ -289,6 +293,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --arm sim: when to disable the motors. The daemon's arm stays held",
     )
     parser.add_argument("--out", default="")
+    parser.add_argument(
+        "--loop_record",
+        default="",
+        help="write one row per policy call here, on every exit path: what the picture age of "
+        "the played rows is read from (scripts/real_loop_age.py)",
+    )
     return parser
 
 
@@ -590,7 +600,7 @@ def build_world(args, world: dict) -> None:
         oracle_factory=selector(env, rng, budget),
         **SERVED_RIG,
     )
-    world["policy"] = TimedPolicy(server, env.ticks, env.trip)
+    world["policy"] = TimedPolicy(server, env.ticks, env.trip, env.record)
     # A full collection over the modules and the env built above takes about 0.09 s, most of a
     # tick's cap. Run it now and keep them out of the later ones.
     gc.collect()
@@ -770,6 +780,11 @@ def _run(args, world: dict, episode: list) -> int:
         try:
             close()
         except Exception:  # noqa: BLE001 -- closing must not cost the token
+            traceback.print_exc()
+    if args.loop_record and world.get("env") is not None:
+        try:
+            world["env"].record.write(args.loop_record)
+        except Exception:  # noqa: BLE001 -- the record must not cost the token
             traceback.print_exc()
     if code == 0 and args.out:
         try:

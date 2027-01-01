@@ -130,21 +130,30 @@ def tick_summary(ticks: Sequence[Tick]) -> dict:
 class TimedPolicy:
     """A policy client whose every step tags the tick with the server's policy time. A step
     that raises (a timeout, a server error) holds the arm through ``trip(reason, detail)``.
-    Every other attribute is the client's."""
+    With a ``record`` (``real.loop_record.LoopRecord``) every step that comes back is one of
+    its rows: when the call ran, and how many calls old the observation behind its action is,
+    where the server says so. Every other attribute is the client's."""
 
-    def __init__(self, policy, ticks: TickLog, trip):
-        self._policy, self._ticks, self._trip = policy, ticks, trip
+    def __init__(self, policy, ticks: TickLog, trip, record=None):
+        self._policy, self._ticks, self._trip, self._record = policy, ticks, trip, record
 
     def __getattr__(self, name):
         return getattr(self._policy, name)
 
     def step(self, *args, **kwargs):
+        start = time.monotonic_ns()
         try:
             action = self._policy.step(*args, **kwargs)
         except Exception as err:
             self._trip("policy", f"{type(err).__name__}: {err}")
             raise
-        self._ticks.note_policy(getattr(self._policy, "last_policy_ms", None))
+        policy_ms = getattr(self._policy, "last_policy_ms", None)
+        self._ticks.note_policy(policy_ms)
+        if self._record is not None:
+            calls = getattr(self._policy, "last_obs_calls", None)  # per row; the rig has one
+            self._record.called(
+                start, time.monotonic_ns(), policy_ms, None if calls is None else calls[0]
+            )
         return action
 
 

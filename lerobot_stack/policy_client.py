@@ -46,6 +46,9 @@ class ServerPolicy:
         # MS5 design P1: the last step's server time in the policy call and round trip, ms.
         self.last_policy_ms: float | None = None
         self.last_rtt_ms: float | None = None
+        # Per row, the calls since the observation behind the last step's action; None from a
+        # server that does not say (``DelayLine.obs_calls``).
+        self.last_obs_calls: list[int] | None = None
         # the rows after the last step's own, when it asked for them
         self.ahead: np.ndarray | None = None
         self.reset()
@@ -111,10 +114,11 @@ class ServerPolicy:
         self.last_rtt_ms = 1e3 * (time.perf_counter() - started)
         # Cleared before the type check, so an error reply never leaves the previous step's
         # time behind for a reader that catches the exception.
-        self.last_policy_ms = None
+        self.last_policy_ms = self.last_obs_calls = None
         if header.get("type") != "action":
             raise RuntimeError(f"server error: {header}")
         self.last_policy_ms = header.get("policy_ms")
+        self.last_obs_calls = header.get("obs_calls")
         action = out["action"]
         if (
             action.shape != (state.shape[0], *policy_protocol.ACTION_SHAPE)

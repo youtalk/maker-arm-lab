@@ -279,7 +279,10 @@ class DelayLine:
     The forward rule and ``refill`` keep the nominal D: the client cannot know the next delay.
 
     ``put`` also takes a function in place of the actions, for a forward that still runs. ``due``
-    calls it when the chunk arrives, and it waits there for a forward that is late."""
+    calls it when the chunk arrives, and it waits there for a forward that is late.
+
+    ``obs_calls`` says how old what a row plays is: the calls since the observation that its
+    queue's chunk was forwarded from."""
 
     def __init__(self, delay: int, refill: int | None = None, jitter: int = 0):
         self.delay = delay
@@ -287,8 +290,10 @@ class DelayLine:
         self.jitter = jitter
         self._call = 0
         self._queues: list[deque] = []
-        self._pending: list = []  # per row: None, or (the call it arrives at, its actions)
+        # per row: None, or (the call it arrives at, its actions, the call of its observation)
+        self._pending: list = []
         self._last: list = []  # per row: the last served action, None before the first
+        self._born: list = []  # per row: the call whose observation its queue's chunk is from
         self._rngs: list = []  # per row: its delay generator, under jitter only
 
     def due(self, replan: np.ndarray) -> list[int]:
@@ -296,6 +301,7 @@ class DelayLine:
         if len(self._queues) != rows:
             self._queues = [deque() for _ in range(rows)]
             self._pending, self._last = [None] * rows, [None] * rows
+            self._born = [None] * rows
             if self.jitter:
                 self._rngs = [np.random.default_rng((JITTER_SEED, i)) for i in range(rows)]
         self._call += 1
@@ -303,6 +309,7 @@ class DelayLine:
             if pending is not None and pending[0] == self._call:
                 actions = pending[1]() if callable(pending[1]) else pending[1]
                 self._queues[i], self._pending[i] = deque(actions), None
+                self._born[i] = pending[2]
         return [
             i
             for i, queue in enumerate(self._queues)
@@ -316,9 +323,16 @@ class DelayLine:
         late = callable(actions)
         if self._last[row] is None or not d:  # at once, and the pending chunk is older
             self._queues[row], self._pending[row] = deque(actions() if late else actions), None
+            self._born[row] = self._call
         else:
             rest = (lambda: actions()[d:]) if late else actions[d:]
-            self._pending[row] = (self._call + d, rest)
+            self._pending[row] = (self._call + d, rest, self._call)
+
+    def obs_calls(self) -> list[int]:
+        """Per row, after ``pop``: how many calls before this one the observation was taken
+        that the served action's chunk was forwarded from (0: this call's own), and -1 before
+        the row's first chunk. A row that repeats its last action keeps counting."""
+        return [-1 if born is None else self._call - born for born in self._born]
 
     def left(self, row: int) -> np.ndarray | None:
         """What ``row`` plays from this call on, after ``due``: its queue, or its last action

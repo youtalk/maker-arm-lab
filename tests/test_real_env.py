@@ -359,6 +359,47 @@ def test_the_policy_call_reads_the_newest_fresh_frame():
     assert int(env.obs_buf["images"]["overhead_rgb"][0, 0, 0, 0]) == 200
 
 
+def test_the_loop_record_joins_the_frames_the_call_and_its_row():
+    env, arm, _ = make_env()
+    assert env.record.header["period_s"] == pytest.approx(PERIOD)
+    assert env.record.header["lead_s"] is None  # this arm does not say one
+    env.step(_action())  # the teacher's step: no policy call, so no row
+    assert env.record.rows == []
+    policy = pacing.TimedPolicy(_Served(), env.ticks, env.trip, env.record)
+    for look in (False, True):
+        if look:
+            env.ticks.note_perception()
+        before = time.monotonic_ns()
+        env.stamp_markers()  # the frames of the call
+        policy.step()
+        env.step(_action())
+        row = env.record.rows[-1]
+        assert row["overhead_ns"] <= row["start_ns"] and row["wrist_ns"] <= row["start_ns"]
+        assert before - 1e9 <= row["overhead_ns"]  # the frames' own clock
+        assert row["start_ns"] <= row["end_ns"] <= row["push_ns"] <= time.monotonic_ns()
+        assert row["ahead_s"] == pytest.approx(PERIOD) and row["obs_calls"] == 4
+        assert row["tick_s"] == pytest.approx(env.ticks.ticks[-1].duration_s)
+        assert row["look"] is look
+    assert len(env.record.rows) == 2 and len(arm.pushes) == 3
+
+
+class _LeadArm(FakeArm):
+    lead_s = 0.04
+
+
+def test_the_loop_record_takes_the_lead_of_an_arm_that_says_one():
+    clock = FakeClock()
+    env, _, _ = make_env(clock=clock, arm=_LeadArm(clock))
+    assert env.record.header["lead_s"] == 0.04
+
+
+class _Served:
+    last_policy_ms, last_obs_calls = 0.01, [4]
+
+    def step(self):
+        return "action"
+
+
 def test_a_tick_over_its_cap_holds_but_a_perception_tick_has_a_second():
     env, arm, clock = make_env()
     env.ticks.note_perception()

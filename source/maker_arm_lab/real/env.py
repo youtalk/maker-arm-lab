@@ -93,7 +93,7 @@ from maker_arm_lab.core.parts import Part
 from maker_arm_lab.core.perception import PARKED_CENTRE
 from maker_arm_lab.core.quat import rpy_from_quat
 from maker_arm_lab.mj.context_names import CONTEXT_CAMERA_NAMES, CONTEXT_DIMS, base_frame_rows
-from maker_arm_lab.real import camera_model, pacing
+from maker_arm_lab.real import camera_model, loop_record, pacing
 from maker_arm_lab.real.arm import (
     arm_jaw,
     contact_residual,
@@ -348,6 +348,9 @@ class RealEnv:
             "context": torch.from_numpy(self.context_camera_box_target),
         }
         self.ticks = pacing.TickLog()
+        # What the picture age of a played row needs (``real.loop_record``). ``lead_s`` is how
+        # far behind its due time the arm's client plays a row, where the arm says so.
+        self.record = loop_record.LoopRecord(self.period, getattr(arm, "lead_s", None))
         self.holding = False
         self.stale_pauses: list[float] = []
         self._clock, self._sleep = clock, sleep
@@ -410,8 +413,10 @@ class RealEnv:
             self.arm.push(now + self.period, self.period, [*row, grip])
         except Exception as err:  # noqa: BLE001 -- trip raises EvalFailure("watchdog_arm")
             self.trip("arm", f"the push failed: {type(err).__name__}: {err}")
+        self.record.pushed(time.monotonic_ns(), self.period)
         self._targets.append(target)
         tick = self.ticks.close(self.pacer.wait())
+        self.record.ticked(tick.duration_s, tick.perception)
         self._steps += 1
         late = pacing.over_cap(tick, self.forward_s)
         if late is not None:
@@ -493,6 +498,7 @@ class RealEnv:
         overhead, wrist = self._await_fresh(("overhead", "wrist"))
         self._overhead[0] = overhead.view
         self._wrist[0] = wrist.view
+        self.record.seen(overhead.arrival_mono_ns, wrist.arrival_mono_ns)
         return overhead, wrist
 
     def _await_fresh(self, names) -> list:
