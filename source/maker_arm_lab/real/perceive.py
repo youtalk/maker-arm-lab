@@ -48,7 +48,7 @@ from maker_arm_lab.core.perception import Detection, MarkerBias, PerceivedState
 from maker_arm_lab.real import tags, view
 from maker_arm_lab.real.arm_shape import ArmShape
 from maker_arm_lab.real.camera_model import Pinhole, Pose, quat_matrix
-from maker_arm_lab.real.rig import fold_box_yaw, label_boxes
+from maker_arm_lab.real.rig import NUM_BOXES, fold_box_yaw, label_boxes
 
 PERCEPTION_STACK = Path(__file__).resolve().parents[3] / "perception_stack"
 WARM_UP_TIMEOUT_MS = 10_000
@@ -64,6 +64,11 @@ MARKER_MAX_M = 0.030
 base has moved, or the rig is another arm's, and the parts are as far off as the tag."""
 
 
+BOX_LOOKS = 6
+"""How many pictures the warm-up takes at most to find the four boxes. The arm at its start pose
+half hides one, and the worker missed that one in 3 to 4 of 10 pictures (2026-12-31)."""
+SAME_BOX_M = 0.050
+"""Two looks at a box less than this apart are one box."""
 SAME_PART_M = 0.020
 """Two looks at a part less than this apart, in x and y, are one part."""
 
@@ -151,6 +156,11 @@ class OverheadLook:
     pick: tuple[float, float, float]
 
 
+def add_boxes(known, seen) -> list:
+    """``known`` and the poses of ``seen`` that stand at none of them. Pure."""
+    return [*known, *(p for p in seen if all(math.dist(p[:2], b[:2]) > SAME_BOX_M for b in known))]
+
+
 def _near(d: Detection, places) -> bool:
     """Whether ``d`` lies at one of ``places``. A NaN place is none."""
     return any(math.dist(d.centre[:2], p[:2]) < SAME_PART_M for p in places)
@@ -217,11 +227,15 @@ class RealPerceiver:
 
     def reset_episode(self, true_boxes, true_sizes=()) -> None:
         """Perceive and label the four boxes in the current frame. ``true_boxes`` is the
-        env's blind (NaN) poses and ``true_sizes`` the MS7e box draw's sizes; neither is read."""
-        frame = self.backend.env.overhead_frame()
-        reply, _ = self.backend.request("boxes", frame.header, frame.arrays)
+        env's blind (NaN) poses and ``true_sizes`` the MS7e box draw's sizes; neither is read.
+        The first episode takes the boxes that the warm-up found."""
+        found, self.backend.boxes = self.backend.boxes, []
+        if not found:
+            frame = self.backend.env.overhead_frame()
+            reply, _ = self.backend.request("boxes", frame.header, frame.arrays)
+            found = reply.get("poses", [])
         try:
-            poses = [(x, y, fold_box_yaw(yaw)) for x, y, yaw in reply.get("poses", [])]
+            poses = [(x, y, fold_box_yaw(yaw)) for x, y, yaw in found]
             self._box_poses = tuple(label_boxes(poses))
         except ValueError as err:
             self.backend.env.trip("boxes", str(err))
@@ -385,6 +399,8 @@ class RealPerception:
         self.env, self.client, self.num_slots = env, client, int(num_slots)
         self.read_lift = read_lift
         self.arm_shape = ArmShape()
+        self.boxes: list[list[float]] = []
+        """The poses that ``warm_up`` found, for the first episode."""
         self.last_marker: RealMarker | None = None
         """The episode's marker, for the payload."""
         self.last_perceiver: RealPerceiver | None = None
@@ -446,11 +462,18 @@ class RealPerception:
         return str(cls), 0
 
     def warm_up(self) -> None:
-        """One ``parts`` call before the first tick, its answer not read. The first call of a freshly
-        started worker took 1.3 s (2026-12-30), over the cap of a perception tick."""
+        """Before the first tick: one ``parts`` call, its answer not read, and the boxes, each kept
+        from the first picture that shows it. The first call of a freshly started worker took 1.3 s
+        (2026-12-30), over the cap of a perception tick."""
         frame = self.env.overhead_frame()
         try:
             self.client.call("parts", frame.header, frame.arrays, WARM_UP_TIMEOUT_MS)
+            for _ in range(BOX_LOOKS):
+                frame = self.env.overhead_frame(latest=True)
+                reply, _ = self.client.call("boxes", frame.header, frame.arrays, WARM_UP_TIMEOUT_MS)
+                self.boxes = add_boxes(self.boxes, reply.get("poses", []))
+                if len(self.boxes) >= NUM_BOXES:
+                    break
         except WorkerError as err:
             self.env.trip("perception", f"the warm-up: {err}")
 

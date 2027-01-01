@@ -34,6 +34,7 @@ from maker_arm_lab.real import camera_model
 from maker_arm_lab.real.camera_model import OverheadView, Pinhole, Pose, ViewWarp
 from maker_arm_lab.real.frames import CameraInfo, DepthFrame, FrameBundle, JpegFrame
 from maker_arm_lab.real.perceive import camera_block
+from maker_arm_lab.real.stand import StandReference
 from maker_arm_lab.real.uvc import UvcReader
 
 DEPTH_KEEP = 8
@@ -84,8 +85,13 @@ class ConduitOverhead:
         camera: Pinhole | None = None,
         plane_z: float = 0.0,
         emulates: OverheadView | None = None,
+        stand: StandReference | None = None,
     ):
         self.pose, self.plane_z = pose, float(plane_z)
+        self._stand, self._stands = stand, pose
+        self.stand_moves: list[float | None] = []
+        """Per look, how many pixels the view had moved since the calibration, or None where the
+        look's picture did not show it. The look then uses the camera's last known place."""
         self.emulates = camera_model.sim_view() if emulates is None else emulates
         self._fixed = camera is not None
         self.rebuilds = 0
@@ -155,13 +161,18 @@ class ConduitOverhead:
         self.frames.put(Latest(view, frame.data, frame.at.arrival_mono_ns, frame.at.stamp_ns))
 
     def bundle(self, latest: Latest) -> FrameBundle:
-        quat = self.pose.quat()
-        header = {"camera": camera_block(self.camera, self.pose.pos, quat), "depth_camera": None}
+        if self._stand is not None:
+            grey = np.asarray(Image.open(io.BytesIO(latest.raw)).convert("L"))
+            fit = self._stand.fit(grey, self.camera, self.pose)
+            self.stand_moves.append(None if fit is None else round(fit[1], 1))
+            self._stands = self._stands if fit is None else fit[0]
+        pos, quat = self._stands.pos, self._stands.quat()
+        header = {"camera": camera_block(self.camera, pos, quat), "depth_camera": None}
         arrays = {"rgb_jpeg": np.frombuffer(latest.raw, dtype=np.uint8)}
         depths = list(self._depths)
         if depths and self.depth_camera is not None:
             depth = next((d for d in depths if d.at.stamp_ns == latest.stamp_ns), depths[-1])
-            header["depth_camera"] = camera_block(self.depth_camera, self.pose.pos, quat)
+            header["depth_camera"] = camera_block(self.depth_camera, pos, quat)
             arrays["depth"] = depth.depth_mm
         return FrameBundle(header, arrays)
 

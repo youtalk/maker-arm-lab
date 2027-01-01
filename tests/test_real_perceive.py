@@ -15,7 +15,7 @@ from maker_arm_lab.core.perception import PARKED_CENTRE
 from maker_arm_lab.real import tags
 from maker_arm_lab.real.frames import FrameBundle
 from maker_arm_lab.real.pacing import TickLog
-from maker_arm_lab.real.perceive import RealPerception, WorkerClient, proto
+from maker_arm_lab.real.perceive import BOX_LOOKS, RealPerception, WorkerClient, proto
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
 from real_fakes import FakeWorker, make_env, tag_corners
 
@@ -52,7 +52,7 @@ class _StubEnv:
         self.holds += 1
         raise EvalFailure(f"watchdog_{reason}", detail)
 
-    def overhead_frame(self):
+    def overhead_frame(self, latest=False):
         jpeg = np.frombuffer(b"\xff\xd8\xff\xd9", dtype=np.uint8)
         return FrameBundle({"camera": self.camera, "depth_camera": None}, {"rgb_jpeg": jpeg})
 
@@ -344,10 +344,28 @@ def test_an_unknown_lift_class_holds_the_arm(rig_parts):
 def test_the_warm_up_waits_longer_than_a_tick_and_is_none(rig_parts):
     worker, env, backend = rig_parts(timeout_ms=100, delay_s=0.3)
     backend.warm_up()
-    assert [kind for kind, *_ in worker.requests if kind != "hello"] == ["parts"]
+    asked = [kind for kind, *_ in worker.requests if kind != "hello"]
+    assert asked == ["parts", *["boxes"] * BOX_LOOKS]  # this worker sees no box
     assert env.holds == 0 and not env.ticks.close(0.0).perception
     with pytest.raises(EvalFailure):  # the client's own timeout is back
         backend.perceiver(1, 0, {}).reset_episode(None)
+
+
+def test_the_warm_up_looks_until_each_box_was_seen_once(rig_parts):
+    a, b, c, d = episode_sheet(20265000, 0)["box_poses"]
+    moved = [d[0] + 0.004, d[1], d[2]]  # the next picture gives a box a little elsewhere
+    worker, env, backend = rig_parts()
+    looks = [[b, c, d], [moved, b], [a, b, c, moved]]
+    worker.next_boxes = iter(looks)
+    backend.warm_up()
+    assert worker.kinds().count("boxes") == len(looks)
+    perceiver = backend.perceiver(1, 0, {})
+    perceiver.reset_episode(None)
+    assert np.array(perceiver.box_poses) == pytest.approx(np.array([a, b, c, d]))
+    assert worker.kinds().count("boxes") == len(looks) and env.holds == 0
+    worker.boxes = [a, b, c, d]
+    perceiver.reset_episode(None)  # a later episode looks again
+    assert worker.kinds()[-1] == "boxes"
 
 
 def test_a_warm_up_that_fails_holds_the_arm(rig_parts):
