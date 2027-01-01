@@ -247,6 +247,13 @@ def _on_a_terminal(tmp_path, step):
     return run, ours
 
 
+def test_the_client_stays_on_its_cores(arm, put, waits):
+    core = min(os.sched_getaffinity(0))
+    put(f"CORES={core}")
+    arm("serve", typed="yes\n")
+    assert os.sched_getaffinity(int(waits()[0].name)) == {core}
+
+
 def test_a_closed_terminal_does_not_stop_the_way_home(arm, put, tmp_path):
     put(f"START={WAKES}")
     arm("serve", typed="yes\n")
