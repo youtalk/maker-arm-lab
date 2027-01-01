@@ -9,9 +9,10 @@ down on top of the brick every time. The simulated arm is 0.4 mm off there.
 left between the command and the MEASURED pick point (the joint angles that the arm reports) to the
 command, and looks again when the arm answered. An arm that is asked while it still moves would be
 corrected too far. With the tip over the part's middle, or after ``WAIT_STEPS``, the hand goes down to
-the middle of the part's height or where the policy wants it, if that is lower. It stays there for
-``GRIP_STEPS`` at most, for a policy that saw the hand wait asks for less depth, and a grip on the upper
-edge slips. The jaws stay open until the hand is down (``busy``). On the way down the trim is frozen, so
+the middle of the part's height. It stays there for ``GRIP_STEPS`` at most, for a policy that saw the
+hand wait asks for less depth, and a grip on the upper edge slips. It goes no lower, whatever the policy
+asks for: in run 8 the tips came to 0.5 mm over the shelf by the numbers, and the height is known to
+1 mm. The jaws stay open until the hand is down (``busy``). On the way down the trim is frozen, so
 a finger that touches something does not wind it up, and it leaves over ``FADE_STEPS`` when a part is
 held or the hand goes away.
 
@@ -59,10 +60,14 @@ class Trim:
 
     def __init__(self, counts: Counter):
         self.counts = counts
+        self.descents: list[dict] = []
+        """Per wait its end: the trim and what was left in xy (mm), and the steps it took."""
         self.x = self.y = self.z = 0.0
         self.busy = False  # the hand waits or still goes down: no time to close
         self._leave = 0
         self._shift = (0.0, 0.0, 0.0)
+        self._least = -math.inf
+        """m: the lowest command of the last descent. It also holds while the hand grips and lifts."""
         self._new_descent()
 
     def _new_descent(self) -> None:
@@ -85,7 +90,10 @@ class Trim:
         if self._leave:
             share, self._leave = (self._leave - 1) / self._leave, self._leave - 1
             self._shift = tuple(v * share for v in self._shift)
-        return self._shift
+        x, y, z = self._shift
+        if float(want[2]) > self._least + WAIT_ABOVE:  # the hand left the part's place
+            self._least = -math.inf
+        return x, y, max(z, self._least - float(want[2]))
 
     def _live(self, want, pick, row) -> tuple[float, float, float]:
         goal, middle, half = (float(row[0]), float(row[1])), float(row[2]), float(row[6])
@@ -93,15 +101,16 @@ class Trim:
         still = math.dist(pick[:2], last[:2]) < STILL
         if self._down:
             self._height -= DOWN_STEP
-            bottom = min(want[2], max(middle, middle - half + OVER_DESK))
+            bottom = max(middle, middle - half + OVER_DESK)
             low = self._low > 0 or self._height < bottom
             self._low += low
             self._answer = max(0, self._answer - 1) if low else ANSWER_STEPS
             self.busy = self._answer > 0 or last[2] - pick[2] > SINKS
             if low:  # at the bottom, and after the grip's time back to the policy's height
                 back = DOWN_STEP * max(0, self._low - GRIP_STEPS)
-                self._height = min(want[2], bottom + back)
-            floor = min(want[2], middle - half + COMMAND_FLOOR)
+                self._height = min(max(want[2], bottom), bottom + back)
+            floor = middle - half + COMMAND_FLOOR
+            self._least = max(floor, bottom + self.z)
             return self.x, self.y, max(floor, self._height + self.z) - want[2]
         self._height = middle + half + WAIT_ABOVE
         there = still and math.dist(pick[:2], goal) < IN_PLACE
@@ -122,6 +131,11 @@ class Trim:
         self.busy = True
         if self._down and rests:  # it stands, and this high
             self.z = max(-LIMIT_Z, min(LIMIT_Z, self._height - pick[2]))
+        if self._down:
+            left = [1e3 * (p - g) for p, g in zip(pick, goal)]
+            named = zip("xyz", (1e3 * self.x, 1e3 * self.y, 1e3 * self.z))
+            row = {**dict(named), "left_x": left[0], "left_y": left[1]}
+            self.descents.append({k: round(v, 1) for k, v in row.items()} | {"steps": self._waited})
         return self.x, self.y, self._height + self.z - want[2]
 
 
