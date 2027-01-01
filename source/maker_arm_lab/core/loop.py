@@ -264,6 +264,12 @@ the stall needs an open command or a still hand, and ``lift_budget`` spares a cy
 On the rig-view reads of 2027-01-01 about one cycle in 100 wandered so for 800 to 1200 steps, and its
 part stayed in the jaws for the next target. A good carry took 423 steps at most.
 
+``lift_limit`` N (with ``carry_guard``; 0 is off) hands a part to the rig's carry once closed jaws
+held it for N steps in a row with no rise of the pick point (``flat_hold_step``). The rig lifts it
+straight up first. On the first real arm the pi0.5 policy gripped a brick well and then asked for no
+rise in 665 steps (2027-01-01, 45 s). The hand crept and pushed the brick out of the picking area. In
+the other 14 tries of four runs there the count came to 22 at most.
+
 ``guard_margin`` M (MS7h, with ``carry_guard``; default ``GUARD_BOX_MARGIN_M``) is the margin in
 meters the guard reads: it lets the jaws open on a lifted part only with the FK pick point M
 inside the served box's interior, and ``guard_rim_steps`` counts its steps inside the interior
@@ -613,6 +619,9 @@ def stall_ends(closed_empty: int, lifted: bool, holding: bool) -> bool:
     return closed_empty >= CLOSED_NO_PINCH_STEPS and not lifted and not holding
 
 
+LIFT_BEGUN_M = 0.010
+"""m over the pick point's lowest height since the jaws closed: from there on a lift has begun
+(``lift_limit``, ``flat_hold_step``). The hand of the run that it is for stood within 5 mm."""
 AIR_STALL_STEPS = 60  # INITIAL: the MS7g design's stall (its 5.2); the R0 census reads it
 """Control steps in a row the FK pick point must hover over the tray (``AirStall``). The MS7f
 video diagnosis (2026-10-03): the policy stalls at lift height over the tray, about 16 % of the
@@ -1400,6 +1409,8 @@ class Cycle:
     lift_logp: list | None = None
     carry_logp: list | None = None
     swept: int | None = None  # the swept count of the grasp the selector chose (grasp.Grasp)
+    flat_hold: int = 0  # ``lift_limit``: steps in a row held with no rise begun
+    shut_low: float = math.inf  # m, the pick point's lowest height since the jaws closed
     lift_seen: bool = False  # the census read the cycle's first lift (detector or carry)
     lift_part: int = -1  # the contact-held part at that lift
     held_class: str | None = None  # and its true category
@@ -1907,6 +1918,19 @@ def rearm_stop(cycle: Cycle, detector: HoldDetector) -> bool:
         return True
     cycle.stop = cycle.stop or detector.holding or detector.lifted
     return False
+
+
+def flat_hold_step(cycle: Cycle, shut: bool, holding: bool, pick_z: float) -> int:
+    """``lift_limit``: one step of the count of steps in a row with a part held and no rise begun,
+    which is the return value. ``shut``: the last command closed the jaws (``cycle.close_below``).
+    Only then does the detector's ``holding`` count. On the real arm jaws that close from fully open to
+    their waiting width lag the command enough to read as a hold, at 0.12 m over the shelf. For the
+    same reason the rise is read from the lowest pick point since the jaws closed and not from the
+    height where the hold began."""
+    cycle.shut_low = min(cycle.shut_low, float(pick_z)) if shut else math.inf
+    flat = shut and holding and float(pick_z) - cycle.shut_low < LIFT_BEGUN_M
+    cycle.flat_hold = cycle.flat_hold + 1 if flat else 0
+    return cycle.flat_hold
 
 
 def census_step(
@@ -2582,6 +2606,7 @@ def rollout(
     arm_error: float = 0.0,
     clear_enough: float = 0.0,
     carry_limit: int = 0,
+    lift_limit: int = 0,
     late_look: int = 0,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
@@ -2776,8 +2801,9 @@ def rollout(
         raise EvalFailure("retry_noise_at", "reads carry_guard's stall and asks by the replan flag")
     if not 0.0 <= guard_margin < math.inf:
         raise EvalFailure("guard_margin", "must be a finite margin of 0 m or more")
-    if carry_limit < 0 or (carry_limit and not carry_guard):
-        raise EvalFailure("carry_limit", "is 0 steps or more and hands over as carry_guard does")
+    for name, limit in (("carry_limit", carry_limit), ("lift_limit", lift_limit)):
+        if limit < 0 or (limit and not carry_guard):
+            raise EvalFailure(name, "is 0 steps or more and hands over as carry_guard does")
     if late_look < 0 or (late_look and not (perceived and replan_on_switch and policy is not None)):
         raise EvalFailure(
             "late_look", "is 0 steps or more and needs perceived, a policy and replan_on_switch"
@@ -3051,6 +3077,8 @@ def rollout(
         switches["clear_enough"] = float(clear_enough)
     if carry_limit:
         switches["carry_limit"] = int(carry_limit)
+    if lift_limit:
+        switches["lift_limit"] = int(lift_limit)
     if late_look:
         switches["late_look"] = int(late_look)
     if clear_first:
@@ -3508,10 +3536,14 @@ def rollout(
                     due = air or c.guard_run >= GUARD_STALL_STEPS or c.rim_due
                     if carry_limit and c.first_hold_at is not None:
                         due |= step - c.start_step - c.first_hold_at >= carry_limit
-                    if d.holding and due and not voting:
+                    stuck = False
+                    if lift_limit:
+                        shut = gap_cmd[i] < c.close_below
+                        stuck = flat_hold_step(c, shut, d.holding, top_picks[i][2]) >= lift_limit
+                    if d.holding and (due or stuck) and not voting:
                         if c.rim_due:
                             c.release_handoff = True
-                        _hand_off(st, rig, i, d, float(gaps[i]))
+                        _hand_off(st, rig, i, d, float(gaps[i]), up=stuck)
                     elif air and not d.holding:
                         c.stall_open = True
                         st.fail_mem.book(c.target_xy)
@@ -4409,18 +4441,21 @@ def _take_over(
     return False
 
 
-def _hand_off(st: EnvState, rig, i: int, detector: HoldDetector, gap: float) -> None:
+def _hand_off(
+    st: EnvState, rig, i: int, detector: HoldDetector, gap: float, up: bool = False
+) -> None:
     """``carry_guard``: hand the part the detector holds to the rig's perceived carry
     (``OracleRig.resume(carry=...)``), over the served box's perceived pose at
     ``carry_release_z`` and, if that does not plan, at the teacher's release height. ``gap`` is
-    the measured jaw gap. The cycle's ``handoff`` reads "carrying" until the rig hands the env
+    the measured jaw gap, and with ``up`` the part still lies where it was gripped, so the rig
+    lifts it first. The cycle's ``handoff`` reads "carrying" until the rig hands the env
     back (``_end_handoff``), or "declined"; one handoff a cycle."""
     c, p = st.cycle, st.perceiver
     x, y, _ = p.box_poses[c.box]
     z = carry_release_z(detector.start_z, p.box_sizes[c.box])
     for height in dict.fromkeys((z, desk_boxes.DESK_BOX_RELEASE_Z)):
         carry = ((x, y, height), gap + CARRY_WIDTH_PAD_M, detector)
-        if rig.resume(i, scene=c.scene, carry=carry):
+        if rig.resume(i, scene=c.scene, carry=carry, up=up):
             c.handoff = "carrying"
             return
     c.handoff = "declined"
