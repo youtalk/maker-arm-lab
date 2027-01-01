@@ -4,10 +4,10 @@ Date: 2027-01-01.
 
 From 2026-12-30 to 2027-01-01 a π0.5 policy drove the real Maker Arm through the heap loop of
 `core/loop.py`. It picked LEGO 2x4 bricks from a shelf and put them into a desk box. This report
-records the eleven runs, what stopped or spoiled each one, and the change that followed. The policy
+records the thirteen runs, what stopped or spoiled each one, and the change that followed. The policy
 saw no real picture in its training.
 
-These are single runs with two or three bricks, started and judged by a person. They show causes. They
+These are single runs with two to four bricks, started and judged by a person. They show causes. They
 show no success rate. Every rate in this report comes from the simulator and says so.
 
 Terms used below:
@@ -32,6 +32,8 @@ Terms used below:
    that age are the delay that the policy's forward needs.
 5. A rehearsal on the simulated arm must go to the true end of a run. The one stop of run 9
    came from the empty shelf, which no rehearsal had reached.
+6. The arm gets warm while it waits with the torque on, not while it works. So everything that can
+   fail is checked before the torque is on.
 
 ## 2. Set-up
 
@@ -42,15 +44,16 @@ Terms used below:
 | Overhead camera | the kit's USB camera on the kit's stand at the arm's right, 1920 x 1080 at 30 Hz. Lens 0.62 m over the shelf, 44 degrees off the vertical |
 | Wrist camera | the same model in the kit's holder, 640 x 480 at 30 Hz |
 | Computer | a Jetson Thor for the daemon, the loop, the perception worker (SAM 2.1) and the policy server |
-| Parts | red, orange and blue 2x4 bricks on the bare shelf, x 125 to 265 mm and y within 90 mm |
+| Parts | 2x4 bricks in six colours on the bare shelf, x 125 to 265 mm and y within 90 mm |
 | Boxes | four black desk boxes, two on each side. The 2x4 belongs in one of them |
 
 The picture is warped to the overhead view that the policy learned. In the simulator the same policy
 put 548 of 600 parts into the right box in this set-up, and 556 in its own view.
 
-Safety: a person stood at the e-stop from torque on to torque off. A run starts under 45 C at the
-hottest motor and holds the arm at 60 C. These limits protect the printed housing, which softens at
-57 C. `keep_in` bounds the hand, because a wall and a display stand near the arm.
+Safety: a person stood at the e-stop from torque on to torque off. These runs started under 45 C at the
+hottest motor and would have held the arm at 60 C. The limits protect the printed housing, which softens
+at 57 C. Section 9 has the ones that follow. `keep_in` bounds the hand, because a wall and a display
+stand near the arm.
 
 ## 3. The runs
 
@@ -67,10 +70,12 @@ hottest motor and holds the arm at 60 C. These limits protect the printed housin
 | 9 | 01-01 07:20 | the clockwise policy, short forward, glide | 2 of 2 | 2 | 38 | `watchdog_tick`, 2 s after the last release (section 6) |
 | 10 | 01-01 08:45 | delay of 6 rows, no JPEG on the overhead path, ends on the empty shelf | 2 of 2 | 2, and 2 more on a shadow | 39 | a person stopped it: it went for a brick that was not there (section 7) |
 | 11 | 01-01 09:33 | only the brick sizes that the rig names, the client loads before the walk, smooth jaws | 2 of 2 | 2 | 41 | by itself, 1.4 s after the last release |
+| 12 | 01-01 09:41 | the same | 2 of 2 | 2 | 44 | by itself, 1.4 s after the last release |
+| 13 | 01-01 10:38 | the shelf is read once before the first motion | 4 of 4 | 4 | 43 | by itself, 1.5 s after the last release, with the last of four tries |
 
 A descent counts when the measured tip goes under 28 mm over the shelf, and again only after it was over
 45 mm. The boxes were read from the films, because no grader sees them. One more start before run 6
-ended with no camera frame, and a new plug of the cable repaired it.
+ended with no camera frame, and a new plug of the cable repaired it. One before run 13 did too (section 9).
 
 ## 4. Causes and changes
 
@@ -195,7 +200,52 @@ The wait before the first motion was the step `look` (10 s) and the start of the
 now loads while the arm rests, opens its cameras during the walk, and judges the shelf itself. Of the 4.9 s
 that are left, the perception worker's first answer takes 2.0 s and the first look 1.0 s.
 
-## 8. Reads in the simulator with the rig's error
+## 8. Runs 12 and 13
+
+Both runs put every brick into the box at the first descent. Run 13 had four: pink, white, purple and
+orange. It took one grip each and 53 s in all. The jaws let go at x 194 to 199 mm and y -180 to
+-182 mm, so the four releases lie within 5 mm.
+
+| | run 11 | run 12 | run 13 |
+| --- | --- | --- | --- |
+| bricks | 2 | 2 | 4 |
+| open jaws to the first command, s | 4.9 | 4.8 | 3.0 |
+| first command to release 1, then from release to release, s | 8.9, 16.4 | 11.1, 16.1 | 11.3, 15.5, 16.3, 14.4 |
+| the arm stands after a release, s | 1.7 | 2.2 | 2.0, 2.2, 2.2 |
+| tries with a turn in the approach, in the carry | 1, 0 | 1, 0 | 3, 0 |
+| jerk of the commanded tip, rms, m/s³ | 3.7 | 4.8 | 3.8 |
+| longest forward, ms | 364 | - | 315 |
+
+The turns of run 13 are 48 and 24 mm back at the second brick, 17 mm at the third and 86 mm at the fourth.
+They are the habit of the policy from section 5.
+
+Run 13 used all of its four tries, because `arm.sh` gave `--heap_k 3`. With one missed grip a brick would
+have stayed on the shelf. The steps give `--heap_k 6` now, which is eight tries.
+
+## 9. Heat, and a camera that hung
+
+A start at 10:16 did not begin. The overhead camera opened and gave no picture. The client found out with
+the torque on, and motor 3 went from 36 to 47 C. A new plug of the whole USB adapter did not help. A new
+plug of the camera alone did.
+
+The daemon's telemetry of fifteen starts shows where the heat comes from:
+
+| The arm | Motor 2, C a minute | Motor 3, C a minute |
+| --- | --- | --- |
+| lies at its rest, torque on | -1.5 | +4.8 |
+| holds the start pose | +6 | +1.3 |
+
+- In an episode of 27 to 43 s motor 3 warmed by 1 to 2 C.
+- From `serve` to the peak the hottest motor warmed by 5 to 7 C in runs 11 to 13 (84 to 112 s with
+  the torque on).
+- With the torque off motor 3 falls to 33 C with a time constant of 18 minutes (16 readings, 1.4 C rms).
+
+So the order of the steps changed. `serve` has the client load and wait for a picture of each camera, and
+asks for the torque only then. After the way home the torque goes off by itself. The arm may now start up
+to 45 C and not 38 C, and an episode ends at 55 C and not at 60 C. At 55 C the arm folds itself. No run
+has used these limits yet.
+
+## 10. Reads in the simulator with the rig's error
 
 200 parts each, four draws of 50, graded by the simulator's truth.
 
@@ -227,11 +277,11 @@ shorter delay and lose no parts, so the 160 comes from the 5 played rows and not
 rig serves a delay of 6 since run 10: the longest forward there took 356 ms, and 6 rows are 400 ms at half
 pace.
 
-## 9. Open items
+## 11. Open items
 
 - The rows are still played from pictures 0.6 to 0.9 s old. The policy's forward is the largest part.
 - The arm stands 3 to 4 mm off its command, and the loop corrects only the last way down. The correction
   belongs in the controller of maker-arm-rs.
 - `--look_ahead` and `--carry_limit` have not run on the real arm. The arm still stands over the box for
-  1.2 s and more at each release.
+  about 2 s at each release.
 - All runs had 2x4 bricks that lay alone. Other parts, touching parts and a full heap are not tried.
