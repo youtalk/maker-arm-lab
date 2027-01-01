@@ -129,103 +129,6 @@ def test_a_detection_carries_pose_size_and_class(width, cls):
     assert d["cls"] == cls
 
 
-BANDS = [(0.05, 0.25, 0.14, 0.26)]
-BOX = (0.15, 0.20, 0.3, 0.095, 0.095)  # outer: 0.09 interior plus two 5 mm walls
-INTERIOR = (0.09, 0.09, 0.04)
-
-
-def luma_scene(boxes, plane_z=0.04, k=K, size=(480, 640), pos=POS):
-    """A bright desk with solid black boxes (cx, cy, yaw, length, width), ``plane_z`` tall, cast
-    from a camera at ``pos``: it sees each box's top and the outer walls that face it."""
-    h, w = size
-    ray = rules.deproject(np.full((h, w), 1000, np.uint16), k, ROT, pos).astype(float) - pos
-    luma = np.full((h, w), 200.0)
-    for cx, cy, yaw, length, width in boxes:
-        c, s = math.cos(yaw), math.sin(yaw)
-        o = pos - np.array([cx, cy, 0.0])
-        t0, t1 = np.full((h, w), -np.inf), np.full((h, w), np.inf)
-        slabs = (
-            (o[0] * c + o[1] * s, ray[..., 0] * c + ray[..., 1] * s, length / 2),
-            (-o[0] * s + o[1] * c, -ray[..., 0] * s + ray[..., 1] * c, width / 2),
-        )
-        with np.errstate(divide="ignore", invalid="ignore"):
-            for oc, rc, lo, hi in (
-                *((a, b, -e, e) for a, b, e in slabs),
-                (o[2], ray[..., 2], 0.0, plane_z),
-            ):
-                a, b = (lo - oc) / rc, (hi - oc) / rc
-                t0, t1 = np.maximum(t0, np.minimum(a, b)), np.minimum(t1, np.maximum(a, b))
-        luma[(t1 >= t0) & (t1 > 0)] = 30.0
-    return luma
-
-
-def boxes_in(luma, depth=None, interior=INTERIOR, **kw):
-    world = None if depth is None else rules.deproject(depth, K, ROT, POS)
-    return rules.box_detections(luma, K, ROT, POS, 0.0, BANDS, interior, world, **kw)
-
-
-def test_a_black_box_with_no_depth_is_found_from_its_outline():
-    box = (0.15, 0.20, 0.3, 0.095, 0.095)
-    found = boxes_in(luma_scene([box]), np.zeros((480, 640), np.uint16))
-    assert len(found) == 1 and math.dist(found[0][:2], box[:2]) < 0.005
-    # a long box shows its heading
-    long_box = (0.15, 0.20, 0.5, 0.12, 0.08)
-    found = boxes_in(luma_scene([long_box]), interior=(0.11, 0.07, 0.04))
-    assert math.dist(found[0][:2], long_box[:2]) < 0.005
-    assert abs(math.degrees(found[0][2] - 0.5)) < 2
-
-
-def test_a_box_with_a_valid_depth_rim_is_found_and_a_flat_dark_mat_is_not():
-    luma = luma_scene([BOX])
-    ring = [(0.04, BOX), (0.0, (0.15, 0.20, 0.3, 0.085, 0.085))]
-    assert len(boxes_in(luma, scene(ring))) == 1
-    assert boxes_in(luma, scene([])) == []  # dark, but nothing rises above the desk
-
-
-def test_a_dark_part_in_the_tray_or_in_a_band_is_not_a_box():
-    tray_part = luma_scene([(0.20, 0.0, 0.0, 0.032, 0.016)], plane_z=0.0096)
-    assert boxes_in(tray_part) == []
-    assert boxes_in(luma_scene([(0.2, 0.2, 0.0, 0.032, 0.016)], plane_z=0.0096)) == []
-
-
-def test_the_wall_parameter_sets_the_outer_size_the_rule_wants():
-    luma = luma_scene([(0.15, 0.20, 0.0, 0.078, 0.078)])
-    assert len(boxes_in(luma, interior=(0.075, 0.075, 0.04), wall_m=0.0015)) == 1
-    small = luma_scene([(0.15, 0.20, 0.0, 0.060, 0.060)])
-    assert boxes_in(small, interior=(0.075, 0.075, 0.04), wall_m=0.005) == []
-
-
-HI_K = (1450.0, 0.0, 960.0, 0.0, 1450.0, 720.0, 0.0, 0.0, 1.0)  # the iPhone's 1920 x 1440
-HI_POS = np.array([0.16, 0.0, 0.80])
-
-
-@pytest.mark.parametrize(
-    "box",
-    [
-        (0.13, 0.18, 0.0),
-        (0.13, -0.18, 0.0),
-        (0.13, 0.22, 0.0),
-        (0.13, -0.22, 0.0),
-        (0.05, 0.22, 0.0),
-        (0.21, -0.22, math.radians(30.0)),
-        (0.05, 0.18, math.radians(-40.0)),
-    ],
-)
-def test_a_tall_box_is_centred_on_its_walls_not_on_its_parallax(box):
-    """A 0.075 m box seen from 0.8 m shows its near outer wall, and its far rim projects onto
-    the desk past the band: the box must still read within 3 mm and 2 degrees."""
-    interior, wall = (0.075, 0.075, 0.075), 0.0015
-    outer = interior[0] + 2 * wall
-    luma = luma_scene([(*box, outer, outer)], interior[2], HI_K, (1440, 1920), HI_POS)
-    half = math.hypot(interior[0], interior[1]) / 2  # the worker's band margin
-    bands = [(0.05 - half, 0.21 + half, 0.18 - half, 0.22 + half)]
-    bands.append((bands[0][0], bands[0][1], -bands[0][3], -bands[0][2]))
-    found = rules.box_detections(luma, HI_K, ROT, HI_POS, 0.0, bands, interior, wall_m=wall)
-    assert len(found) == 1
-    assert math.dist(found[0][:2], box[:2]) < 0.003
-    assert abs(math.degrees((found[0][2] - box[2] + math.pi / 4) % (math.pi / 2) - math.pi / 4)) < 2
-
-
 WRIST_CAM = Pinhole(640, 480, 304.0, 304.0, 320.0, 240.0)
 WRIST_K = WRIST_CAM.matrix().ravel().tolist()
 PHONE_CAM = Pinhole(1920, 1440, 1397.0, 1397.0, 960.0, 720.0)
@@ -289,6 +192,110 @@ def test_the_near_face_of_a_brick_alone_is_no_part():
     face = whole[x > 0.20 + BRICK[1] / 2]  # past the top's near edge
     assert len(face) > 100
     assert not rules.is_part(rules.part_detection(face, k, rot, pos, 0.0)["size"])
+
+
+STAND_CAM = Pinhole(1920, 1080, 685.3, 685.6, 945.9, 563.7)  # the kit's stand at the arm's right
+STAND_POS = np.array([0.289, -0.578, 0.574])
+DESK_Z = -0.0437
+BOX_IN, WALL = (0.075, 0.075, 0.075), 0.0015
+BOX_OUT = (0.078, 0.078, 0.075)
+BOXES = [(0.07, 0.185, 0.0), (0.07, -0.185, 0.05), (0.19, 0.185, 0.6), (0.21, -0.22, -0.4)]
+
+
+def stand_view():
+    """(rot, pos) of the camera on its stand, 44 degrees off straight down, along the desk (+y)."""
+    c, s = math.cos(math.radians(44.2)), math.sin(math.radians(44.2))
+    ahead, right = np.array([0.0, s, -c]), np.array([1.0, 0.0, 0.0])
+    return np.column_stack([right, np.cross(ahead, right), ahead]), STAND_POS
+
+
+def stand_mask(*boxes, size=BOX_OUT):
+    """The pixels in which the camera on its stand sees the ``boxes`` as one mask."""
+    rot, pos = stand_view()
+    views = [outline(rot, pos, b, size=size, foot=DESK_Z, cam=STAND_CAM) for b in boxes]
+    return np.unique(np.concatenate(views), axis=0)
+
+
+def stand_box(pixels, interior=BOX_IN, wall_m=WALL):
+    rot, pos = stand_view()
+    k = STAND_CAM.matrix().ravel()
+    return rules.box_from_mask(pixels, k, rot, pos, DESK_Z, interior, wall_m)
+
+
+@pytest.mark.parametrize("box", BOXES)
+def test_a_whole_box_is_centred_on_its_walls_not_on_its_parallax(box):
+    """The mask holds the walls that the camera sees from the side: up to 78 mm of them."""
+    misfit, found = stand_box(stand_mask(box))
+    assert misfit < 0.003 and math.dist(found[:2], box[:2]) < 0.003
+    assert abs(math.degrees(math.remainder(found[2] - box[2], math.pi / 2))) < 2
+
+
+def test_a_mask_that_is_no_whole_box_is_none():
+    near, far = BOXES[1], (0.19, -0.185, 0.0)
+    whole = stand_mask(near)
+    assert stand_box(stand_mask(near, far)) is None  # two boxes in one mask
+    for axis in (0, 1):  # a box of which something hides a half
+        middle = np.median(whole[:, axis])
+        assert stand_box(whole[whole[:, axis] < middle]) is None
+        assert stand_box(whole[whole[:, axis] > middle]) is None
+    assert stand_box(stand_mask(near, size=(0.032, 0.016, 0.0096))) is None  # a brick
+    assert stand_box(np.zeros((0, 2), int)) is None
+    assert stand_box(whole, wall_m=0.02) is None  # the rig's walls set the size
+
+
+def silhouette(rot, pos, part, size=BRICK):
+    """The (H, W) mask of an upright part on the desk in the stand camera's picture."""
+    pixels = outline(rot, pos, part, size=size, cam=STAND_CAM)
+    mask = np.zeros((STAND_CAM.height, STAND_CAM.width), bool)
+    mask[pixels[:, 0], pixels[:, 1]] = True
+    return mask
+
+
+@pytest.mark.parametrize("yaw", [0.0, 0.4, 0.8, 1.2, 1.57, 2.0, 2.7])
+def test_a_brick_fills_its_outline_and_the_shadow_along_two_of_its_sides_does_not(yaw):
+    """The model takes such a shadow for a part of its own."""
+    rot, pos = stand_view()
+    brick = silhouette(rot, pos, (0.2, 0.03, yaw))
+    assert rules.mask_fill(brick) > 0.85
+    c, s, d = math.cos(yaw), math.sin(yaw), 0.005  # the light falls along the brick's diagonal
+    shadow = silhouette(rot, pos, (0.2 + d * (c - s), 0.03 + d * (s + c), yaw)) & ~brick
+    assert rules.mask_fill(shadow) < rules.MASK_FILL_MIN
+
+
+def test_a_brick_that_another_covers_at_a_corner_is_full_enough():
+    rot, pos = stand_view()
+    brick = silhouette(rot, pos, (0.2, 0.0, 0.0))
+    other = silhouette(rot, pos, (0.217, 0.010, 0.8))
+    left = brick & ~other
+    assert 0.5 * brick.sum() < left.sum() < 0.9 * brick.sum()
+    assert rules.mask_fill(left) >= rules.MASK_FILL_MIN
+
+
+def test_the_row_ends_of_a_mask_give_the_same_box():
+    pixels = stand_mask(BOXES[2])
+    mask = np.zeros((STAND_CAM.height, STAND_CAM.width), bool)
+    mask[pixels[:, 0], pixels[:, 1]] = True
+    ends = rules.row_ends(mask)
+    assert len(ends) < len(pixels) / 20
+    assert stand_box(ends)[1] == pytest.approx(stand_box(pixels)[1], abs=1e-9)
+
+
+def test_one_box_per_place_from_the_mask_of_the_best_size():
+    a, near_a, b = [0.07, 0.185, 0.0], [0.075, 0.18, 0.1], [0.19, 0.185, 0.0]
+    found = [(0.008, near_a), None, (0.004, b), (0.001, a)]
+    assert rules.distinct_boxes(found, 0.075) == [a, b]
+    assert rules.distinct_boxes([None], 0.075) == []
+
+
+def test_the_box_prompts_reach_every_box_of_the_band_on_both_planes():
+    region = rules.grown_band((0.05, 0.21, 0.18, 0.22), BOX_IN, WALL)
+    assert region == pytest.approx((0.011, 0.249, 0.141, 0.259))
+    points = rules.box_prompts(region, DESK_Z, BOX_IN)
+    assert sorted(set(points[:, 2])) == pytest.approx([DESK_Z, DESK_Z + BOX_IN[2]])
+    for x in (0.05, 0.13, 0.21):
+        for y in (0.18, 0.22):
+            inside = (np.abs(points[:, :2] - [x, y]) < BOX_IN[0] / 2).all(axis=1)
+            assert inside.sum() >= 4
 
 
 def test_the_wrist_reach_is_the_loops_association_radius():
@@ -419,3 +426,51 @@ def test_rendered_parts_are_detected_within_the_nominal_knobs():
         if parts.part_class(part) in ("narrow", "wide"):
             assert det["cls"] == parts.part_class(part), part.name
     assert checked >= 3
+
+
+def test_the_footprints_are_the_catalogues_without_the_ones_that_no_real_brick_has():
+    base = [p for p in parts._replayable() if parts.part_class(p) in parts.BASE_CLASSES]
+    catalogue = {tuple(round(float(v), 4) for v in sorted(p.size[:2], reverse=True)) for p in base}
+    ours = {tuple(round(v, 4) for v in f) for f in rules.FOOTPRINTS_M}
+    assert ours <= catalogue
+    assert {round((f[0] + 0.0002) / 0.008) for f in catalogue - ours} == {5, 7}
+
+
+@pytest.mark.parametrize(
+    ("read", "true"),
+    [
+        ((0.0308, 0.0154), (0.0318, 0.0158)),  # the run of 2026-12-31 whose shadow is cut
+        ((0.0382, 0.0205), (0.0318, 0.0158)),
+        ((0.0290, 0.0152), (0.0318, 0.0158)),
+        ((0.0255, 0.0170), (0.0238, 0.0158)),
+        ((0.0090, 0.0085), (0.0078, 0.0078)),
+    ],
+)
+def test_a_size_snaps_to_the_nearest_brick(read, true):
+    assert rules.catalogue_size([*read, 0.0096]) == pytest.approx([*true, 0.0096])
+
+
+def test_a_size_far_from_every_brick_is_no_part():
+    assert rules.catalogue_size([0.101, 0.041, 0.0096]) is None  # a box's shadow, 2026-12-31
+
+
+SHELF = (102, 94, 86)
+
+
+@pytest.mark.parametrize("colour", [(25, 80, 190), (200, 50, 50), (190, 100, 30)])
+def test_a_mask_loses_the_shadow_and_keeps_the_brick(colour):
+    rgb = np.full((60, 80, 3), SHELF, np.uint8)
+    rgb[20:36, 15:25] = np.array(SHELF) // 3  # the shadow at the brick's end
+    rgb[20:36, 25:57] = colour
+    rgb[20:36, 40:57] = np.array(colour) // 2  # the brick's own dark side
+    mask = np.argwhere(np.ones((16, 42), bool)) + [20, 15]
+    kept = rules.without_shadow(mask, rgb)
+    assert (kept.min(0), kept.max(0)) == (pytest.approx([20, 25]), pytest.approx([35, 56]))
+    assert len(kept) == 16 * 32
+
+
+def test_a_black_brick_keeps_its_mask():
+    rgb = np.full((60, 80, 3), SHELF, np.uint8)
+    rgb[20:36, 25:57] = (12, 12, 13)
+    mask = np.argwhere(np.ones((16, 32), bool)) + [20, 25]
+    assert len(rules.without_shadow(mask, rgb)) == len(mask)

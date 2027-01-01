@@ -40,21 +40,23 @@ RIM_Z = 0.04
 
 
 class FakeSegmenter:
-    """One mask per prompt: the bright part under the point, or the whole floor for a point beside
-    the parts. The model is as sure of every mask as ``sure`` says."""
+    """One mask per prompt: the bright part or the dark box under the point, or the whole floor for a
+    point beside them. The model is as sure of every mask as ``sure`` says."""
 
     def __init__(self, sure=0.95):
         self.sure = sure
 
-    def masks(self, rgb, points):
-        bright = rgb[..., 1] > 200
-        out = np.repeat(~bright[None], len(points), axis=0)
+    def masks(self, rgb, points, each=1):
+        bright, dark = rgb[..., 1] > 200, rgb[..., 1] < 60
+        out = np.repeat(~(bright | dark)[None], len(points), axis=0)
         for i, (x, y) in enumerate(points):
             r, c = int(y), int(x)
             if bright[r, c]:
                 window = np.zeros(rgb.shape[:2], bool)
                 window[max(r - 22, 0) : r + 22, max(c - 22, 0) : c + 22] = True
                 out[i] = window & bright
+            elif dark[r, c]:
+                out[i] = dark
         return out, np.full(len(points), self.sure)
 
 
@@ -110,6 +112,43 @@ def test_parts_drops_a_mask_that_the_model_is_not_sure_of():
     assert call("parts", jpeg, None, segmenter=FakeSegmenter(0.7))[0]["detections"] == []
 
 
+class ShadowSegmenter(FakeSegmenter):
+    """The model as it is on the real shelf: a brick's mask takes the shadow beside it too."""
+
+    def masks(self, rgb, points, each=1):
+        masks, sure = super().masks(rgb, points, each)
+        for mask, (x, y) in zip(masks, points, strict=True):
+            if rgb[int(y), int(x), 1] > 200:
+                mask |= rgb[..., 1] < 60
+        return masks, sure
+
+
+@pytest.mark.parametrize("segmenter", [FakeSegmenter, ShadowSegmenter])
+def test_parts_finds_a_brick_without_the_shadow_beside_it(segmenter):
+    """The model gives the L of shadow along two sides of a brick a mask of its own."""
+    rgb = np.full((480, 640, 3), 120, np.uint8)
+    brick, d = PARTS[1], 0.006
+    c, s = math.cos(brick[2]), math.sin(brick[2])
+    cast = (brick[0] + d * (c - s), brick[1] + d * (s + c), *brick[2:])
+    rgb[footprint(RGB_CAM, cast, 0.0)] = 30
+    rgb[footprint(RGB_CAM, brick, 0.0096)] = 255
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, "JPEG", quality=95)
+    jpeg = np.frombuffer(buf.getvalue(), np.uint8)
+    (found,) = call("parts", jpeg, None, segmenter=segmenter())[0]["detections"]
+    assert math.dist(found["centre"][:2], brick[:2]) < 0.0025
+    assert found["size"][:2] == pytest.approx(brick[3:], abs=0.003)
+
+
+def test_parts_drops_what_lies_outside_the_tray():
+    """A box wall behind the tray region gets prompts of the region, but its centre lies outside."""
+    jpeg, _ = frame()
+    inside = [d["centre"][:2] for d in call("parts", jpeg, None)[0]["detections"]]
+    assert len(inside) == 2
+    small = RIG | {"tray_interior": [0.13, 0.07]}  # its edge, y = +-0.035, crosses both parts
+    assert call("parts", jpeg, None, small)[0]["detections"] == []
+
+
 def test_parts_without_the_tray_in_view_replies_an_error():
     jpeg, _ = frame()
     away = RIG | {"tray_centre": [3.0, 0.0]}
@@ -135,6 +174,20 @@ def test_boxes_returns_the_boxes_in_the_bands():
         reply, _ = call("boxes", jpeg, depth_in)
         assert reply["type"] == "boxes" and len(reply["poses"]) == 1
         assert math.dist(reply["poses"][0][:2], BOX[:2]) < 0.006
+    unsure = call("boxes", jpeg, None, segmenter=FakeSegmenter(0.7))[0]
+    assert unsure["poses"] == []
+
+
+def test_a_box_sized_mask_beside_the_bands_is_no_box(monkeypatch):
+    jpeg, _ = frame()
+    monkeypatch.setattr(worker, "BOX_BANDS", ((0.15, 0.17, 0.26, 0.28),))  # its prompts reach BOX
+    assert call("boxes", jpeg, None)[0]["poses"] == []
+
+
+def test_boxes_without_a_band_in_view_finds_none():
+    jpeg, _ = frame()
+    reply, _ = call("boxes", jpeg, None, pos=POS + [3.0, 0.0, 0.0])
+    assert reply == {"type": "boxes", "poses": []}
 
 
 def test_the_rig_wall_sets_the_box_size_the_worker_wants():
@@ -260,7 +313,7 @@ class LabelSegmenter:
     def __init__(self):
         self.labels = []
 
-    def masks(self, rgb, points):
+    def masks(self, rgb, points, each=1):
         label = np.abs(rgb[..., 1:2].astype(int) - np.array(LEVELS)).argmin(axis=-1)
         out = np.zeros((len(points), *rgb.shape[:2]), bool)
         for i, (x, y) in enumerate(points):

@@ -18,19 +18,17 @@ import numpy as np
 PART_CLASSES = ("slope", "tall", "narrow", "wide")
 """``perception_protocol.PART_CLASSES``, pinned by tests/test_perception_rules.py."""
 
-MIN_BOX_BLOCKS = 3  # INITIAL: plan task 9 (the sparse read) measures it
 BRICK_HEIGHT_M = 0.0096
 """One brick, the height that every detection gets. The phone's depth does not show a part: a 9.6 mm
 brick on the tray floor read 0 mm (docs/ms5-production-desk.md section 8.1)."""
 NARROW_MAX_M = 0.012  # INITIAL: plan task 9 (the sparse read) measures it
-BOX_MIN_HEIGHT_M = 0.02  # INITIAL: plan task 9 (the sparse read) measures it
 BOX_SIZE_TOL_M = 0.015  # INITIAL: plan task 9 (the sparse read) measures it
-BOX_DARK_MAX = 80  # INITIAL: plan task 9 (the sparse read) measures it
 BOX_WALL_M = (
     0.005  # INITIAL: plan task 9 (the sparse read) measures it; the real boxes have 1-2 mm walls
 )
-BOX_DEPTH_MIN_CELLS = 3  # INITIAL: plan task 9 (the sparse read) measures it
-"""Valid depth cells a box component needs before its depth rim is checked."""
+BOX_PROMPT_M = 0.030  # INITIAL: the box read measures it
+"""The grid of the box prompts, on the rim plane and on the desk plane. A box, 78 mm wide, gets
+several on each."""
 PROMPT_GRID_M = 0.008  # INITIAL: plan task 9 (the cluster read) measures it
 """The xy grid of SAM prompts over the tray floor: a 1x1 brick, 7.8 mm wide, gets one at least."""
 MASK_SCORE_MIN = 0.8  # INITIAL: plan task 9 (the sparse read) measures it
@@ -43,9 +41,34 @@ footprint has no width, are no parts."""
 PART_MAX_FOOTPRINT_M = (0.0958, 0.0318)
 """The longest and the widest footprint side of a base-class part the layouts accept
 (``core.parts.by_name``: brick_1x12 and brick_4x4), pinned by tests/test_perception_rules.py."""
+FOOTPRINTS_M = tuple(
+    (0.008 * n - 0.0002, 0.008 * m - 0.0002)
+    for m, lengths in (
+        (1, (1, 2, 3, 4, 6, 8, 10, 12)),
+        (2, (2, 3, 4, 6, 8, 10)),
+        (4, (4, 6, 8, 10)),
+    )
+    for n in lengths
+)
+"""(length, width) of the bricks that LEGO makes, pinned by tests/test_perception_rules.py. The
+simulator's heaps also have 5 and 7 studs, which no real brick has."""
+MASK_GROWTH_M = 0.0005
+"""How much longer and wider than the brick its mask reads after ``without_shadow``: 23 bricks of 31.8 by
+15.8 mm in nine pictures of the rig read 3 mm less to 5 mm more."""
+FOOTPRINT_OFF_M = 0.008  # INITIAL: those bricks are 5 mm off at most, and a stud is 8 mm
+"""A mask further than this from every footprint is no brick."""
 MASK_FOOTPRINT_MARGIN_M = 0.010  # INITIAL: plan task 9 (the cluster read) measures it
 MASK_IOU_MAX = 0.5  # INITIAL: plan task 9 (the cluster read) measures it
 """Two masks overlapping by more than this IoU are one part."""
+MASK_FILL_MIN = 0.7  # INITIAL: 26 pictures of three bricks and five simulated heaps
+"""A part fills its own outline (``mask_fill``). The shadow along two sides of a brick, which the model
+takes for a part, is an L. On the real shelf ten such shadows were 0.43 to 0.57 full and 71 bricks
+0.88 or more. In the simulated heaps it drops 4 of 52 parts, each with another part across it: they
+come back when that part is gone. A shadow along one side alone is a plain stripe, and one much wider
+than 6 mm fills its outline: the rule keeps both. It reads no brightness, so a black part counts as
+any other."""
+TINT_MIN = 0.10  # INITIAL: on the rig's shelf a black part has 0.04, orange 0.13, red 0.34
+"""How far a part's shares of red, green and blue must be from the shelf's for ``without_shadow``."""
 WRIST_PROMPT_M = 0.006  # INITIAL: the wrist read measures it
 """A wrist look prompts the target's top at its prior centre and this far from it, along x and y:
 the prior is off by the overhead camera's error, and a narrow part is 8 mm wide."""
@@ -210,6 +233,28 @@ def min_area_rect(xy: np.ndarray) -> tuple[float, float, float, float, float]:
     return (mu * c - mv * s, mu * s + mv * c, yaw, max(e1, e2), min(e1, e2))
 
 
+def without_shadow(pixels: np.ndarray, rgb: np.ndarray) -> np.ndarray:
+    """The (N, 2) (row, col) ``pixels`` of a part's mask in the picture ``rgb`` without the shadow
+    that the mask took along. A shadow has the tint of the shelf around the mask, the part has its
+    own, and the edge between them is half way. A part with no tint of its own keeps its mask."""
+    (r0, c0), (r1, c1) = np.maximum(pixels.min(0) - 10, 0), pixels.max(0) + 11
+    around = np.ones(rgb.shape[:2], bool)[r0:r1, c0:c1]
+    around[tuple((pixels - [r0, c0]).T)] = False
+    if not around.any():
+        return pixels
+
+    def tint(light):
+        light = light.astype(np.float64) + 1.0
+        return light / light.sum(axis=-1, keepdims=True)
+
+    off = tint(rgb[tuple(pixels.T)]) - tint(np.median(rgb[r0:r1, c0:c1][around], axis=0))
+    far = np.linalg.norm(off, axis=1)
+    own = np.median(off[far >= np.percentile(far, 60)], axis=0)  # the most tinted part of the mask
+    if np.linalg.norm(own) < TINT_MIN:
+        return pixels
+    return pixels[off @ own > 0.5 * (own @ own)]
+
+
 def classify(size) -> str:
     """``narrow`` or ``wide`` from (length, width, height). The other two of ``PART_CLASSES``, a slope
     and a tall part, look the same in outline, and the wrist camera must tell them apart."""
@@ -258,65 +303,85 @@ def part_detection(pixels: np.ndarray, k, rot, pos, floor_z: float) -> dict:
     }
 
 
+def catalogue_size(size) -> list[float] | None:
+    """The (length, width, height) of the brick whose footprint is nearest to a detection's, or None
+    where none is near. The policy learned true sizes: the jaws close to the served one, and a wrist
+    look must agree with it (``WRIST_SIZE_TOL_M``)."""
+    near = [math.dist((size[0] - MASK_GROWTH_M, size[1] - MASK_GROWTH_M), f) for f in FOOTPRINTS_M]
+    best = min(range(len(near)), key=near.__getitem__)
+    return [*FOOTPRINTS_M[best], size[2]] if near[best] <= FOOTPRINT_OFF_M else None
+
+
 def is_part(size) -> bool:
     """Whether (length, width, height) can be the footprint of a base-class part."""
     longest, widest = (side + MASK_FOOTPRINT_MARGIN_M for side in PART_MAX_FOOTPRINT_M)
     return PART_MIN_SIDE_M - PART_MIN_MARGIN_M <= size[1] <= widest and size[0] <= longest
 
 
-def box_detections(
-    rgb_luma: np.ndarray,
-    k,
-    rot: np.ndarray,
-    pos: np.ndarray,
-    desk_z: float,
-    bands: Sequence[tuple[float, float, float, float]],
-    interior: tuple[float, float, float],
-    depth_world: np.ndarray | None = None,
-    wall_m: float = BOX_WALL_M,
-    step: int = 4,
-) -> list[list[float]]:
-    """(x, y, yaw) of each box: the dark outline in the (H, W) luma frame, against the desk.
+def in_region(xy: Sequence[float], region: Sequence[float]) -> bool:
+    """Whether the point ``xy`` lies in the xy ``region`` (x_min, x_max, y_min, y_max)."""
+    return region[0] <= xy[0] <= region[1] and region[2] <= xy[1] <= region[3]
 
-    The frame is block-averaged by ``step`` for speed. Dark blocks (at most ``BOX_DARK_MAX``)
-    form 4-connected components inside a side band (x_min, x_max, y_min, y_max): a block is in
-    the band when its projection onto the desk or onto the rim plane, z = ``desk_z`` +
-    ``interior[2]``, is (a box's far rim projects onto the desk past the band). ``_footprint``
-    fits the outer walls. It is a box when its outer size is the interior plus two ``wall_m``
-    walls within ``BOX_SIZE_TOL_M``. ``depth_world`` (the ``deproject`` output, optional) is only
-    a check: with at least ``BOX_DEPTH_MIN_CELLS`` valid cells in the component, the highest
-    must rise more than ``BOX_MIN_HEIGHT_M`` above the desk (the rim is a thin part of the
-    component, so the median would read the box floor). With no valid depth the box stands on
-    the outline alone. Looking only at the bands keeps a dark part in the tray from reading as
-    a box."""
-    h, w = (rgb_luma.shape[0] // step) * step, (rgb_luma.shape[1] // step) * step
-    blocks = rgb_luma[:h, :w].astype(np.float64).reshape(h // step, step, w // step, step)
-    dark = blocks.mean(axis=(1, 3)) <= BOX_DARK_MAX
-    v, u = np.mgrid[0 : h // step, 0 : w // step] * step + step / 2
-    desk = _plane_xy(u, v, k, rot, pos, desk_z)
+
+def grown_band(band: Sequence[float], interior, wall_m: float) -> tuple[float, ...]:
+    """The desk that the boxes with their centres in the side ``band`` (x_min, x_max, y_min, y_max)
+    cover: the band grown by half a box."""
+    hx, hy = interior[0] / 2 + wall_m, interior[1] / 2 + wall_m
+    return band[0] - hx, band[1] + hx, band[2] - hy, band[3] + hy
+
+
+def box_prompts(region: Sequence[float], desk_z: float, interior) -> np.ndarray:
+    """(m, 3) prompt points for the boxes in the ``grown_band`` ``region``: a grid over it on the rim
+    plane and on the desk plane."""
+    planes = (desk_z + interior[2], desk_z)
+    return np.concatenate([floor_prompts(region, z, BOX_PROMPT_M) for z in planes])
+
+
+def row_ends(mask: np.ndarray) -> np.ndarray:
+    """The (n, 2) (row, col) first and last pixel of each row of the (H, W) bool ``mask``. They have
+    the mask's hull, which is all that ``_footprint`` reads, and are 100 times fewer."""
+    rows = np.flatnonzero(mask.any(axis=1))
+    first = mask[rows].argmax(axis=1)
+    last = mask.shape[1] - 1 - mask[rows, ::-1].argmax(axis=1)
+    return np.stack([np.tile(rows, 2), np.concatenate([first, last])], axis=-1)
+
+
+def mask_fill(mask: np.ndarray) -> float:
+    """The share of its convex outline that the (H, W) bool ``mask`` covers: near 1 for any part that
+    nothing covers, for all of them are convex."""
+    ends = row_ends(mask)
+    hull = _hull(np.concatenate([ends + corner for corner in ([0, 0], [1, 0], [0, 1], [1, 1])]))
+    r, c = hull.T
+    return 2 * np.count_nonzero(mask) / abs(np.dot(r, np.roll(c, -1)) - np.dot(c, np.roll(r, -1)))
+
+
+def box_from_mask(
+    pixels: np.ndarray, k, rot, pos, desk_z: float, interior, wall_m: float
+) -> tuple[float, list[float]] | None:
+    """(misfit, [x, y, yaw]) of the desk box whose mask is the (n, 2) (row, col) ``pixels``, or None
+    when the mask is no whole box: both outer sides, the interior plus two walls, must fit within
+    ``BOX_SIZE_TOL_M``. So two boxes in one mask, or a box that something hides, are no box. The
+    misfit is what the worse side is off, m."""
+    if not len(pixels):
+        return None
+    u, v = pixels[:, 1] + 0.5, pixels[:, 0] + 0.5
     rim = _plane_xy(u, v, k, rot, pos, desk_z + interior[2])
+    cx, cy, yaw, length, width = _footprint(rim, _plane_xy(u, v, k, rot, pos, desk_z), pos[:2])
     want = sorted((interior[0] + 2 * wall_m, interior[1] + 2 * wall_m), reverse=True)
-    everywhere = (-np.inf, np.inf, -np.inf, np.inf)
-    out = []
-    for x0, x1, y0, y1 in bands:
-        inside = [
-            (xy[..., 0] >= x0) & (xy[..., 0] <= x1) & (xy[..., 1] >= y0) & (xy[..., 1] <= y1)
-            for xy in (desk, rim)
-        ]
-        flag = np.where(dark & (inside[0] | inside[1]), 1.0, np.nan)
-        grid = np.concatenate([desk, flag[..., None]], axis=-1)
-        for cells in blobs_above(grid, 0.0, everywhere, 0.5, min_cells=MIN_BOX_BLOCKS):
-            r, c = cells[:, 0], cells[:, 1]
-            cx, cy, yaw, length, width = _footprint(rim[r, c], desk[r, c], pos[:2])
-            if max(abs(length - want[0]), abs(width - want[1])) > BOX_SIZE_TOL_M:
-                continue
-            if depth_world is not None:
-                z = depth_world[(r * step + step // 2), (c * step + step // 2), 2]
-                z = z[np.isfinite(z)]
-                if len(z) >= BOX_DEPTH_MIN_CELLS and z.max() - desk_z <= BOX_MIN_HEIGHT_M:
-                    continue
-            out.append([cx, cy, yaw])
-    return out
+    misfit = max(abs(length - want[0]), abs(width - want[1]))
+    return None if misfit > BOX_SIZE_TOL_M else (misfit, [cx, cy, yaw])
+
+
+def distinct_boxes(found: Sequence, apart_m: float) -> list[list[float]]:
+    """The poses of the distinct boxes among the ``box_from_mask`` results ``found``, a None skipped.
+    A pose nearer than ``apart_m`` to a kept one is the same box, for two boxes cannot stand in one
+    another. The mask of the best size stands for its box: the model is as sure of a mask that took
+    a bit of the shadow, which moves the box by 6 mm."""
+    kept: list[list[float]] = []
+    for _, pose in sorted(f for f in found if f is not None):
+        if all(math.dist(pose[:2], b[:2]) >= apart_m for b in kept):
+            kept.append(pose)
+    return kept
 
 
 def wrist_prompts(prior, size) -> np.ndarray:
