@@ -17,7 +17,7 @@ from maker_arm_lab.core.layout import sample_run_draw
 from maker_arm_lab.mj.context_names import CONTEXT_BOX_NAMES, CONTEXT_DIMS, CONTEXT_TARGET_NAMES
 from maker_arm_lab.mj.env import MjLegoSortEnv
 from maker_arm_lab.mj.recorder import ShardRecorder
-from maker_arm_lab.mj.stress import Stress
+from maker_arm_lab.mj.stress import Stress, draw_look
 
 PARTS = [
     parts.make_part("brick", 2, 4),
@@ -493,6 +493,72 @@ def test_a_sparse_reset_leaves_ten_upright_parts_apart_in_the_tray(deep):
     for a, b in itertools.combinations(xy, 2):
         assert float((a - b).norm()) >= 0.035 - 0.003
     env.close()
+
+
+def _sparse(**knobs):
+    ten = [parts.make_part("brick", 2, 4)] * 8 + [parts.make_part("slope", 1, 2)] * 2
+    env = MjLegoSortEnv(
+        1,
+        _draw(),
+        num_bricks=10,
+        parts=ten,
+        cameras=False,
+        tray=True,
+        stress=Stress(sparse_gap=0.035, **knobs),
+    )
+    env.reset(seed=4)
+    up = [env.scene[f"brick_{b}"].data.root_quat_w[0].tolist() for b in range(10)]
+    up = np.array([1.0 - 2.0 * (x * x + y * y) for _, x, y, _ in up])
+    return env, up, env.models[0].geom_rgba.copy()
+
+
+def test_sparse_bricks_lie_on_their_top_or_their_side_when_asked():
+    env, up, _ = _sparse(sparse_turned=1.0)
+    lies = np.round(up).astype(int)
+    assert np.abs(up - lies).max() < 0.02  # each lies flat on one of its faces
+    assert set(lies[:8]) == {-1, 0} and set(lies[8:]) == {1}  # a slope never turns
+    half = {-1: 0.0096 / 2, 0: 0.0158 / 2}
+    for b in range(8):
+        z = float(env.scene[f"brick_{b}"].data.root_pos_w[0, 2])
+        assert z == pytest.approx(half[lies[b]], abs=0.001)
+    env.close()
+
+
+def test_the_looks_draw_any_colour_and_a_shaded_hollow_over_the_same_scene():
+    (plain, _, four), (env, _, wide) = _sparse(), _sparse(part_looks=True)
+    assert np.array_equal(plain.datas[0].qpos, env.datas[0].qpos)
+    names = [env.models[0].geom(g).name for g in range(env.models[0].ngeom)]
+    assert not any("_under_" in plain.models[0].geom(g).name for g in range(len(four)))
+    under = [n for n in names if n.startswith("brick_0_under_")]
+    assert len(under) == 1 + 2 * 3 and not any(n.startswith("brick_9_under_") for n in names)
+    shades = []
+    for b in range(8):
+        body, hollow = (wide[names.index(f"brick_{b}_{n}")] for n in ("geom", "under_hollow"))
+        shade = hollow[:3] / body[:3]
+        np.testing.assert_allclose(shade, shade[0], rtol=1e-5)
+        np.testing.assert_allclose(wide[names.index(f"brick_{b}_under_1_tube")], body)
+        np.testing.assert_allclose(wide[names.index(f"brick_{b}_under_1_hole")], hollow)
+        shades.append(float(shade[0]))
+    assert 0.3 <= min(shades) < max(shades) <= 0.8  # a draw for each part
+    bodies = np.array([wide[names.index(f"brick_{b}_geom")] for b in range(10)])
+    known = np.array(list(layout.BRICK_RGBA.values()))
+    assert np.abs(bodies[:, None] - known[None]).max(-1).min() > 0.0
+    for g, name in enumerate(names):
+        if "_under_" in name:
+            assert env.models[0].geom_contype[g] == env.models[0].geom_conaffinity[g] == 0
+    np.testing.assert_array_equal(plain.models[0].body_mass, env.models[0].body_mass)
+    plain.close()
+    env.close()
+
+
+def test_the_looks_have_white_and_clear_parts():
+    rng = random.Random(0)
+    looks = np.array([draw_look(rng) for _ in range(2000)])
+    assert looks.min() >= 0.0 and looks.max() <= 1.0
+    clear = looks[:, 3] < 1.0
+    white = ~clear & (np.ptp(looks[:, :3], axis=1) <= 0.12 * looks[:, :3].max(1) + 1e-9)
+    assert clear.mean() == pytest.approx(0.15, abs=0.03)
+    assert white.mean() == pytest.approx(0.20, abs=0.04)
 
 
 def test_a_desk_drop_lifts_the_arm_over_the_same_heap():

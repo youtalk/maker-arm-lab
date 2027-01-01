@@ -466,6 +466,8 @@ STRESS_KNOBS = (
     "camera_spread",
     "desk_drop",
     "desk_row",
+    "part_looks",
+    "sparse_turned",
 )
 """``maker_arm_lab.mj.stress.STRESS_KNOBS`` (MS7j, MS7k, the rig view and the desk), copied and
 pinned by the test. The knobs reach the MuJoCo heap client through --client_flags and are
