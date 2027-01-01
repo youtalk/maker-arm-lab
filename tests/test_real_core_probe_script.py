@@ -28,6 +28,14 @@ INTERRUPTS = """           CPU0       CPU4       CPU5
 IPI1:        10         {call4}          {call5}       Function call interrupts
 ERR:          0
 """
+SCHEDSTAT = """version 15
+timestamp 4295000000
+cpu50 0 0 0 0 0 0 1 2 3
+cpu0 0 0 0 0 0 0 900 800 7
+domain0 0000ffff 0 0 0
+cpu5 0 0 0 0 0 0 {run_ns} {wait_ns} {slices}
+domain0 0000ffff 0 0 0
+"""
 
 
 def put(path, text):
@@ -64,6 +72,10 @@ def counts(proc, timer=1000, net_rx=50, call4=20, call5=7):
     put(proc / "interrupts", INTERRUPTS.format(timer=timer, call4=call4, call5=call5))
 
 
+def core_time(proc, run_ns=0, wait_ns=0, slices=0):
+    put(proc / "schedstat", SCHEDSTAT.format(run_ns=run_ns, wait_ns=wait_ns, slices=slices))
+
+
 def clock(sys_root, khz=1242000, changes=100):
     """The cpufreq policy of core 5 in a made-up /sys."""
     policy = sys_root / "devices" / "system" / "cpu" / "cpu5" / "cpufreq"
@@ -93,6 +105,7 @@ def machine(tmp_path):
     thread(proc, 34, 34, "user/5", parent=1, core=5)
     thread(proc, 35, 35, "sugov:4", parent=2, core=4)
     counts(proc)
+    core_time(proc)
     clock(tmp_path / "sys")
     return proc
 
@@ -148,6 +161,15 @@ def test_an_interrupt_that_rose_on_the_core_is_kept_with_its_rise_on_every_core(
         {"call": [0, 2, 40], "usb": [0, 0, 1], "new": [0, 0, 2]},
     )
     assert probe.risen_on(before, before, 2) == ({}, {})
+
+
+def test_the_cores_own_line_is_read_from_the_scheduler_statistics():
+    text = SCHEDSTAT.format(run_ns=123, wait_ns=45, slices=6)
+    assert probe.core_sched(text, 5) == {"core_run_ns": 123, "core_wait_ns": 45, "core_slices": 6}
+    assert probe.core_sched(text, 0) == {"core_run_ns": 900, "core_wait_ns": 800, "core_slices": 7}
+    assert probe.core_sched(text, 1) == {} and probe.core_sched(None, 5) == {}
+    assert probe.core_sched("cpu5 0 0 0\n", 5) == {}
+    assert probe.core_sched("cpu5 0 0 0 0 0 0 1 x 3\n", 5) == {}
 
 
 def test_the_cores_clock_is_read_from_its_policy_and_may_be_missing(tmp_path):
@@ -283,12 +305,13 @@ def test_the_sampler_writes_what_rose_and_ends_with_the_thread(machine, sampler)
         "cpu": 5,
     }
     assert 5 not in header["sampler_cpus"] and header["watch"] == [200]
-    assert header["cpus"] == [0, 4, 5] and header["version"] == 2
+    assert header["cpus"] == [0, 4, 5] and header["version"] == 3
     assert header["clock"] == {"driver": "tegra194", "governor": "schedutil", "cpus": "4 5"}
     quiet = len(rows)
     thread(machine, 100, 101, "arm loop (rt)", 0, 3_000_000, 1, core=5, rt_priority=80, policy=1)
     thread(machine, 200, 201, "worker", run_ns=2_000_000, slices=7, core=5)
     counts(machine, timer=1000, net_rx=90, call4=22, call5=47)
+    core_time(machine, run_ns=2_500_000, wait_ns=3_100_000, slices=9)
     clock(machine.parent / "sys", khz=2592000, changes=103)
     _, rows = _rows(out, quiet + 3)
     shutil.rmtree(machine / "100" / "task" / "101")
@@ -309,9 +332,17 @@ def test_the_sampler_writes_what_rose_and_ends_with_the_thread(machine, sampler)
     assert [r["irq_cores"] for r in rows if r["irq_cores"]] == [{call: [0, 2, 40]}]
     assert rows[0]["trans"] == 100 and rows[-1]["trans"] == 103 and rows[-1]["khz"] == 2592000
     assert rows[-1]["wait_ns"] == 3_000_000
+    assert rows[0]["core_run_ns"] == 0 and rows[-1]["core_run_ns"] == 2_500_000
+    assert rows[-1]["core_wait_ns"] == 3_100_000 and rows[-1]["core_slices"] == 9
     assert all(r["cost_ms"] >= 0 and r["late_ms"] >= 0 and r["k"] == "s" for r in rows)
     code, lines, shown = _run("report", "--samples", str(out), "--top", "1")
     assert code == 0 and _token(lines[0])["readings"] == {"waited": 1}
+    assert _token(lines[0])["beside_ms"] == 2.5 and "over the record, on CPU5:" in shown.stdout
+    given = "beside it, the core gave others 2.5 ms in 8 turns, at most 2.500 ms in a sample (at "
+    assert given in shown.stdout
+    assert f"    {call}: 40 (" in shown.stdout
+    assert "at most 40 in a sample; other cores then 1 at the median, 2 on CPU4" in shown.stdout
+    assert "    worker [200/201] 2 ms in 7 turns" in shown.stdout
     assert "NET_RX 40 (usual 0)" in shown.stdout
     assert f"{call} 40 (usual 0; other cores 1 at the median, 2 on CPU4)" in shown.stdout
     assert "worker [200/201] 2 ms in 7 turns" in shown.stdout
@@ -358,12 +389,16 @@ T0 = 1_800_000_000.0
 CLOCK = {"driver": "tegra194", "governor": "schedutil", "cpus": "4 5"}
 
 
-def record(path, n=50, changes=None, run_ns=3_000_000, wait_ns=50_000, first_version=False):
+def record(
+    path, n=50, changes=None, run_ns=3_000_000, wait_ns=50_000, first_version=False, core=False
+):
     """A record of ``n`` samples 0.1 s apart. Each sample the thread runs 3 ms and waits
     0.05 ms more, and its clock changes once; ``changes`` adds to single samples. With
     ``first_version`` the record is as the first sampler wrote it: no rise on the other
-    cores, no clock, and no count of turns."""
+    cores, no clock, and no count of turns. With ``core`` it holds the core's own counts, as
+    the third sampler writes them: each sample the core gives others 0.1 ms in 2 turns."""
     changes = changes or {}
+    beside_ns = beside_turns = 0
     lines = [{"k": "header", "version": 1, "pid": 100, "tid": 101, "name": "arm loop (rt)"}]
     lines[0].update(policy="FIFO", rt_priority=80, cpu=5, period_s=0.1, watch=[200], t=T0)
     if not first_version:
@@ -381,6 +416,11 @@ def record(path, n=50, changes=None, run_ns=3_000_000, wait_ns=50_000, first_ver
         row = {"k": "s", "t": T0 + 0.1 * k, "late_ms": 0.1, "cost_ms": 0.8, **total, "core": 5}
         row.update(invol=0, softirq={"TIMER": 25, **more.get("softirq", {})})
         row.update(irq={"17 arch_timer": 25, **more.get("irq", {})}, others=more.get("others", []))
+        beside_ns += 100_000 + more.get("beside_ns", 0)
+        beside_turns += 2 + more.get("beside_turns", 0)
+        if core:
+            row.update(core_run_ns=total["run_ns"] + beside_ns, core_wait_ns=0)
+            row["core_slices"] = total["slices"] + beside_turns
         if first_version:
             row["others"] = [x[:4] for x in row["others"]]
         else:
@@ -400,6 +440,8 @@ CHANGES = {
         "others": [[200, 201, "worker", 40.0, 150], [35, 35, "sugov:4", None, None]],
         "trans": 6,
         "khz": 1242000,
+        "beside_ns": 41_000_000,
+        "beside_turns": 152,
     },
     30: {"run_ns": 4_000_000, "majflt": 1},
 }
@@ -444,6 +486,86 @@ def test_an_event_is_read_from_the_samples_around_it(tmp_path):
     assert probe.read_event(usual, T0 + 1.97, 0.15, 3.5, header)["reading"] == ["no trace"]
     assert probe.read_event(usual, T0 + 100.0, 0.15, 0.5, header) is None
     assert probe.read_event(usual, T0 - 1.0, 0.15, 0.5, header) is None
+
+
+def test_the_whole_record_says_what_reached_the_core(tmp_path):
+    path = record(tmp_path / "core.jsonl", changes=CHANGES, core=True)
+    header, rows = probe.load_samples(path)
+    every = probe.intervals(rows)
+    all_of_it = probe.whole(every, header)
+    assert all_of_it["seconds"] == pytest.approx(4.9)
+    assert all_of_it["run_ms"] == pytest.approx(151.0)
+    assert all_of_it["wait_ms"] == pytest.approx(5.45)
+    assert all_of_it["beside"] == {
+        "ms": pytest.approx(45.9),
+        "turns": 250,
+        "most_ms": pytest.approx(41.1),
+        "at": pytest.approx(T0 + 2.0),
+    }
+    assert all_of_it["irq"] == [
+        {
+            "name": "17 arch_timer",
+            "count": 1225,
+            "most": 25,
+            "elsewhere": {"median": 1225.0, "most": 1225, "cpu": 4},
+        },
+        {
+            "name": "IPI1 call",
+            "count": 300,
+            "most": 300,
+            "elsewhere": {"median": 1.0, "most": 2, "cpu": 0},
+        },
+    ]
+    assert all_of_it["softirq"] == [
+        {"name": "TIMER", "count": 1225, "most": 25},
+        {"name": "NET_RX", "count": 400, "most": 400},
+    ]
+    assert all_of_it["others"] == [
+        {"pid": 200, "tid": 201, "name": "worker", "ms": 40.0, "turns": 150},
+        {"pid": 35, "tid": 35, "name": "sugov:4", "ms": None, "turns": None},
+    ]
+    assert all_of_it["clock"] == {"changes": 55, "khz": [1242000, 2592000, 2592000]}
+    event = probe.read_event(probe.Usual(every), T0 + 1.97, 0.15, 0.5, header)
+    assert event["beside"] == {
+        "ms": pytest.approx(41.4),
+        "usual_ms": pytest.approx(0.4),
+        "turns": 160,
+    }
+    code, lines, shown = _run("report", "--samples", str(path), "--at", str(T0 + 1.97))
+    assert code == 0 and _token(lines[0])["beside_most_ms"] == pytest.approx(41.1)
+    for line in (
+        "over the record, on CPU5:",
+        "  the thread ran 151.0 ms (3.08 % of the time) and waited 5.450 ms",
+        (
+            "  beside it, the core gave others 45.9 ms in 250 turns, "
+            "at most 41.100 ms in a sample (at "
+        ),
+        (
+            "    IPI1 call: 300 (61.2 a second), at most 300 in a sample; "
+            "other cores then 1 at the median, 2 on CPU0"
+        ),
+        "  of that, the threads named below had 40.0 ms",
+        "    TIMER: 1225 (250.0 a second), at most 25 in a sample",
+        "    worker [200/201] 40 ms in 150 turns",
+        "    sugov:4 [35/35] first seen there",
+        "  its clock: 55 changes (11.2 a second), 1242 to 2592 MHz, 2592 at the median",
+        "  beside it, CPU5 gave others 41.400 ms (usual 0.400) in 160 turns",
+    ):
+        assert line in shown.stdout, line
+
+
+def test_a_record_without_the_cores_own_counts_says_so_and_sums_the_many_others(tmp_path):
+    many = {10: {"others": [[200, 300 + k, f"t{k}", 1.0 + k, 1] for k in range(15)]}}
+    header, rows = probe.load_samples(record(tmp_path / "core.jsonl", changes=many))
+    all_of_it = probe.whole(probe.intervals(rows), header)
+    assert all_of_it["beside"] is None and len(all_of_it["others"]) == 15
+    code, lines, shown = _run("report", "--samples", str(tmp_path / "core.jsonl"))
+    assert code == 0 and "beside_ms" not in _token(lines[0])
+    assert "the core's own task time is not in this record" in shown.stdout
+    assert "of that, the threads named below" not in shown.stdout
+    assert "    t14 [200/314] 15 ms in 1 turns" in shown.stdout
+    assert "    t2 [200/302]" not in shown.stdout
+    assert "    and 3 more, 6 ms together" in shown.stdout
 
 
 def test_a_record_of_the_first_sampler_is_still_read(tmp_path):
