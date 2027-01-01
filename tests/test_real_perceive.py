@@ -526,7 +526,8 @@ def test_a_part_under_the_arm_stays_and_one_missing_in_plain_view_is_gone(run4):
     assert _places(under) == [BLUE] and under.covered
     assert _places(look(RELEASE, [])) == [BLUE]
     gone = look(START, [])
-    assert _places(gone) == [] and not gone.covered
+    assert _places(gone) == [] and gone.covered  # one more look makes sure
+    assert not look(START, []).covered
 
 
 # The looks after the last release of run 8, 2026-12-31: over the box, on the way back, over the shelf.
@@ -582,6 +583,16 @@ def test_a_part_that_the_hand_pushed_away_may_lie_at_any_hidden_place(run4):
     env.marker_points, perceiver.took, perceiver.put = torch.tensor([[*BLUE, 0.005]]), True, True
     state = look(OVER_BOX, [])  # red lay in plain view of this pose and is not there any more
     assert not state.detections and state.covered
+
+
+def test_a_part_that_one_picture_misses_gets_one_more_look(run4):
+    """With the arm out of the way no place is hidden, and the picture's answer alone ends a run."""
+    perceiver, _, look = run4
+    assert perceiver.put is False
+    look(START, [BLUE])
+    assert look(START, []).covered and not look(START, []).covered
+    look(START, [BLUE])
+    assert look(START, []).covered and _places(look(START, [BLUE])) == [BLUE]
 
 
 def test_a_look_that_is_put_off_reads_no_picture(run4, worker_calls):
