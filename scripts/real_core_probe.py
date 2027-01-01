@@ -15,16 +15,22 @@ periods.
 
 ``sample`` takes the daemon's ``--pid`` and finds its real-time thread (the one with the highest
 real-time priority; ``--tid`` names another) and that thread's core (``--cpu`` names another). It
-only reads ``/proc``: the thread's ``stat``, ``schedstat`` and ``status``, and ``softirqs`` and
-``interrupts``. With ``--watch PID`` it also reads the ``stat`` of each thread of that process
-(the policy server, the perception worker, the client) and notes the ones whose last core is the
-daemon's, with the time they ran; the core's own kernel threads (``ksoftirqd/5``,
-``kworker/5:1H``, ``migration/5``) are noted the same way. It takes itself off the daemon's core
-as soon as it knows that core (start it under ``taskset`` to keep its start-up off it too), sends
-no signal, changes no setting, and ends by itself: when the thread is gone, after ``--seconds``,
-or on SIGINT or SIGTERM. ``--out`` is one file of JSON lines, a header and one line a sample, and
-is never overwritten. Every sample carries what it cost (``cost_ms``) and how late the sampler
-itself woke (``late_ms``).
+only reads ``/proc`` and ``/sys``: the thread's ``stat``, ``schedstat`` and ``status``, and
+``softirqs`` and ``interrupts``. An interrupt that rose on the core is noted with its rise on
+every core: a call that a driver makes on all cores shows on all of them, a wake-up of one thread
+on one. With ``--watch PID`` it also reads the ``stat`` of each thread of that process (the
+policy server, the perception worker, the client) and notes the ones whose last core is the
+daemon's, with the time they ran and how often they got the core; the core's own kernel threads
+(``ksoftirqd/5``, ``kworker/5:1H``, ``migration/5``) and the clock governor's (``sugov:4``) are
+noted the same way. Of the core's clock it notes the frequency and the count of its changes
+(``scaling_cur_freq`` and ``stats/total_trans`` of its cpufreq policy; never ``cpuinfo_cur_freq``,
+which asks the core itself). The files of threads stay open and are read again from their
+start, one call a reading. It takes itself off the daemon's core as soon as it knows that core
+(start it under ``taskset`` to keep its start-up off it too), sends no signal, changes no
+setting, and ends by itself: when the thread is gone, after ``--seconds``, or on SIGINT or
+SIGTERM. ``--out`` is one file of JSON lines, a header and one line a sample, and is never
+overwritten. Every sample carries what it cost (``cost_ms``) and how late the sampler itself
+woke (``late_ms``).
 
 ``report`` takes the events from ``--at`` (epoch seconds, ``HH:MM:SS.fff`` of the record's day in
 local time, or an ISO date and time) and from ``--telemetry``, the daemon's own file, where an
@@ -63,7 +69,10 @@ import time
 import traceback
 from pathlib import Path
 
-REAL_TIME = {1: "FIFO", 2: "RR"}
+POLICIES = {0: "OTHER", 1: "FIFO", 2: "RR", 3: "BATCH", 5: "IDLE", 6: "DEADLINE"}
+REAL_TIME = (1, 2)
+KEPT_OPEN = 800
+"""Files of threads kept open at most; past it a file is opened for each reading."""
 KTHREADD = 2
 """The parent of every kernel thread."""
 RESCAN_S = 5.0
@@ -106,16 +115,62 @@ def parse_stat(text: str | None) -> dict | None:
     }
 
 
-def counters(task: Path) -> dict | None:
+class Files:
+    """The small files of threads, read many times over. With ``keep_open`` a file stays open
+    and is read again from its start, one call a reading in place of three: procfs writes a
+    file's text anew at each such reading. A file whose thread is gone reads as None and is
+    closed. A tree of regular files (a test's) must not be kept open: a file replaced there
+    would go on reading as its old text."""
+
+    def __init__(self, keep_open: bool):
+        self.keep_open, self.fds = keep_open, {}
+
+    def read(self, path) -> str | None:
+        if not self.keep_open:
+            return read(path)
+        key = str(path)
+        fd = self.fds.get(key)
+        kept = fd is not None
+        try:
+            if not kept:
+                fd = os.open(key, os.O_RDONLY)
+                if len(self.fds) < KEPT_OPEN:
+                    self.fds[key] = fd
+                    kept = True
+            try:
+                return os.pread(fd, 4096, 0).decode(errors="replace") or None
+            finally:
+                if not kept:
+                    os.close(fd)
+        except OSError:
+            self.forget(path)
+            return None
+
+    def forget(self, path) -> None:
+        fd = self.fds.pop(str(path), None)
+        if fd is not None:
+            os.close(fd)
+
+
+def last_core(text: str | None) -> int | None:
+    """The core a thread last ran on, from its ``stat`` line: all that a look at the many
+    threads of the watched processes needs of most of them."""
+    try:
+        return int(text[text.rindex(")") + 2 :].split(None, 37)[36])
+    except (AttributeError, ValueError, IndexError):
+        return None
+
+
+def counters(task: Path, files: Files) -> dict | None:
     """One thread's counters, or None once the thread is gone. ``run_ns`` is its time on a core,
     ``wait_ns`` its time ready and waiting for one, ``slices`` how often it got one."""
-    stat, sched = parse_stat(read(task / "stat")), read(task / "schedstat")
+    stat, sched = parse_stat(files.read(task / "stat")), files.read(task / "schedstat")
     if stat is None or sched is None:
         return None
     run_ns, wait_ns, slices = (int(x) for x in sched.split()[:3])
     out = {"run_ns": run_ns, "wait_ns": wait_ns, "slices": slices, "core": stat["core"]}
     out.update(minflt=stat["minflt"], majflt=stat["majflt"])
-    for line in (read(task / "status") or "").splitlines():
+    for line in (files.read(task / "status") or "").splitlines():
         if line.startswith("voluntary_ctxt_switches:"):
             out["vol"] = int(line.split()[1])
         elif line.startswith("nonvoluntary_ctxt_switches:"):
@@ -124,9 +179,10 @@ def counters(task: Path) -> dict | None:
 
 
 def tasks(proc: Path, pid: int) -> list[Path]:
+    home = proc / str(pid) / "task"
     try:
-        return sorted((proc / str(pid) / "task").iterdir())
-    except OSError:
+        return [home / name for name in sorted(os.listdir(home), key=int)]
+    except (OSError, ValueError):
         return []
 
 
@@ -144,18 +200,15 @@ def rt_thread(proc: Path, pid: int) -> int:
     return best[1]
 
 
-def core_column(text: str | None, cpu: int) -> dict:
-    """One core's counts in ``/proc/interrupts`` or ``/proc/softirqs``, by the row's name (its
-    label and, for an interrupt, what it is). The header names the cores of the columns. Rows
-    with fewer counts than cores (ERR, MIS) are left out."""
+def core_table(text: str | None) -> tuple[list[int], dict]:
+    """``/proc/interrupts`` or ``/proc/softirqs``: the cores of the columns, as the header names
+    them, and each row's counts on those cores by the row's name (its label and, for an
+    interrupt, what it is). Rows with fewer counts than cores (ERR, MIS) are left out."""
     lines = (text or "").splitlines()
     if not lines:
         raise ValueError("no interrupt counts to read")
     header = lines[0].split()
-    if f"CPU{cpu}" not in header:
-        raise ValueError(f"no column of CPU{cpu}: the core is not online")
-    column = header.index(f"CPU{cpu}")
-    out = {}
+    rows = {}
     for line in lines[1:]:
         label, colon, rest = line.partition(":")
         fields = rest.split()
@@ -163,18 +216,72 @@ def core_column(text: str | None, cpu: int) -> dict:
             continue
         if not all(x.isdigit() for x in fields[: len(header)]):
             continue
-        out[" ".join([label.strip(), *fields[len(header) :]])] = int(fields[column])
-    return out
+        counts = [int(x) for x in fields[: len(header)]]
+        rows[" ".join([label.strip(), *fields[len(header) :]])] = counts
+    return [int(x[3:]) for x in header], rows
+
+
+def column_of(cores: list[int], cpu: int) -> int:
+    if cpu not in cores:
+        raise ValueError(f"no column of CPU{cpu}: the core is not online")
+    return cores.index(cpu)
+
+
+def core_column(text: str | None, cpu: int) -> dict:
+    """One core's counts of such a file, by the row's name."""
+    cores, rows = core_table(text)
+    column = column_of(cores, cpu)
+    return {name: counts[column] for name, counts in rows.items()}
 
 
 def risen(before: dict, after: dict) -> dict:
     return {k: n - before.get(k, 0) for k, n in after.items() if n != before.get(k, 0)}
 
 
+def risen_on(before: dict, after: dict, column: int) -> tuple[dict, dict]:
+    """The rows of an interrupt table that rose on one column since ``before``: their rise
+    there, and their rise on every column."""
+    here, everywhere = {}, {}
+    for name, counts in after.items():
+        was = before.get(name) or [0] * len(counts)
+        if len(was) == len(counts) and counts[column] != was[column]:
+            here[name] = counts[column] - was[column]
+            everywhere[name] = [n - w for n, w in zip(counts, was, strict=True)]
+    return here, everywhere
+
+
+def clock_of(sys_root: Path, cpu: int) -> tuple[Path | None, dict | None]:
+    """The cpufreq policy of a core: its folder, and its driver, its governor and the cores
+    that share its clock. (None, None) where the core has none."""
+    policy = sys_root / "devices" / "system" / "cpu" / f"cpu{cpu}" / "cpufreq"
+    driver = read(policy / "scaling_driver")
+    if driver is None:
+        return None, None
+    facts = {"driver": driver.strip()}
+    facts["governor"] = (read(policy / "scaling_governor") or "").strip()
+    facts["cpus"] = (read(policy / "related_cpus") or "").strip()
+    return policy, facts
+
+
+def clock_now(policy: Path | None) -> dict:
+    """The clock's frequency and the count of its changes so far, where the policy shows them."""
+    out = {}
+    if policy is not None:
+        for key, name in (("khz", "scaling_cur_freq"), ("trans", "stats/total_trans")):
+            text = (read(policy / name) or "").strip()
+            if text.isdigit():
+                out[key] = int(text)
+    return out
+
+
 def of_core(name: str, cpu: int) -> bool:
     """True for a kernel thread that is one core's by its name: ``ksoftirqd/5``,
-    ``kworker/5:1H-kblockd``. ``kworker/u28:3`` and ``irq/5-name`` are no core's."""
+    ``kworker/5:1H-kblockd``. ``kworker/u28:3`` and ``irq/5-name`` are no core's. True also for
+    the clock governor's threads (``sugov:4``): they run in a class above the real-time ones,
+    on the cores of their clock, and a look keeps only the threads whose last core is ours."""
     _, slash, tail = name.rpartition("/")
+    if name.startswith("sugov:"):
+        return True
     return bool(slash) and (tail == str(cpu) or tail.startswith(f"{cpu}:"))
 
 
@@ -191,12 +298,14 @@ def core_kthreads(proc: Path, cpu: int) -> list[int]:
 class Others:
     """The threads beside the probed one that run on its core: those of the watched processes
     and the core's kernel threads. A look lists each that ran there since the look before, as
-    [pid, tid, name, ms]; the time is None at the first sight of a thread on the core."""
+    [pid, tid, name, ms, turns]: the time it ran and how often it got the core. Both are None
+    at the first sight of a thread on the core."""
 
-    def __init__(self, proc: Path, watch: list[int], cpu: int, skip: int):
-        self.proc, self.watch, self.cpu, self.skip = proc, watch, cpu, skip
+    def __init__(self, proc: Path, watch: list[int], cpu: int, skip: int, files: Files):
+        self.proc, self.watch, self.cpu, self.skip, self.files = proc, watch, cpu, skip, files
         self.kthreads: list[int] = []
         self.ran: dict = {}
+        self.seen: dict = {}
 
     def rescan(self) -> None:
         self.kthreads = core_kthreads(self.proc, self.cpu)
@@ -204,25 +313,36 @@ class Others:
     def look(self) -> list:
         rows: list = []
         for pid in self.watch:
-            for task in tasks(self.proc, pid):
-                self._one(rows, pid, int(task.name), task)
+            home = f"{self.proc}/{pid}/task"
+            try:
+                now = os.listdir(home)
+            except OSError:
+                now = []
+            for name in self.seen.get(pid, set()).difference(now):
+                self.files.forget(f"{home}/{name}/stat")  # the thread has ended
+                self.files.forget(f"{home}/{name}/schedstat")
+            self.seen[pid] = set(now)
+            for name in sorted(now, key=int):
+                self._one(rows, pid, int(name), f"{home}/{name}")
         for pid in self.kthreads:
-            self._one(rows, pid, pid, self.proc / str(pid))
+            self._one(rows, pid, pid, f"{self.proc}/{pid}")
         return rows
 
-    def _one(self, rows: list, pid: int, tid: int, where: Path) -> None:
-        stat = parse_stat(read(where / "stat")) if tid != self.skip else None
-        sched = read(where / "schedstat") if stat and stat["core"] == self.cpu else None
+    def _one(self, rows: list, pid: int, tid: int, where: str) -> None:
+        # Paths are plain strings here: this runs for every thread of every watched process.
+        stat = self.files.read(where + "/stat") if tid != self.skip else None
+        sched = self.files.read(where + "/schedstat") if last_core(stat) == self.cpu else None
         if sched is None:
             self.ran.pop(tid, None)  # elsewhere, or gone: its time there is not this core's
             return
-        run_ns = int(sched.split()[0])
+        run_ns, _, turns = (int(x) for x in sched.split()[:3])
         before = self.ran.get(tid)
-        self.ran[tid] = run_ns
+        self.ran[tid] = (run_ns, turns)
         if before is None:
-            rows.append([pid, tid, stat["name"], None])
-        elif run_ns > before:
-            rows.append([pid, tid, stat["name"], round((run_ns - before) * 1e-6, 3)])
+            rows.append([pid, tid, parse_stat(stat)["name"], None, None])
+        elif run_ns > before[0]:
+            ms = round((run_ns - before[0]) * 1e-6, 3)
+            rows.append([pid, tid, parse_stat(stat)["name"], ms, turns - before[1]])
 
 
 def leave_core(cpu: int) -> list[int]:
@@ -247,20 +367,25 @@ def sample(args) -> dict:
         raise ValueError(f"process {args.pid} has no thread {tid}")
     cpu = args.cpu if args.cpu is not None else stat["core"]
     sampler_cpus = leave_core(cpu)
-    if counters(task) is None:
+    files = Files(keep_open=proc.resolve() == Path("/proc"))
+    if counters(task, files) is None:
         raise ValueError(f"no schedstat of thread {tid}: this kernel keeps no such statistics")
     softirq = core_column(read(proc / "softirqs"), cpu)
-    irq = core_column(read(proc / "interrupts"), cpu)
-    others = Others(proc, args.watch, cpu, skip=tid)
+    cores, irq = core_table(read(proc / "interrupts"))
+    column = column_of(cores, cpu)
+    policy, clock_facts = clock_of(Path(args.sys), cpu)
+    others = Others(proc, args.watch, cpu, skip=tid, files=files)
     header = {
         "k": "header",
-        "version": 1,
+        "version": 2,
         "pid": args.pid,
         "tid": tid,
         "name": stat["name"],
-        "policy": REAL_TIME.get(stat["policy"], str(stat["policy"])),
+        "policy": POLICIES.get(stat["policy"], str(stat["policy"])),
         "rt_priority": stat["rt_priority"],
         "cpu": cpu,
+        "cpus": cores,
+        "clock": clock_facts,
         "period_s": args.period_s,
         "watch": args.watch,
         "sampler_cpus": sampler_cpus,
@@ -283,14 +408,16 @@ def sample(args) -> dict:
             if now - scanned >= RESCAN_S:
                 others.rescan()
                 scanned = now = time.monotonic()
-            row = counters(task)
+            row = counters(task, files)
             stamp = time.time()
             if row is None:
                 ended.append("thread gone")
                 break
             soft_now = core_column(read(proc / "softirqs"), cpu)
-            irq_now = core_column(read(proc / "interrupts"), cpu)
-            row.update(softirq=risen(softirq, soft_now), irq=risen(irq, irq_now))
+            irq_now = core_table(read(proc / "interrupts"))[1]
+            here, everywhere = risen_on(irq, irq_now, column)
+            row.update(softirq=risen(softirq, soft_now), irq=here, irq_cores=everywhere)
+            row.update(clock_now(policy))
             row["others"] = others.look()
             softirq, irq = soft_now, irq_now
             done = time.monotonic()
@@ -347,6 +474,9 @@ def intervals(rows: list[dict]) -> list[dict]:
         for key in ("slices", "minflt", "majflt", "vol", "invol"):
             step[key] = b.get(key, 0) - a.get(key, 0)
         step.update(softirq=b.get("softirq", {}), irq=b.get("irq", {}), others=b.get("others", []))
+        step["irq_cores"] = b.get("irq_cores", {})
+        step["trans"] = b["trans"] - a["trans"] if "trans" in a and "trans" in b else None
+        step["khz"] = b.get("khz")
         out.append(step)
     return out
 
@@ -406,34 +536,74 @@ class Usual:
 
     def rate(self, key: str, name: str | None = None) -> float:
         if (key, name) not in self.rates:
-            values = (s[key] if name is None else s[key].get(name, 0) for s in self.every)
+            values = ((s[key] or 0) if name is None else s[key].get(name, 0) for s in self.every)
             self.rates[key, name] = statistics.median(
                 value / s["s"] for value, s in zip(values, self.every)
             )
         return self.rates[key, name]
 
 
-def risen_most(steps: list[dict], usual: Usual, key: str) -> list[dict]:
+def elsewhere(steps: list[dict], name: str, header: dict) -> dict | None:
+    """How one interrupt rose on the other cores over ``steps``: the median over those cores,
+    and the most with its core. On all cores alike it is a call made on every core, on ours
+    alone it follows something on our core. None where the record does not hold it."""
+    cores, totals = header.get("cpus") or [], None
+    for step in steps:
+        rise = step["irq_cores"].get(name)
+        if rise is not None and len(rise) == len(cores):
+            totals = rise if totals is None else [a + b for a, b in zip(totals, rise, strict=True)]
+    rest = [(n, core) for n, core in zip(totals or [], cores) if core != header["cpu"]]
+    if not rest:
+        return None
+    most, core = max(rest)
+    return {"median": statistics.median(n for n, _ in rest), "most": most, "cpu": core}
+
+
+def risen_most(steps: list[dict], usual: Usual, key: str, header: dict) -> list[dict]:
     """The counts of ``key`` (softirq or irq) over ``steps``, beside the usual count of as long
-    a time, those first that rose most over it."""
+    a time, those first that rose most over it. An interrupt also says how it rose elsewhere."""
     rows, seconds = [], sum(step["s"] for step in steps)
     for name in {name for step in steps for name in step[key]}:
         count = sum(step[key].get(name, 0) for step in steps)
-        rows.append({"name": name, "count": count, "usual": round(usual.rate(key, name) * seconds)})
+        row = {"name": name, "count": count, "usual": round(usual.rate(key, name) * seconds)}
+        if key == "irq":
+            row["elsewhere"] = elsewhere(steps, name, header)
+        rows.append(row)
     return sorted(rows, key=lambda row: (row["usual"] - row["count"], row["name"]))[:SHOWN]
 
 
 def ran_there(steps: list[dict]) -> list[dict]:
-    """The other threads seen on the core over ``steps``, with the time they ran there."""
+    """The other threads seen on the core over ``steps``, with the time they ran there and how
+    often they got the core. Both are None for a thread only just seen there."""
     rows: dict = {}
     for step in steps:
-        for pid, tid, name, ms in step["others"]:
-            row = rows.setdefault(tid, {"pid": pid, "tid": tid, "name": name, "ms": 0.0})
-            row["ms"] = round(row["ms"] + (ms or 0.0), 3)
-    return sorted(rows.values(), key=lambda row: (-row["ms"], row["tid"]))[:SHOWN]
+        for pid, tid, name, ms, *more in step["others"]:
+            blank = {"pid": pid, "tid": tid, "name": name, "ms": None, "turns": None}
+            row = rows.setdefault(tid, blank)
+            if ms is not None:
+                row["ms"] = round((row["ms"] or 0.0) + ms, 3)
+            if more and more[0] is not None:
+                row["turns"] = (row["turns"] or 0) + more[0]
+    return sorted(rows.values(), key=lambda row: (-(row["ms"] or 0.0), row["tid"]))[:SHOWN]
 
 
-def read_event(usual: Usual, at: float, window_s: float, stands_out_ms: float) -> dict | None:
+def clock_there(steps: list[dict], usual: Usual) -> dict | None:
+    """The core's clock over ``steps``: how often it changed, beside the usual of as long a
+    time, and the lowest and highest frequency seen. None where the record holds neither."""
+    changes = [s["trans"] for s in steps if s["trans"] is not None]
+    khz = [s["khz"] for s in steps if s["khz"] is not None]
+    if not changes and not khz:
+        return None
+    out = {"changes": None, "usual": None, "khz": [min(khz), max(khz)] if khz else None}
+    if changes:
+        seconds = sum(s["s"] for s in steps)
+        out.update(changes=sum(changes), usual=round(usual.rate("trans") * seconds))
+    return out
+
+
+def read_event(
+    usual: Usual, at: float, window_s: float, stands_out_ms: float, header: dict
+) -> dict | None:
     """What the samples within ``window_s`` of ``at`` show, or None when the record does not
     reach that time."""
     every = usual.every
@@ -447,9 +617,10 @@ def read_event(usual: Usual, at: float, window_s: float, stands_out_ms: float) -
         out[key.replace("_ms", "_extra_ms")] = round(out[key] - usual.rate(key) * seconds, 3)
     for key in ("slices", "minflt", "majflt", "vol", "invol"):
         out[key] = sum(s[key] for s in steps)
-    out["softirq"] = risen_most(steps, usual, "softirq")
-    out["irq"] = risen_most(steps, usual, "irq")
+    out["softirq"] = risen_most(steps, usual, "softirq", header)
+    out["irq"] = risen_most(steps, usual, "irq", header)
     out["others"] = ran_there(steps)
+    out["clock"] = clock_there(steps, usual)
     reading = []
     if out["wait_extra_ms"] >= stands_out_ms:
         reading.append("waited")
@@ -467,6 +638,27 @@ def clock(t: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(ms // 1000)) + f".{ms % 1000:03d}"
 
 
+def counted(row: dict) -> str:
+    """One softirq or interrupt of an event, as the report prints it."""
+    text = f"{row['name']} {row['count']} (usual {row['usual']}"
+    rest = row.get("elsewhere")
+    if rest:
+        text += (
+            f"; other cores {rest['median']:g} at the median, {rest['most']} on CPU{rest['cpu']}"
+        )
+    return text + ")"
+
+
+def ran(row: dict) -> str:
+    """One other thread of an event, as the report prints it."""
+    text = f"{row['name']} [{row['pid']}/{row['tid']}]"
+    if row["ms"] is None:
+        return text + " first seen there"
+    return (
+        text + f" {row['ms']:g} ms" + ("" if row["turns"] is None else f" in {row['turns']} turns")
+    )
+
+
 def show(label: str, event: dict, cpu: int) -> None:
     print(f"{label}: {', '.join(event['reading'])}  (samples: {event['samples']})")
     print(
@@ -476,10 +668,20 @@ def show(label: str, event: dict, cpu: int) -> None:
         f"switches {event['vol']} by itself {event['invol']} forced, cores {event['cores']}"
     )
     for key, title in (("softirq", "deferred interrupt work"), ("irq", "interrupts")):
-        rows = ", ".join(f"{r['name']} {r['count']} (usual {r['usual']})" for r in event[key])
+        rows = "; ".join(counted(r) for r in event[key])
         print(f"  {title} on CPU{cpu}: {rows or 'none'}")
-    rows = ", ".join(f"{r['name']} [{r['pid']}/{r['tid']}] {r['ms']:g} ms" for r in event["others"])
-    print(f"  ran on CPU{cpu}: {rows or 'none seen'}")
+    print(f"  ran on CPU{cpu}: {'; '.join(ran(r) for r in event['others']) or 'none seen'}")
+    beat = event["clock"]
+    if beat:
+        changes = (
+            "" if beat["changes"] is None else f"{beat['changes']} changes (usual {beat['usual']})"
+        )
+        span = (
+            ""
+            if beat["khz"] is None
+            else f"{beat['khz'][0] // 1000} to {beat['khz'][1] // 1000} MHz"
+        )
+        print(f"  the core's clock: {', '.join(x for x in (changes, span) if x)}")
 
 
 def report(args) -> dict:
@@ -494,7 +696,8 @@ def report(args) -> dict:
         summary.update(late_periods=len(late), loop_rows=ticks)
     window_s = args.window_s
     if not events:
-        longest = sorted(every, key=lambda s: -s["wait_ms"])[: args.top]
+        longest = sorted((s for s in every if s["wait_ms"] > 0), key=lambda s: -s["wait_ms"])
+        longest = longest[: args.top]
         events = [(f"longest wait, at {clock(s['t1'])}", (s["t0"] + s["t1"]) / 2) for s in longest]
         window_s = 0.0
     waits, runs = [s["wait_ms"] for s in every], [s["run_ms"] for s in every]
@@ -514,12 +717,17 @@ def report(args) -> dict:
         f"faults of the thread {sum(s['minflt'] for s in every)} minor "
         f"{sum(s['majflt'] for s in every)} major"
     )
-    if not any(waits):
-        print("  the wait never moved: this kernel may not count it, so 'waited' cannot show")
+    beat = header.get("clock")
+    if beat:
+        print(f"  its clock: CPUs {beat['cpus']}, {beat['driver']}, {beat['governor']}")
+    if not any(runs):
+        print("  the thread never ran in this record")
+    elif not any(waits):
+        print("  it never waited for its core (or this kernel does not count the wait)")
     readings: dict = {}
     covered = 0
     for label, at in events:
-        event = read_event(usual, at, window_s, args.stands_out_ms)
+        event = read_event(usual, at, window_s, args.stands_out_ms, header)
         if event is None:
             print(f"{label}: outside the record")
             continue
@@ -544,6 +752,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--seconds", type=float, help="end after this long (default: with the thread)")
     sub.add_argument("--out", required=True, help="the record, JSON lines; never overwritten")
     sub.add_argument("--proc", default="/proc")
+    sub.add_argument("--sys", default="/sys")
     sub = commands.add_parser("report")
     sub.add_argument("--samples", required=True, help="a record of `sample`")
     sub.add_argument("--at", action="append", default=[], metavar="TIME")
