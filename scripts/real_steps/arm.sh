@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # The powered motion of a run, ONE step per call:  arm.sh STEP
 #   check    the daemon's start-up test, no torque
-#   serve    TORQUE ON: the arm holds its rest, and the client loads and waits for its call
+#   serve    the client loads and looks through both cameras, then TORQUE ON: the arm holds its rest
 #   walk     rest -> start pose, jaws shut         jaws   opens the jaws at the start pose
 #   client   one episode, after a look at the boxes and the bricks
 #   up       any pose -> start pose                back   start pose -> rest, jaws shut
 #   release  torque off over 2 s, at the rest      stop   ends the released daemon
-#   go [N]   walk, jaws, client, and home after a normal end or a refusal.
+#   go [N]   walk, jaws, client, and home after a normal end, a refusal or a hot motor.
 #            After Ctrl-C, halt or a watchdog the arm HOLDS
-#   home     any pose -> start pose -> rest, also with warm motors (up to 58 C)
+#   home     any pose -> start pose -> rest, also with warm motors (up to 58 C), then release, stop
 #   look [N] the boxes and N bricks (no N: one or more) in one picture, moves nothing
 #   status   the state, no command                 halt   ends the moving step, the arm HOLDS
 # Ctrl-C does the same as halt. The e-stop cuts the power: the arm FALLS. A person is at the e-stop
@@ -35,18 +35,21 @@ START=0,-1.766,2.138,-1.237,-0.251,0  # robots.frames.HOME_JOINT_POS less the fi
 WORKER_PORT=${WORKER_PORT:-5611}
 POLICY_PORT=${POLICY_PORT:-5555}
 POLICY=${POLICY:-pi05_right}
-CLIENT_FLAGS=(--heap_k 3 --dilation 0.5 --run_seed 20265100 --without lift,marker)
+CLIENT_FLAGS=(--heap_k 6 --dilation 0.5 --run_seed 20265100 --without lift,marker)
 WRAP=("$HERE/film.py")  # programs that run the client and add to it
+CORES=  # the client's, as taskset takes them, empty for all. `serve --rt` runs its loop on core 5
 # shellcheck source=/dev/null
 [ -f "$ARM_DATA/arm.env" ] && . "$ARM_DATA/arm.env"
 # ----
 
-SERVE_MAX_C=38  # the walk warms the shoulder, and the client starts only under 45 C
-HOME_MAX_C=58   # the way home is less load than holding: the client's 45 C must not lock it
+# C at the hottest winding. The client ends an episode at 55 C, 2 C before the printed housing softens
+SERVE_MAX_C=45
+START_MAX_C=50  # for the walk and the jaws, as real.arm.START_TEMP_C for the client
+HOME_MAX_C=58   # the way home is less load than holding: the limits above must not lock it
 LOG=$ARM_DATA/runs
 SOCKET=$LOG/$ARM_IF.sock
 HALT=$LOG/$ARM_IF.halt
-CALL=$LOG/$ARM_IF.call    # once it exists the waiting client opens the cameras, with $CALL.arm the episode
+CALL=$LOG/$ARM_IF.call    # `go` calls the waiting client with it, and $CALL.arm starts the episode
 WAITS=$LOG/$ARM_IF.waits  # that client's PID and the stem of its files
 RIG_RUN=$LOG/rig.$ARM_IF.json  # the rig file with the jaw_open of the gripper map
 AT_DAEMON=(--interface "$ARM_IF" --socket "$SOCKET")
@@ -112,22 +115,23 @@ hottest() {
       awk '$3 ~ /^RS0/ && $7 + 0 > m {m = $7 + 0} END {print m + 0}'
   fi
 }
-# The cooling measured on the first arm in a room of 26 C: a time constant of 16 minutes.
-minutes_to_cool() { awk "BEGIN {printf \"%d\", 1 + 16 * log(($1 - 32) / ($SERVE_MAX_C - 32))}"; }
+# The cooling of the first arm's motor 3 with power and no torque, 16 readings of 2027-01-01: to 33 C
+# with a time constant of 18 minutes, good to 1.4 C.
+minutes_to_cool() { awk "BEGIN {printf \"%d\", 1 + 18 * log(($1 - 33) / ($SERVE_MAX_C - 33))}"; }
 
 lab_python() {
   env -u LD_LIBRARY_PATH PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH="$LAB/source:$LAB/lerobot_stack" "$PYTHON" "$@"
 }
 
-# The client loads from `serve` on and opens its cameras when `go` starts to walk, so that the arm
-# does not hold its start pose, and warm up, while it does.
+# The client loads and opens its cameras before the torque is on: what it refuses costs the motors
+# no heat, and the arm does not hold its start pose while it loads.
 stand_by() {
   drop_client
   rm -f "${CALL:?}" "$CALL.arm"
   L=$LOG/$ARM_IF.$(stamp)
   # setsid: a Ctrl-C reaches the client through this script alone, and so does a lost ssh session
-  FILM=$L.film setsid env -u LD_LIBRARY_PATH PYTHONDONTWRITEBYTECODE=1 \
+  FILM=$L.film setsid ${CORES:+taskset -c "$CORES"} env -u LD_LIBRARY_PATH PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH="$LAB/source:$LAB/lerobot_stack" "$PYTHON" \
     "${WRAP[@]}" "$LAB/scripts/real_eval_heap.py" --policy "$POLICY" --rig "$RIG_RUN" \
     --socket "$SOCKET" --model "$DYNAMICS" --sheet "$SHEET" \
@@ -139,6 +143,18 @@ stand_by() {
 waiting() {
   [ -f "$WAITS" ] && read -r PID L < "$WAITS" &&
     grep -qa -- --wait_for "/proc/$PID/cmdline" 2> /dev/null
+}
+# hears WORD: wait until the client says WORD. 1 if it gave up, with what it said.
+hears() {
+  read -r PID L < "$WAITS"
+  until grep -qa "^$1" "$L.client.log"; do
+    kill -0 "$PID" 2> /dev/null || {
+      { grep -a "^EVAL_" "$L.client.log" || tail -3 "$L.client.log"; } | cut -c1-300
+      rm -f "${WAITS:?}"
+      return 1
+    }
+    sleep .05
+  done
 }
 # The client ends its episode when the process of this PID is gone.
 call() {
@@ -170,8 +186,16 @@ case $STEP in
     awk "BEGIN {exit !($T > 0)}" || no "no motor answers: is the e-stop released?"
     awk "BEGIN {exit !($T <= $SERVE_MAX_C)}" ||
       no "the hottest motor is at $T C, and $SERVE_MAX_C C is the limit: wait about $(minutes_to_cool "$T") minutes"
-    read -r -p "Torque goes ON. Is a person at the e-stop, and is the shelf clear? Type yes: " ANSWER
-    [ "$ANSWER" = yes ] || no "nothing started"
+    trap 'drop_client; exit 130' INT
+    echo "The client loads and looks through both cameras, no torque yet"
+    stand_by
+    hears CLIENT_WAITS || no "nothing started, the torque is off"
+    read -r -p "Both cameras give pictures. Torque goes ON. Is a person at the e-stop, and is the shelf clear? Type yes: " ANSWER
+    [ "$ANSWER" = yes ] || {
+      drop_client
+      no "nothing started"
+    }
+    trap - INT
     L=$LOG/$ARM_IF.$(stamp)
     [ "$ARM_IF" = sim ] && DAEMON+=(--persist)
     rm -f "${SOCKET:?}"
@@ -184,19 +208,19 @@ case $STEP in
     done
     grep -q SERVE_READY "$L.serve.log" || {
       cat "$L.serve.log"
+      drop_client
       no "the daemon did not start"
     }
     sleep 1
     setsid nohup python3 "$HERE/heat.py" "$CLI" "$ARM_IF" "$SOCKET" "$(tty)" \
       > "$L.heat.log" 2>&1 < /dev/null &
-    stand_by
     echo "GOOD serve: $(told)"
     ;;
 
   walk)
     holds
     [ "$AT" = rest ] || no "the arm is not at its rest (it is: $AT)"
-    move walk start --home "$REST" --park "$START" --jaw="$SHUT"
+    move walk start --home "$REST" --park "$START" --jaw="$SHUT" --start-temp "$START_MAX_C"
     ;;
 
   jaws)
@@ -204,7 +228,7 @@ case $STEP in
     [ "$AT" = start ] || no "the arm is not at the start pose (it is: $AT)"
     # a cli before maker-arm-rs #65 opens them in one jump, which drove them into their stop with 7.5 N m
     "$CLI" run --help | grep -q -- "--jaw.*smoothly" || no "$CLI is older than the lab's pin"
-    move jaws start --jaw="$OPEN"
+    move jaws start --jaw="$OPEN" --start-temp "$START_MAX_C"
     ;;
 
   up)
@@ -223,15 +247,23 @@ case $STEP in
   home)
     chain
     holds
-    [ "$AT" != rest ] || {
-      echo "GOOD home: the arm is at its rest"
-      exit 0
+    # A terminal that closes now must not leave the arm at its rest with the torque on. An echo to a
+    # closed terminal fails and would end the step, so the words go through a tee that stays.
+    trap '' HUP
+    exec > >(tee -ai "$LOG/$ARM_IF.home.log") 2>&1
+    TEE=$!
+    trap 'exec >&- 2>&-; wait "$TEE"' EXIT
+    [ "$AT" = rest ] || {
+      [ "$AT" = start ] || [ "$AT" = between ] || step up || stay
+      halted && stay
+      step back || stay
+      halted && stay
     }
-    [ "$AT" = start ] || [ "$AT" = between ] || step up || stay
-    halted && stay
-    step back || stay
-    halted && stay
-    echo "GOOD home. NOW the steps release and stop: with torque on, motor 3 warms by 3 C a minute here"
+    echo "GOOD home: the arm is at its rest"
+    # with torque on, motor 3 warms by 5 C a minute here
+    step release || exit 1
+    now
+    [ "$AT" = none ] || step stop  # the simulated arm's daemon ends with its torque
     ;;
 
   look)
@@ -273,6 +305,12 @@ case $STEP in
         halted && stay
         step home
         ;;
+      *'"watchdog_hot"'*)
+        halted && stay
+        echo ">>> A motor is at its limit. The arm goes home."
+        step home
+        exit 1
+        ;;
       *'"watchdog'* | *'"interrupted"'* | "") stay ;;
       *)
         halted && stay
@@ -290,6 +328,11 @@ case $STEP in
     [ "$AT" = rest ] || no "the arm is not at its rest (it is: $AT)"
     call
     export CALLED=1
+    hears CLIENT_SEES || {
+      echo ">>> The client gave up, and nothing has moved."
+      step home
+      exit 1
+    }
     step walk || {
       now
       [ "$AT" = rest ] && ! halted && exit 1

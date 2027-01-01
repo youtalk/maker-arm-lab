@@ -117,6 +117,12 @@ from maker_arm_lab.robots.frames import (
 # `scripts/scripted_grasp_check.py` states its own; both cite core.global_ik, which carries
 # the measurement.
 LEAN_AZIMUTH = 0.0
+
+# A hand that tilts less has no lean to speak of. `_enter_carry` starts at the lean of a hand that
+# tilts more: a policy carries with the tool toward its box, and a path from LEAN_AZIMUTH asked for
+# another wrist at its first point. Of 109 carry poses of the real arm 49 planned at no heading, and
+# the 33 refusals took 0.7 s on the Jetson Thor (2027-01-01).
+LEAN_MIN_TILT_RAD = 0.05
 # MS7e design section 4.5 (rung B2): under the rig's ``release_lean`` switch, EXTEND alone leans
 # toward the box it releases over, at ``atan2(box_y, box_x)`` from the arm base. EXTEND sweeps
 # the lean from +x to that azimuth along its leg and RETREAT sweeps it back, so every other leg
@@ -700,6 +706,7 @@ class OracleRig:
         # MS7g ``--carry_guard``: (the hold detector, the release point) of an env's perceived
         # carry (``resume(carry=)``), None for any other takeover; the detector is its one hold read.
         self.carries: list = [None] * self.num_envs
+        self.rising = [False] * self.num_envs  # the carry's leg straight up is under way
         self._planned: list[torch.Tensor] = []
         # MS6 design 7.5: who builds an env's oracle. The default is the six-brick EnvOracle;
         # the heap script installs HeapOracle without a rig subclass. Called by rearm and resume.
@@ -1410,6 +1417,9 @@ class OracleRig:
         once the brick has left the desk -- and those legs start from the heading last
         commanded and may end at a relaxed one; see ``_plan_carry``.
         """
+        ticks = getattr(self.env, "ticks", None)  # a rig's: a plan can outlast a plain tick's cap
+        if ticks is not None:
+            ticks.note_plan()
         self.plans[i] = []
         self.walk_steps[i] = 1
         self.walk_step[i] = 0
@@ -2057,6 +2067,7 @@ class OracleRig:
         held=None,
         scene=None,
         carry=None,
+        up: bool = False,
     ) -> bool:
         """Take idle env ``i`` over from the policy for one brick cycle (MS4 c2 design 6.2).
 
@@ -2097,7 +2108,8 @@ class OracleRig:
         ``grasp.close_gap(width)``, 4 mm under the measured gap and so 2 mm past the
         detector's ``MIN_EXCESS``, and RELEASE opens to ``width`` + 8 mm. No contact, no part
         pose and no true box pose is read; ``scene`` (required) only fills ``takeover_scene``.
-        Declined (False) when EXTEND does not plan. The loop grades the carry itself.
+        Declined (False) when EXTEND does not plan. The loop grades the carry itself. With ``up``
+        the part still lies on the desk, and a leg straight up to ``oracle.LIFT_HEIGHT`` comes first.
         """
         if not self.idle[i]:
             raise RuntimeError(f"env {i} is not idle")
@@ -2126,7 +2138,7 @@ class OracleRig:
         if scene is not None:
             orc.takeover_scene = scene
         if carry is not None:
-            return self._enter_carry(i, *carry)
+            return self._enter_carry(i, *carry, up=up)
         if held is None:
             left = self.left_brick.data.force_matrix_w[i, 0].norm(dim=-1)
             right = self.right_brick.data.force_matrix_w[i, 0].norm(dim=-1)
@@ -2184,27 +2196,46 @@ class OracleRig:
             return False
         return True
 
-    def _enter_carry(self, i: int, release, width: float, hold) -> bool:
+    def _enter_carry(self, i: int, release, width: float, hold, up: bool = False) -> bool:
         """``resume(carry=...)``'s entry: EXTEND to ``release`` on the fresh oracle, or, when that
-        leg does not plan, first to ``CARRY_VIA_POINT`` over the tray (``_carry_step``)."""
+        leg does not plan, first to ``CARRY_VIA_POINT`` over the tray (``_carry_step``). With
+        ``up`` a leg straight up comes before both, if it plans."""
         orc = self.oracles[i]
         target = torch.tensor([float(v) for v in release])
         orc.release_point = target
         orc.grasp_width = float(width)
         orc.phase = oracle.Phase.EXTEND
         self.carries[i] = (hold, target)
+        self.rising[i] = up
         self.brick_start[i] = self.parts_start[i] = None
         self.idle[i] = False
         self.single_cycle[i] = True
         self.takeover_result[i] = None
-        self._enter_phase(i, orc.takeover_scene)
-        if self.unplanned[i]:
-            orc.release_point = torch.tensor(CARRY_VIA_POINT)
+        hand = self.ik.pose_of(self.q_cmd[i])
+        if hand.tilt > LEAN_MIN_TILT_RAD:
+            self.commanded_lean[i] = hand.lean_azimuth
+        if up:
+            x, y, _ = self.pick_point(i).tolist()
+            orc.release_point = torch.tensor([x, y, oracle.LIFT_HEIGHT])
             self._enter_phase(i, orc.takeover_scene)
-        if self.goals[i] is None or self.unplanned[i]:
+            if self.goals[i] is not None and not self.unplanned[i]:
+                return True
+            self.rising[i] = False
+        if not self._carry_leg(i):
             self._go_idle(i, None)
             return False
         return True
+
+    def _carry_leg(self, i: int) -> bool:
+        """EXTEND to the carry's release, or to ``CARRY_VIA_POINT`` when that does not plan. False:
+        neither does."""
+        orc = self.oracles[i]
+        for point in (self.carries[i][1], torch.tensor(CARRY_VIA_POINT)):
+            orc.release_point = point
+            self._enter_phase(i, orc.takeover_scene)
+            if self.goals[i] is not None and not self.unplanned[i]:
+                return True
+        return False
 
     def _carry_step(self, i: int, goal: oracle.Goal) -> None:
         """One step of a perceived carry: EXTEND (by way of ``CARRY_VIA_POINT`` when the direct
@@ -2219,6 +2250,11 @@ class OracleRig:
         if self._phase_result(i, goal) is None:
             return
         orc = self.oracles[i]
+        if self.rising[i]:
+            self.rising[i] = False  # the leg straight up ended: now as a carry begins
+            if not self._carry_leg(i):
+                self._go_idle(i, False)
+            return
         if goal.phase == oracle.Phase.EXTEND and orc.release_point is not target:
             orc.release_point = target  # the via leg ended: on to the box
             self._enter_phase(i, orc.takeover_scene)

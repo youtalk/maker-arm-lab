@@ -7,6 +7,7 @@ import time
 import types
 from collections import Counter
 
+import mujoco
 import numpy as np
 import pytest
 import torch
@@ -305,6 +306,17 @@ def test_a_late_wrist_look_answers_while_the_arm_goes_on(rig_parts):
         late.result()
 
 
+def test_a_close_waits_for_a_look_that_is_still_out(rig_parts):
+    """zmq aborts the process else (run 15's rehearsal: a Ctrl-C while the hand played on)."""
+    _, _, backend = rig_parts(wrist=[0.203, 0.031, 0.4], delay_s=0.15)
+    late = backend.wrist(1, 0, {}).ask((0.2, 0.03), math.nan, False)
+    time.sleep(0.05)
+    began = time.monotonic()
+    backend.client.close()
+    assert time.monotonic() - began > 0.05
+    assert late.result() == pytest.approx((0.203, 0.031, 0.4))
+
+
 class _LateWrist:
     """A wrist camera whose answer comes when the test says so."""
 
@@ -327,7 +339,7 @@ def test_the_loop_takes_a_late_look_when_it_is_there(rig_parts, found):
     env.perception_backend = backend
     wrist = _LateWrist(found)
     cycle = loop.Cycle(ordinal=1, target=0, start_step=0, stowed_before=set())
-    st = types.SimpleNamespace(cycle=cycle, wrist=wrist, counts=Counter())
+    st = types.SimpleNamespace(cycle=cycle, wrist=wrist, counts=Counter(), perceiver=None)
     row, pick = [0.2, 0.03, 0.0048, 1.0, 0.0, 0.0318, 0.0048], (0.2, 0.03, 0.03)
     for _ in range(3):
         loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
@@ -339,6 +351,24 @@ def test_the_loop_takes_a_late_look_when_it_is_there(rig_parts, found):
     assert st.counts["wrist_misses"] == (found is None)
     loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
     assert wrist.asked == 1  # one look a stay
+
+
+@pytest.mark.parametrize("closed_at", [None, 30])
+def test_a_rigs_target_that_the_wrist_camera_does_not_find_may_be_gone(rig_parts, closed_at):
+    """The perceiver says so, here for a part in plain view that the jaws closed on before."""
+    _, env, backend = rig_parts(detections=[det(0.2, 0.03)])
+    perceiver = backend.perceiver(1, 0, {})
+    perceiver.perceive(backend.overhead(env, _Rig(), 0))
+    env.marker_points[0] = torch.tensor([0.2, 0.03, 0.0048])
+    env.perception_backend = backend
+    cycle = loop.Cycle(ordinal=1, target=0, start_step=0, stowed_before=set())
+    cycle.first_close_at = closed_at
+    st = types.SimpleNamespace(
+        cycle=cycle, wrist=_LateWrist(None), counts=Counter(), perceiver=perceiver
+    )
+    row = [0.2, 0.03, 0.0048, 1.0, 0.0, 0.0318, 0.0048]
+    loop._wrist_look(st, env, _Rig(), 0, (0.2, 0.03, 0.03), row)
+    assert cycle.not_there == (closed_at is not None)
 
 
 @pytest.mark.parametrize("bad_look", [[0.2, math.nan, 0.4], [0.2, 0.03]])
@@ -412,8 +442,12 @@ def test_the_warm_up_waits_longer_than_a_tick_and_is_none(rig_parts):
 
 def test_the_first_look_takes_the_warm_ups_answer(rig_parts):
     worker, env, backend = rig_parts(detections=[det(0.2, 0.03)])
-    places, outside = backend.warm_up()
-    assert places == [d["centre"] for d in worker.detections] and outside == []
+    places, seen = backend.warm_up()
+    assert (
+        places
+        == [d["centre"] for d in worker.detections]
+        == [d["centre"] for d in seen["detections"]]
+    )
     assert all("margin" not in header for kind, header, *_ in worker.requests if kind == "parts")
     perceiver = backend.perceiver(1, 0, {})
     for looks in (1, 2):  # the next look asks again
@@ -504,6 +538,15 @@ def run4(rig_parts):
     first = look(START, [BLUE, RED])
     assert _places(first) == [BLUE, RED] and not first.covered
     return perceiver, env, look
+
+
+def test_a_look_draws_the_arm_once(run4, monkeypatch):
+    """To draw it for each detection held the hand for 0.2 s while it played on (run 15's rehearsal)."""
+    _, _, look = run4
+    drawn, kinematics = [], mujoco.mj_kinematics
+    monkeypatch.setattr(mujoco, "mj_kinematics", lambda *a: (drawn.append(1), kinematics(*a)))
+    look(RELEASE, [*ON_THE_ARM, RED])
+    assert len(drawn) == 1
 
 
 @pytest.fixture()
@@ -649,6 +692,22 @@ def test_looks_are_put_off_only_for_a_while_and_a_found_part_starts_anew(run4, w
     assert _places(look(OVER_BOX, [])) == [BLUE]
 
 
+@pytest.mark.parametrize(("hidden", "tried"), [(True, False), (False, True), (False, False)])
+def test_a_place_where_the_wrist_camera_finds_nothing_is_forgotten(
+    run4, worker_calls, hidden, tried
+):
+    """Run 14: a brick that the hand had pushed aside stayed in memory under the arm, and the hand went
+    down at its old place five times. A part that the last look saw stays, unless the jaws closed there."""
+    perceiver, env, look = run4
+    env.marker_points = torch.tensor([[*BLUE, 0.005]])
+    assert BLUE in _places(look(RELEASE if hidden else START, [] if hidden else [BLUE, RED]))
+    gone = perceiver.forget(tried)
+    assert gone == (hidden or tried)
+    asked = worker_calls()
+    after = look(RELEASE, [])
+    assert (BLUE in _places(after)) == (not gone) and after.covered and worker_calls() == asked + 1
+
+
 @pytest.mark.parametrize("took", [True, False])
 def test_the_target_under_the_arm_stays_unless_the_arm_lifted_it(run4, took):
     perceiver, env, look = run4
@@ -720,6 +779,22 @@ def test_a_look_ahead_that_fails_holds_the_arm_at_the_selection(rig_parts):
     with pytest.raises(EvalFailure):
         perceiver.perceive(backend.overhead(env, rig, 0))
     assert env.holds == 1
+
+
+def test_the_hand_goes_on_while_the_look_after_a_stow_is_read(rig_parts):
+    worker, env, backend, rig = _ahead(rig_parts, delay_s=0.2)
+    assert backend.ask_look(env, rig, 0) and _looks(worker) == 0  # off: the selection takes it
+    perceiver, backend.late, rig.at = backend.perceiver(1, 0, {}), True, "box"
+    env.arm, started = ["the arm at the release"], time.monotonic()
+    assert not backend.ask_look(env, rig, 0) and time.monotonic() - started < 0.1
+    env.arm = ["the arm on its way"]
+    while not backend.ask_look(env, rig, 0):
+        time.sleep(0.01)
+    assert time.monotonic() - started > 0.15 and env.holds == 0
+    look = backend.overhead(env, rig, 0)
+    assert look.arm == ["the arm at the release"] and _looks(worker) == 1
+    assert _places(perceiver.perceive(dataclasses.replace(look, arm=[]))) == [(0.2, 0.0)]
+    assert _looks(worker) == 1 and backend._ahead is None
 
 
 def test_without_the_switch_no_look_is_taken_ahead(rig_parts):

@@ -6,9 +6,9 @@ With nothing late it lasts one period. A step whose work overruns the period doe
 and the next deadline restarts one period after it, so a late tick is never followed by a
 short one. Its row goes out at its end, though, and the next step's row some ms into the next
 tick: ``RowGrid`` keeps the two a period apart in the plan, and ``Pacer.pause`` lets the loop
-wait out that period. Ticks carry two tags: whether a
-perception call ran (those ticks are counted apart and have their own cap) and the server's
-time in the policy call, which tells forward ticks from queue pops.
+wait out that period. Ticks carry three tags: whether a
+perception call ran, whether the rig planned a leg (both are counted apart and have their own
+cap) and the server's time in the policy call, which tells forward ticks from queue pops.
 """
 
 from __future__ import annotations
@@ -29,6 +29,11 @@ PERCEPTION_TICK_CAP_S = 2.0
 """A tick with a perception call over this holds the arm. The MS5 design (section 8) set 1 s. A
 ``parts`` call takes 0.3 s on an RTX 5090 and 1.1 to 1.6 s on the Jetson Thor, and the arm holds
 its last row meanwhile."""
+PLAN_TICK_CAP_S = 2.0
+"""A tick in which the rig plans a leg holds the arm over this, as a look's does: the leg before it
+has ended or the policy has just been cut off, so the arm stands on its last row meanwhile. The
+planner tries one heading after the other, and a hand-off that needs many took 704 ms in a
+rehearsal on the Jetson Thor (2027-01-01), which ended the run at the plain tick's 100 ms."""
 FORWARD_MS = 2.0
 """A policy call over this many ms ran a forward; a queue pop takes microseconds."""
 LATE_SLACK_S = 0.002
@@ -48,6 +53,7 @@ class Tick:
     duration_s: float
     perception: bool
     policy_ms: float | None
+    planned: bool = False
 
 
 class Pacer:
@@ -124,19 +130,22 @@ class TickLog:
 
     def __init__(self):
         self.ticks: list[Tick] = []
-        self._perception = False
+        self._perception = self._planned = False
         self._policy_ms: float | None = None
 
     def note_perception(self) -> None:
         self._perception = True
 
+    def note_plan(self) -> None:
+        self._planned = True
+
     def note_policy(self, policy_ms: float | None) -> None:
         self._policy_ms = policy_ms
 
     def close(self, duration_s: float) -> Tick:
-        tick = Tick(float(duration_s), self._perception, self._policy_ms)
+        tick = Tick(float(duration_s), self._perception, self._policy_ms, self._planned)
         self.ticks.append(tick)
-        self._perception, self._policy_ms = False, None
+        self._perception, self._policy_ms, self._planned = False, None, False
         return tick
 
 
@@ -148,10 +157,15 @@ def over_cap(tick: Tick, forward_s: float = 0.0) -> str | None:
     """None, or why the tick holds the arm. ``forward_s`` is what the policy's own forward may add
     to either cap on a tick that ran one: 0 for a policy whose forward fits in them."""
     forward = forward_s > 0.0 and _forwarded(tick)
-    cap = (PERCEPTION_TICK_CAP_S if tick.perception else TICK_CAP_S) + forward_s * forward
+    what, cap = "tick", TICK_CAP_S
+    if tick.planned:
+        what, cap = "plan tick", PLAN_TICK_CAP_S
+    if tick.perception:
+        what, cap = "perception tick", PERCEPTION_TICK_CAP_S
+    cap += forward_s * forward
     if tick.duration_s <= cap:
         return None
-    kind = ("forward " if forward else "") + ("perception tick" if tick.perception else "tick")
+    kind = ("forward " if forward else "") + what
     return f"{kind} of {1e3 * tick.duration_s:.0f} ms over {1e3 * cap:.0f} ms"
 
 
@@ -167,14 +181,18 @@ def _block(ms: Sequence[float]) -> dict:
 
 
 def tick_summary(ticks: Sequence[Tick]) -> dict:
-    """The twin gate's tick read (MS5 design P5): plain ticks (no perception call), perception
-    ticks, and among the plain ones the forward ticks, each p50, p99 and max in ms."""
-    plain = [1e3 * t.duration_s for t in ticks if not t.perception]
+    """The twin gate's tick read (MS5 design P5): plain ticks (no perception call and no plan of the
+    rig's), perception ticks, plan ticks, and among the plain ones the forward ticks, each p50, p99
+    and max in ms."""
+    still = [t for t in ticks if not (t.perception or t.planned)]
+    plain = [1e3 * t.duration_s for t in still]
     seen = [1e3 * t.duration_s for t in ticks if t.perception]
-    forward = [1e3 * t.duration_s for t in ticks if not t.perception and _forwarded(t)]
+    planned = [1e3 * t.duration_s for t in ticks if t.planned and not t.perception]
+    forward = [1e3 * t.duration_s for t in still if _forwarded(t)]
     return {
         "plain_ms": _block(plain),
         "perception_ms": _block(seen),
+        "plan_ms": _block(planned),
         "forward_ms": _block(forward),
         "plain_over_100ms": sum(ms > 1e3 * TICK_CAP_S for ms in plain),
     }

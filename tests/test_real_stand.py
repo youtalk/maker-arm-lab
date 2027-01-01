@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -80,6 +81,41 @@ def test_the_arm_over_a_part_of_the_edges_does_not_pull(reference):
     assert off_mm(pose, BENT) < 1.5
 
 
+def _changed(reference, share):
+    """``reference`` with other things at ``share`` of its points since the calibration: the edge that
+    a picture shows there lies 5 to 14 px beside its own. Also which points these are."""
+    rng = np.random.default_rng(0)
+    n = len(reference.points)
+    other = np.zeros(n, bool)
+    other[rng.permutation(n)[: round(share * n)]] = True
+    off = other * rng.uniform(5.0, 14.0, n) * rng.choice([-1, 1], n)
+    return replace(reference, pixels=reference.pixels + off[:, None] * reference.normals), other
+
+
+def test_the_points_that_stay_take_the_picture_that_all_of_them_refuse(reference):
+    twice = StandReference(*(np.concatenate([v, v]) for v in vars(reference).values()))
+    worn, other = _changed(twice, 0.52)
+    assert worn.fit(picture(BENT), CAMERA, POSE) is None
+    half = worn.still([picture(POSE), picture(BENT)], CAMERA, POSE)
+    assert 0.9 * (~other).sum() < len(half.points) <= (~other).sum()
+    assert np.isin(half.pixels[:, 0], worn.pixels[~other, 0]).all()
+    pose, _ = half.fit(picture(BENT), CAMERA, POSE)
+    assert off_mm(pose, BENT) < 1.0
+
+
+def test_a_hidden_point_is_no_reason_to_drop_it(reference):
+    hidden = picture(POSE, hide=(300, 300, 800, 700))
+    assert len(reference.still([hidden], CAMERA, POSE).points) < len(reference.points)
+    kept = reference.still([picture(POSE), hidden, hidden], CAMERA, POSE)
+    again = reference.still([picture(POSE), picture(POSE), hidden], CAMERA, POSE)
+    assert len(kept.points) < 0.9 * len(reference.points) < 0.98 * len(again.points)
+
+
+def test_too_few_points_that_stay_make_no_reference(reference):
+    with pytest.raises(ValueError, match="points, and a look"):
+        _changed(reference, 0.7)[0].still([picture(POSE)], CAMERA, POSE)
+
+
 def test_a_picture_without_the_edges_gives_nothing(reference):
     assert reference.fit(np.full((1080, 1920), 90, np.uint8), CAMERA, POSE) is None
 
@@ -131,6 +167,16 @@ def test_the_script_makes_a_reference_that_finds_a_bent_stand(tmp_path):
     assert off_mm(pose, BENT) < 1.0
 
 
+def test_the_script_keeps_the_points_that_stay(tmp_path):
+    _script(tmp_path, "--picture", "still.png", "--out", "ref.npz", *BANDS)
+    (token, result), code = _script(
+        tmp_path, "--still", "ref.npz", "--check", "still.png", "bent.png", "--out", "kept.npz"
+    )
+    assert (token, code) == ("STAND_REF_OK", 0) and json.loads(result)["checks"]["still.png"] == 0.0
+    kept, first = (StandReference.load(tmp_path / name) for name in ("kept.npz", "ref.npz"))
+    assert len(kept.points) == json.loads(result)["points"] > 0.8 * len(first.points)
+
+
 @pytest.mark.parametrize(
     ("args", "code", "reason"),
     [
@@ -139,6 +185,8 @@ def test_the_script_makes_a_reference_that_finds_a_bent_stand(tmp_path):
         (["--picture", "none.png", "--out", "ref.npz", *BANDS], 1, "none.png is no picture"),
         (["--picture", "still.png", "--out", "rig.json", *BANDS], 1, "output"),
         (["--out", "ref.npz", *BANDS], 1, "rig"),  # no picture and no camera
+        (["--still", "old.npz", "--out", "ref.npz", *BANDS], 2, "usage"),
+        (["--still", "old.npz", "--out", "ref.npz"], 1, "pictures"),
         (["--picture", "still.png", "--out", "ref.npz", "--band=0.1,0.2,0.3,0.35"], 1, "no edge"),
         # One rim alone: the camera could slide along it.
         (["--picture", "still.png", "--out", "ref.npz", "--per_band", "400", "--band=0.35,0.45,-0.4,0.35"], 1, "one way"),

@@ -224,7 +224,9 @@ def test_pi05_is_served_as_its_reads_were():
     added = {k.strip("-"): float(v) for k, v in zip(*[iter(client)] * 2)}
     pi05 = real_eval_heap.POLICIES["pi05_rig"]
     # since the rig's first runs, 2026-12-31
-    rig = {"lift_budget": 300, "square_above": 0.080, "scripted_rake": False}
+    rig = {"lift_budget": 300, "lift_limit": 45, "up_limit": 120}
+    rig |= {"close_on": True, "grip_guard": True}
+    rig |= {"square_above": 0.080, "scripted_rake": False}
     assert pi05.switches == {**real_eval_heap.SERVED_SWITCHES, **added, **rig}
     assert pi05.view == "rig_view"
     for place in ("stand", "left", "right"):
@@ -271,6 +273,10 @@ def test_the_policy_flag_picks_the_loops_switches(monkeypatch, capsys):
         "retry_noise_at": 20,
         "guard_margin": 0.020,
         "lift_budget": 300,
+        "lift_limit": 45,
+        "up_limit": 120,
+        "close_on": True,
+        "grip_guard": True,
         "square_above": 0.080,
         "scripted_rake": False,
     }
@@ -401,14 +407,15 @@ def test_build_world_checks_and_warms_the_server_before_it_connects_the_arm():
     ]
 
 
-def test_the_client_takes_its_cameras_at_the_call_and_the_arm_after_it(
+def test_the_client_has_its_pictures_before_it_waits_and_takes_the_arm_at_the_call(
     tmp_path, capsys, monkeypatch
 ):
     tree = ast.parse(SCRIPT.read_text())
     build = next(n for n in tree.body if getattr(n, "name", None) == "build_world")
     body = [ast.unparse(statement) for statement in build.body]
-    words = ("server.warm_up()", "stand_by(", "open_sources(", "first_pictures(", ".arm')")
+    words = ("server.warm_up()", "open_sources(", "new_pictures(", "stand_by(", ".arm')")
     order = [next(i for i, text in enumerate(body) if word in text) for word in words]
+    assert "new_pictures(" in body[order[-1]].split(".arm')")[1]  # and again at the call
     assert order == sorted(order)
     assert order[-1] < next(i for i, text in enumerate(body) if "connect_arm(" in text)
     assert real_eval_heap.parse_args(ARGS).wait_for == ""  # as every run so far
@@ -441,15 +448,23 @@ def test_a_camera_without_a_picture_is_refused_before_the_arm_is_taken():
     def camera(frame):
         return SimpleNamespace(frames=SimpleNamespace(get=lambda: frame), error="no frame")
 
-    real_eval_heap.first_pictures(0.0, overhead=camera(1), wrist=camera(1))
-    with pytest.raises(EvalFailure) as err:
-        real_eval_heap.first_pictures(0.0, overhead=camera(1), wrist=camera(None))
-    assert err.value.reason == "camera" and "THE WRIST CAMERA" in err.value.detail
+    live = SimpleNamespace(
+        frames=SimpleNamespace(get=lambda: SimpleNamespace(arrival_mono_ns=time.monotonic_ns())),
+        error=None,
+    )
+    hung = SimpleNamespace(arrival_mono_ns=time.monotonic_ns())
+    real_eval_heap.new_pictures(1.0, overhead=live, wrist=live)
+    for frame in (None, hung):  # it opened and sent nothing, or stopped since its last picture
+        with pytest.raises(EvalFailure) as err:
+            real_eval_heap.new_pictures(0.0, overhead=live, wrist=camera(frame))
+        assert err.value.reason == "camera" and "THE WRIST CAMERA" in err.value.detail
 
 
 def test_the_client_looks_at_the_shelf_before_it_moves(capsys):
     boxes = [(0.1, 0.2, 0.0), (0.2, 0.2, 0.0), (0.1, -0.2, 0.0), (0.2, -0.2, 0.0)]
-    answers = iter([([(0.15, 0.0)], []), ([(0.15, 0.0), (0.2, 0.05)], [])])
+    nothing = {"detections": []}
+    beyond = {"detections": [], "outside": [[0.267, 0.051]]}
+    answers = iter([([(0.15, 0.0)], nothing), ([(0.15, 0.0), (0.2, 0.05)], beyond)])
     moves, margins = [], []
 
     def warm_up(margin):
@@ -466,9 +481,10 @@ def test_the_client_looks_at_the_shelf_before_it_moves(capsys):
     real_eval_heap.look(env, 2)  # the second picture shows both bricks
     first, second = capsys.readouterr().out.splitlines()
     assert first.startswith("NO look: 1 bricks, not 2") and second.startswith("GOOD look")
-    assert second.endswith("the camera moved by 3 px since its calibration, corrected")
+    assert "the camera moved by 3 px since its calibration, corrected" in second
+    assert second.endswith("pull them 3 cm toward the arm") and "1 MORE" in second
     assert margins == [0.0, shelf.BESIDE_M]  # the slower question only after a NO
-    backend.warm_up = lambda margin: ([], [])
+    backend.warm_up = lambda margin: ([], nothing)
     with pytest.raises(EvalFailure) as err:
         real_eval_heap.look(env, 0)
     assert err.value.reason == "look" and "no brick" in err.value.detail

@@ -379,16 +379,25 @@ LOOP_SWITCHES = (
     "release_handoff",
     "snap_measured",
     "glide",
+    "close_on",
+    "grip_guard",
 )
 """The heap loop's protocol switches (core.loop.rollout); the client records them in the
 payload's inference block under "loop", and the cache matches on them. ``carry_guard`` (MS7g),
-``pi05_prompt`` and ``release_handoff`` (MS7i), ``snap_measured`` and ``glide`` are recorded only when
-on, so a payload without one ran with it off. The last three reach the client through
---client_flags."""
-LOOP_SETTINGS = ("rake_cap", "retry_noise_at", "carry_limit")
+``pi05_prompt`` and ``release_handoff`` (MS7i), ``snap_measured``, ``glide``, ``close_on`` and
+``grip_guard`` are recorded only when on, so a payload without one ran with it off. The last five
+reach the client through --client_flags."""
+LOOP_SETTINGS = (
+    "rake_cap",
+    "retry_noise_at",
+    "carry_limit",
+    "lift_limit",
+    "up_limit",
+    "late_look",
+)
 """The heap loop's integer settings, recorded and matched like the switches; 0 is off.
-``retry_noise_at`` (MS7h) and ``carry_limit`` reach the client through --client_flags, as
---replan_on_switch does, and are recorded only when on."""
+``retry_noise_at`` (MS7h), ``carry_limit``, ``lift_limit``, ``up_limit`` and ``late_look`` reach the
+client through --client_flags, as --replan_on_switch does, and are recorded only when on."""
 LOOP_MARGINS = {
     "guard_margin": 0.010,
     "level_desk": 0.0,
@@ -465,6 +474,8 @@ STRESS_KNOBS = (
     "camera_spread",
     "desk_drop",
     "desk_row",
+    "part_looks",
+    "sparse_turned",
 )
 """``maker_arm_lab.mj.stress.STRESS_KNOBS`` (MS7j, MS7k, the rig view and the desk), copied and
 pinned by the test. The knobs reach the MuJoCo heap client through --client_flags and are

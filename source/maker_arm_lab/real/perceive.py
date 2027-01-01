@@ -38,6 +38,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import sys
+import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -120,6 +121,7 @@ class WorkerClient:
         self._socket = zmq.Context.instance().socket(zmq.REQ)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.connect(endpoint)
+        self._busy = threading.Lock()
         header, _ = self.call("hello", {"protocol": proto.PROTOCOL_VERSION})
         self.worker_id = str(header.get("worker_id", ""))
         self.serves = tuple(header.get("serves", ()))
@@ -133,21 +135,25 @@ class WorkerClient:
         timeout_ms: int | None = None,
     ):
         """``timeout_ms`` replaces the client's own for this one call."""
-        self._socket.setsockopt(zmq.RCVTIMEO, int(timeout_ms or self._timeout_ms))
-        proto.send_message(self._socket, {"type": kind, **(header or {})}, arrays)
-        try:
-            reply, out = proto.recv_message(self._socket)
-        except zmq.Again as err:
-            raise WorkerError(f"{kind}: no reply within the timeout") from err
-        except ValueError as err:
-            raise WorkerError(f"{kind}: malformed reply frame: {err}") from err
-        expected = {"hello": "hello_ack", "shutdown": "shutdown_ack"}.get(kind, kind)
-        if reply.get("type") != expected:
-            raise WorkerError(f"{kind}: {reply}")
+        with self._busy:
+            self._socket.setsockopt(zmq.RCVTIMEO, int(timeout_ms or self._timeout_ms))
+            proto.send_message(self._socket, {"type": kind, **(header or {})}, arrays)
+            try:
+                reply, out = proto.recv_message(self._socket)
+            except zmq.Again as err:
+                raise WorkerError(f"{kind}: no reply within the timeout") from err
+            except ValueError as err:
+                raise WorkerError(f"{kind}: malformed reply frame: {err}") from err
+            expected = {"hello": "hello_ack", "shutdown": "shutdown_ack"}.get(kind, kind)
+            if reply.get("type") != expected:
+                raise WorkerError(f"{kind}: {reply}")
         return reply, out
 
     def close(self) -> None:
-        self._socket.close(0)
+        """A call on another thread ends first: zmq aborts the process when its socket is closed under a
+        call, and a Ctrl-C during a late look then cost the run's records."""
+        with self._busy:
+            self._socket.close(0)
 
 
 FEW_HIDDEN = 5
@@ -194,7 +200,8 @@ class Hidden:
         pose = Pose.from_pos_quat(cam["pose"]["pos"], cam["pose"]["quat"])
         self._down = np.array([0.0, 0.0, env.base_z])
         poses = env.overhead_arm() if look.arm is None else look.arm
-        self._covers = lambda p: backend.arm_shape.covers(p - self._down, camera, pose, poses)
+        covers = backend.arm_shape.outline(camera, pose, poses)
+        self._covers = lambda p: covers(p - self._down)
         (cx, cy), (lx, ly) = env.rig.tray_centre, env.rig.tray_interior
         area = Detection((cx, cy, 0.0), (1.0, 0.0, 0.0, 0.0), (lx, ly, 0.0), "", -1)
         self.area = np.asarray(self._covers(self._grid(area)), bool)
@@ -225,6 +232,8 @@ class RealPerceiver:
         """The size in each slot of the last perceive call. The loop perceives only to select, so
         through a cycle these are the ones its target was selected from."""
         self._seen: list[Detection] = []
+        self._kept: list[Detection] = []
+        """Those of ``_seen`` that the last look did not show, because the arm hid their places."""
         self._unseen = np.True_
         """The points of the area (``Hidden.area``) that no look has seen since something may have come
         to lie there. A place that a look saw empty stays empty while the last cycle let go of its part
@@ -268,6 +277,20 @@ class RealPerceiver:
             self.backend.env.trip("boxes", str(err))
         view.put_scene((), self._box_poses)
 
+    def forget(self, tried: bool) -> bool:
+        """The wrist camera found nothing at the target's place. True: the part is taken for gone, and
+        the next look reads every place again. So it is when that place came from memory, because the
+        arm hid it in the last look, or when the jaws closed there before (``tried``). A part in plain
+        view stays: the wrist look misses one in 25. On 2027-01-01 the hand pushed a brick aside and
+        then went down at its old place five times in two tries, while the wrist camera found nothing
+        six times."""
+        place = self.backend.env.marker_points[0].tolist()
+        if not tried and not any(_near(d, [place]) for d in self._kept):
+            return False
+        self._seen = [d for d in self._seen if not _near(d, [place])]
+        self._unseen = np.True_
+        return True
+
     def put_off(self) -> bool:
         """Put the next look off if the arm still hides most of what no look of the streak saw. It
         takes the arm's place of this step and the camera's of the last look, and no picture."""
@@ -309,9 +332,10 @@ class RealPerceiver:
         # A part under the arm is unknown, not gone: it stays where the last look saw it, unless
         # it was the target (the frozen marker) of a cycle that lifted it.
         gone = [self.backend.env.marker_points[0].tolist()] if self.took else []
-        seen += [
+        self._kept = [
             d for d in self._seen if hidden(d) and not _near(d, [*gone, *(s.centre for s in seen)])
         ]
+        seen += self._kept
         self.not_parts += sum(hidden(d) for d in named)
         detections = [replace(d, sim_index=j) for j, d in enumerate(seen[: self.backend.num_slots])]
         empty = not detections and not self._seen
@@ -482,11 +506,14 @@ class RealPerception:
         num_slots: int,
         read_lift: bool = True,
         ahead: bool = False,
+        late: bool = False,
     ):
         self.env, self.client, self.num_slots = env, client, int(num_slots)
         self.read_lift = read_lift
         self.ahead = ahead
         """Whether the next selection's picture is taken while the arm carries (``look_ahead``)."""
+        self.late = late
+        """Whether the arm goes on while the look after a stow is read (``ask_look``)."""
         self._pool = ThreadPoolExecutor(1)
         self._ahead: OverheadLook | None = None
         self._call: Future | None = None
@@ -553,10 +580,24 @@ class RealPerception:
             for p, c, side in zip(pick, env.rig.tray_centre, env.rig.tray_interior)
         ):
             return
+        self._send(env, rig, i)
+
+    def _send(self, env, rig, i: int) -> None:
+        """Take the picture of the next look now, with the arm's place in it, and let the worker read
+        it while the arm goes on."""
         self._settle()
         look = self._picture(env, rig, i)
         call = self.submit("parts", look.header, look.arrays)
         self._ahead = replace(look, arm=env.overhead_arm(), reply=call)
+
+    def ask_look(self, env, rig, i: int) -> bool:
+        """Whether the next look can be taken without a wait. The loop asks at each step from the
+        release on. The first time the picture goes out, and then the hand goes on until the answer is
+        in. In run 12 of the first arm (2027-01-01) the hand stood over the box for it, 1.2 s."""
+        if self.late and self._ahead is None:
+            self.env.ticks.note_perception()
+            self._send(env, rig, i)
+        return self._ahead is None or self._ahead.reply.done()
 
     def drop_look(self) -> None:
         """Forget the look taken ahead: the carry lost its part, which now lies somewhere else."""
@@ -588,13 +629,13 @@ class RealPerception:
             self.env.trip("perception", f"lift class {cls!r}")
         return str(cls), 0
 
-    def warm_up(self, margin: float = 0.0) -> tuple[list, list]:
+    def warm_up(self, margin: float = 0.0) -> tuple[list, dict]:
         """Before the first tick: one ``parts`` call, and the boxes, each kept from the first picture
         that shows it. The first call of a freshly started worker took 1.3 s (2026-12-30), over the
         cap of a perception tick. Nothing moves from here to the first look, which takes this answer.
 
-        Returns the places of the parts, and of those that lie up to ``margin`` beside the picking
-        area. With 3 cm of it the worker takes 2.0 s and not 1.2 (2027-01-01)."""
+        Returns the places of the parts, and the worker's reply with what lies up to ``margin`` beside
+        the picking area. With 3 cm of it the worker takes 2.0 s and not 1.2 (2027-01-01)."""
         frame = self.env.overhead_frame()
         header = {**frame.header, "margin": margin} if margin else frame.header
         try:
@@ -614,7 +655,7 @@ class RealPerception:
         self._ahead = OverheadLook(frame.header, frame.arrays, (math.nan,) * 3, reply=call)
         seen = answer[0]
         parts = [d["centre"] for d in seen["detections"] if self.env.rig.may_lie(d["size"])]
-        return parts, seen.get("outside", [])
+        return parts, seen
 
     def answer(self, reply: Future):
         """The worker's answer to a look taken ahead. The arm holds while it is on its way."""

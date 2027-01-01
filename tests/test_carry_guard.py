@@ -2,19 +2,31 @@
 perceived carry of a still guard, the refusals and the switch-off pin. The no-truth test of the
 carry entry is ``test_perceived_loop.test_no_decision_reads_the_truth`` (``_carry_scene``)."""
 
+import itertools
 import json
 import math
+from types import SimpleNamespace
 from typing import ClassVar
 
+import mujoco
 import pytest
 import torch
 
 from helpers import load_script
-from maker_arm_lab.core import desk_boxes, grasp, loop, parts
+from maker_arm_lab.core import desk_boxes, grasp, loop, oracle, parts
 from maker_arm_lab.core.hold import MIN_EXCESS
+from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import CARRY_VIA_POINT, OracleRig
 from test_classifier_loop import SWITCHES, _classifier, _scene
 from test_ms7f_stack import _gate_argv, ge
-from test_perceived_loop import ZERO, _carry_scene, _rollout, _run, _teacher_scene
+from test_perceived_loop import (
+    ZERO,
+    _carry_scene,
+    _env_and_rig,
+    _rollout,
+    _run,
+    _Teacher,
+    _teacher_scene,
+)
 from test_run_gate_eval import _heap_payload
 from test_thin_snap import _same
 
@@ -157,18 +169,40 @@ class _Detector(loop.HoldDetector):
 
 def test_an_air_stall_with_a_held_part_hands_it_to_the_rig(monkeypatch):
     """A stall read while the detector holds a lifted part hands the part to the rig with no
-    guard step. At zero noise the first carry is the teacher's own and the rig places it; a
-    later one starts beside box 2 bound for box 1 across the base, where only the leg by way of
-    ``CARRY_VIA_POINT`` plans (it was declined without it), and the jaws it takes are already
-    empty there, so it ends lifted_lost."""
+    guard step. At zero noise the first carry is the teacher's own and the rig places it. A
+    later one starts over box 2 bound for box 1 across the base. The jaws it takes are already
+    empty there, so its hold ends over the box where it starts."""
     _Detector.made = []
     monkeypatch.setattr(loop, "HoldDetector", _Detector)
     monkeypatch.setattr(loop, "AirStall", _StalledWhileLifted)
     on, _ = _run(_teacher_scene, monkeypatch, noise_scales=ZERO, carry_guard=True)
     rows = on["episodes"][0]["cycle_census"]
     handed = [row for row in rows if row["handoff"] is not None]
-    assert [row["handoff"] for row in handed] == ["placed", "lifted_lost"], rows
-    assert all(row["guard_steps"] == 0 for row in handed)
+    assert [row["handoff"] for row in handed] == ["placed", "placed"], rows
+    assert handed[0]["guard_steps"] == 0 and handed[0]["release_place"] == "right_box"
+
+
+def test_a_carry_that_does_not_plan_goes_by_way_of_the_via_point(monkeypatch):
+    """The leg to the box is refused once, so the rig goes to ``CARRY_VIA_POINT`` first and from there
+    to the box."""
+    env, rig = _env_and_rig()
+    plan, goals = OracleRig._plan_carry, []
+
+    def refused_once(self, i, goal, *args, **kwargs):
+        goals.append(goal.target_pos.tolist())
+        return (None, 0.0, False) if len(goals) == 1 else plan(self, i, goal, *args, **kwargs)
+
+    monkeypatch.setattr(OracleRig, "_plan_carry", refused_once)
+    rig.idle[0] = True
+    box = (0.201, -0.192, 0.10)
+    carry = (box, 0.0145, SimpleNamespace(holding=True))
+    assert rig.resume(0, scene=rig.snapshot(0), carry=carry)
+    for _ in range(600):
+        if len(goals) == 3:
+            break
+        rig.step()
+    assert goals == [pytest.approx(p) for p in (box, CARRY_VIA_POINT, box)]
+    env.close()
 
 
 class _Hovering(loop.AirStall):
@@ -304,6 +338,27 @@ def test_the_rollout_refuses_a_retry_noise_at_without_its_guard_or_its_flag(monk
         assert err.value.reason == "retry_noise_at", kwargs
 
 
+def test_the_rigs_carry_starts_at_the_lean_of_the_hand(monkeypatch):
+    """A policy's carry near its box, as on the real arm at 10:38:50 of 2027-01-01: the tool leans
+    21 degrees toward the box. The first heading has to plan, with no ladder and no fallback."""
+    env, rig = _env_and_rig()
+    d, joints = env.datas[0], list(env.handles.joint_qpos)
+    d.qpos[joints[:6]] = [math.radians(v) for v in (40, -84, 76, -52, -3, -26)]
+    mujoco.mj_forward(env.models[0], d)
+    env.scene["robot"].refresh(0)
+    plan, headings = OracleRig._plan_cartesian, []
+    monkeypatch.setattr(
+        OracleRig,
+        "_plan_cartesian",
+        lambda self, *a, **k: headings.append(a[8]) or plan(self, *a, **k),
+    )
+    rig.idle[0] = True
+    carry = ((0.201, -0.192, 0.0663), 0.0145, SimpleNamespace(holding=True))
+    assert rig.resume(0, scene=rig.snapshot(0), carry=carry)
+    assert len(headings) == 1 and rig.stats[0]["direct_legs"] == 0
+    env.close()
+
+
 def test_a_part_held_past_the_carry_limit_goes_to_the_rigs_carry(monkeypatch):
     """The teacher carries each part in far under 300 steps, so that limit changes no step. Twenty
     steps are over in the middle of the first carry: the rig takes the part there and sets it down
@@ -324,6 +379,241 @@ def test_a_part_held_past_the_carry_limit_goes_to_the_rigs_carry(monkeypatch):
             _rollout(env, rig, policy, budget=budget, perceived=True, **kwargs)
         env.close()
         assert err.value.reason == "carry_limit", kwargs
+
+
+class _GripsAndStays(_Teacher):
+    """The teacher, but its row stays as it was once it closed on the first part for 12 steps."""
+
+    shut, row = 0, None
+
+    def step(self, *args, **kwargs):
+        row = self.row if self.row is not None else super().step(*args, **kwargs)
+        self.shut += row[0, 6] < 0.03  # m, and it lands on this part with the jaws 0.04 m open
+        if self.shut == 12:
+            self.row = row.copy()
+        return row
+
+
+def _stuck_scene(monkeypatch):
+    env, rig, _, budget, switches = _teacher_scene(monkeypatch)
+    return env, rig, _GripsAndStays(env, rig.oracle_factory), budget, switches
+
+
+def test_a_part_gripped_and_not_lifted_goes_to_the_rig(monkeypatch):
+    """The first real arm's policy gripped a brick and asked for no rise in 665 steps (2027-01-01).
+    The rig takes the part after 45 such steps, lifts it straight up and sets it down in its box."""
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 600)
+    switches = {"noise_scales": ZERO, "carry_guard": True}
+    picks, entered, planned = [], OracleRig._enter_phase, []
+
+    def enter(rig, i, scene, **kwargs):
+        entered(rig, i, scene, **kwargs)
+        if rig.carries[i] is not None and rig.goals[i].target_pos is not None:
+            picks.append((rig.pick_point(i).tolist(), rig.goals[i].target_pos.tolist()))
+
+    def clocked(mp):  # an env whose ticks have a cap, as the real arm's: each leg's plan is noted
+        scene = _stuck_scene(mp)
+        scene[0].ticks = SimpleNamespace(note_plan=lambda: planned.append(1))
+        return scene
+
+    monkeypatch.setattr(OracleRig, "_enter_phase", enter)
+    ep = _run(clocked, monkeypatch, **switches, lift_limit=45)[0]["episodes"][0]
+    assert len(planned) >= len(picks) > 1
+    assert ep["cycle_census"][0]["handoff"] == "placed" and ep["cycle_classes"][0] == "stowed"
+    (start, up), (top, box) = picks[:2]
+    assert up[:2] == pytest.approx(start[:2], abs=1e-4) and start[2] < 0.02
+    assert up[2] == pytest.approx(oracle.LIFT_HEIGHT) and top == pytest.approx(up, abs=0.01)
+    assert math.dist(box[:2], up[:2]) > 0.05
+    off = _run(_stuck_scene, monkeypatch, **switches)[0]["episodes"][0]
+    assert off["cycle_census"][0]["handoff"] is None and off["cycle_reasons"][0] == "budget"
+
+
+def test_only_a_hold_of_closed_jaws_counts_for_the_lift_limit():
+    """On the real arm jaws that close to their waiting width read as held high over the shelf
+    (2027-01-01). Here that hold goes on into the grip."""
+    cycle = loop.Cycle(ordinal=1, target=0, start_step=0, stowed_before=set())
+    for step in range(95):
+        assert loop.flat_hold_step(cycle, False, True, 0.12 - 0.001 * step) == 0
+    low = [loop.flat_hold_step(cycle, True, True, z) for z in (0.030, 0.020, 0.012, 0.012, 0.021)]
+    assert low == [1, 2, 3, 4, 5]  # the jaws close on the way down, and then 9 mm are no rise yet
+    assert (
+        loop.flat_hold_step(cycle, True, True, 0.023) == 0
+    )  # the rise, under the hold's first height
+    assert loop.flat_hold_step(cycle, True, False, 0.012) == 0  # closed on nothing
+    assert loop.flat_hold_step(cycle, True, True, 0.012) == 1
+
+
+def test_a_lift_limit_past_every_grip_changes_no_step(monkeypatch):
+    """The teacher holds each part for 55 to 58 steps before its rise begins."""
+    switches = {"noise_scales": ZERO, "carry_guard": True}
+    off, off_served = _run(_teacher_scene, monkeypatch, **switches)
+    on, on_served = _run(_teacher_scene, monkeypatch, **switches, lift_limit=75)
+    assert on["inference"]["loop"].pop("lift_limit") == 75
+    assert on == off and _same(on_served, off_served)
+    env, rig, policy, budget, _ = _teacher_scene(monkeypatch)
+    with pytest.raises(loop.EvalFailure, match="lift_limit"):
+        _rollout(env, rig, policy, budget=budget, perceived=True, lift_limit=75)
+    env.close()
+
+
+class _LetsGo(_Teacher):
+    """The teacher, but it opens the jaws for 15 steps once it raised the first part by 2 cm."""
+
+    low, left = math.inf, 15
+
+    def step(self, *args, **kwargs):
+        row = super().step(*args, **kwargs)
+        z = float(self.rig.pick_point(0)[2])
+        self.low = min(self.low, z) if row[0, 6] < 0.03 else math.inf
+        if self.left and (self.left < 15 or z > self.low + 0.02):
+            self.left -= 1
+            row[0, 6] = 2.0 * loop.GRIPPER_OPEN_POS
+        return row
+
+
+def test_a_part_let_go_on_its_way_up_stays_gripped_and_goes_to_the_rig(monkeypatch):
+    """The pi0.5 policy lets a white or clear brick go a few centimetres up (2027-01-01). Without
+    the rule the part falls. With it the rig lifts the part on and sets it down in its box."""
+
+    def scene(monkeypatch):
+        env, rig, _, budget, switches = _teacher_scene(monkeypatch)
+        return env, rig, _LetsGo(env, rig.oracle_factory), budget, switches
+
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 600)
+    switches = {"noise_scales": ZERO, "carry_guard": True}
+    off, off_served = _run(scene, monkeypatch, **switches)
+    on, on_served = _run(scene, monkeypatch, **switches, grip_guard=True)
+    assert "grip_guard" not in off["inference"]["loop"]
+    assert on["inference"]["loop"]["grip_guard"] is True
+    off, on = off["episodes"][0], on["episodes"][0]
+    fell, kept = off["cycle_census"][0], on["cycle_census"][0]
+    assert fell["handoff"] is None and "grip_guard" not in fell and not fell["lift_detected"]
+    assert kept["handoff"] == "placed" and kept["grip_guard"] is True
+    assert on["cycle_classes"][0] == "stowed" and off["cycle_classes"][0] != "stowed"
+    # The step that asks for open jaws is the first that differs, and it is served closed.
+    jaws = [[float(step[-1][6]) for step in served] for served in (off_served, on_served)]
+    opened, closed = next(pair for pair in zip(*jaws) if pair[0] != pair[1])
+    assert opened > 0.1 and closed < 0.03
+
+
+class _HoversLow(_Teacher):
+    """The teacher, but its row stays as it was once it raised the first part by 2 cm."""
+
+    low, row = math.inf, None
+
+    def step(self, *args, **kwargs):
+        if self.row is None:
+            row = super().step(*args, **kwargs)
+            z = float(self.rig.pick_point(0)[2])
+            self.low = min(self.low, z) if row[0, 6] < 0.03 else math.inf
+            if z <= self.low + 0.02:
+                return row
+            self.row = row.copy()
+        return self.row
+
+
+def test_a_part_held_low_past_the_up_limit_goes_to_the_rig(monkeypatch):
+    """The pi0.5 policy held a part 20 to 36 mm up to the end of the cycle (2027-01-01). The lift
+    had begun and the jaws stayed closed, so neither ``lift_limit`` nor ``grip_guard`` saw it."""
+
+    def scene(monkeypatch):
+        env, rig, _, budget, switches = _teacher_scene(monkeypatch)
+        return env, rig, _HoversLow(env, rig.oracle_factory), budget, switches
+
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 600)
+    switches = {"noise_scales": ZERO, "carry_guard": True, "lift_limit": 75, "grip_guard": True}
+    off = _run(scene, monkeypatch, **switches)[0]["episodes"][0]
+    assert off["cycle_census"][0]["handoff"] is None and off["cycle_reasons"][0] == "budget"
+    on = _run(scene, monkeypatch, **switches, up_limit=120)[0]
+    assert on["inference"]["loop"]["up_limit"] == 120
+    ep = on["episodes"][0]
+    assert ep["cycle_census"][0]["handoff"] == "placed" and ep["cycle_classes"][0] == "stowed"
+    assert ep["cycle_census"][0]["grip_guard"] is False
+
+
+def test_an_up_limit_past_every_lift_changes_no_step(monkeypatch):
+    switches = {"noise_scales": ZERO, "carry_guard": True}
+    off, off_served = _run(_teacher_scene, monkeypatch, **switches)
+    on, on_served = _run(_teacher_scene, monkeypatch, **switches, up_limit=120)
+    assert on["inference"]["loop"].pop("up_limit") == 120
+    assert on == off and _same(on_served, off_served)
+    env, rig, policy, budget, _ = _teacher_scene(monkeypatch)
+    with pytest.raises(loop.EvalFailure, match="up_limit"):
+        _rollout(env, rig, policy, budget=budget, perceived=True, up_limit=120)
+    env.close()
+
+
+def test_the_grip_guard_changes_no_step_of_a_teacher_that_never_lets_go(monkeypatch):
+    switches = {"noise_scales": ZERO, "carry_guard": True}
+    off, off_served = _run(_teacher_scene, monkeypatch, **switches)
+    on, on_served = _run(_teacher_scene, monkeypatch, **switches, grip_guard=True)
+    assert on["inference"]["loop"].pop("grip_guard") is True
+    assert not any(row.pop("grip_guard") for row in on["episodes"][0]["cycle_census"])
+    assert on == off and _same(on_served, off_served)
+
+
+def test_closed_jaws_that_hold_nothing_close_on_to_a_narrower_part():
+    """The jaws of the real arm on 2027-01-01, one step behind the command. A 2x4 that lies flat stops
+    them at 12.1 mm, and one on its long side at 10.2 mm, under a close at 9.8 mm."""
+
+    plain = grasp.close_gap(0.0158)
+
+    def row(width):
+        return [0.2, 0.0, 0.0048, 1.0, 0.0, width, 0.0048]  # its top lies 9.6 mm over the desk
+
+    def close(part, gap=plain, width=0.0158, height=0.005):
+        """The commands served from the waiting gap on, and the detector after them."""
+        cycle = loop.Cycle(ordinal=1, target=0, start_step=0, stowed_before=set())
+        detector, last, served = loop.HoldDetector(), 0.0163, []
+        for command in (0.0163, 0.0137, *[gap] * 23):
+            detector.update(max(part, last), last, 0.005)
+            last = loop.closed_on_gap(cycle, detector, command, row(width), height, last)
+            served.append(last)
+        return served, detector, cycle
+
+    flat, detector, cycle = close(0.0121)
+    assert flat[2:] == [plain] * 23 and cycle.close_on is None and detector.holding
+    side, detector, cycle = close(0.0102)
+    assert side[2:5] == [plain] * 3 and detector.holding  # it begins once the jaws stand still
+    assert side[9] == side[-1] == pytest.approx(0.0102 - loop.CLOSE_ON_GRIP, abs=0.001)
+    assert all(a - b <= loop.CLOSE_ON_STEP + 1e-9 for a, b in itertools.pairwise(side[2:]))
+    assert (
+        loop.closed_on_gap(cycle, detector, 0.030, row(0.0158), 0.005, side[-1]) == 0.030
+    )  # the jaws open
+    assert cycle.close_on is None
+    empty, detector, _ = close(0.0)
+    assert empty[-1] == loop.CLOSE_ON_MIN and not detector.holding
+    assert close(0.0, gap=0.002)[0][-1] == 0.002  # the policy's own tighter close
+    assert close(0.0, width=0.0)[0][-1] == plain  # no served row
+    assert close(0.0, height=0.019)[0][-1] == loop.CLOSE_ON_MIN
+    assert close(0.0, height=0.028)[0][-1] == plain  # the last try's command, high over the shelf
+
+
+class _Touches(_Teacher):
+    """The teacher, but it closes only to 1 mm under the first part's 30 mm."""
+
+    def step(self, *args, **kwargs):
+        row = super().step(*args, **kwargs)
+        if row[0, 6] < 0.030:
+            row[0, 6] = max(row[0, 6], 0.029)
+        return row
+
+
+def test_a_part_that_the_close_only_touches_is_gripped_with_close_on(monkeypatch):
+    def scene(monkeypatch):
+        env, rig, _, budget, switches = _teacher_scene(monkeypatch)
+        return env, rig, _Touches(env, rig.oracle_factory), budget, switches
+
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 750)
+    switches = {"noise_scales": ZERO, "squeeze_floor": False, "dwell_close": False}
+    off = _run(scene, monkeypatch, **switches)[0]
+    on = _run(scene, monkeypatch, **switches, close_on=True)[0]
+    assert (
+        "close_on" not in off["inference"]["loop"] and on["inference"]["loop"]["close_on"] is True
+    )
+    off, on = (run["episodes"][0]["cycle_census"][0] for run in (off, on))
+    assert not off["hold_detected"] and off["closed_steps"] > 50
+    assert on["hold_detected"] and on["lift_detected"]
 
 
 def test_a_margin_past_the_boxs_half_width_guards_the_teachers_centre_release(monkeypatch):
@@ -390,7 +680,8 @@ def test_a_release_on_the_rim_band_goes_to_the_rig_at_once(monkeypatch):
     assert all(row["guard_rim_steps"] == 1 for row in rows)
     assert [row["handoff"] for row in rows] == ["placed"] * (len(rows) - 1) + ["carrying"]
     assert ep["done_reason"] == "all_stowed"
-    assert ep["bricks_stowed"] > off["episodes"][0]["bricks_stowed"]
+    assert ep["bricks_stowed"] == off["episodes"][0]["bricks_stowed"]
+    assert ep["steps"] < off["episodes"][0]["steps"]
     assert on["inference"]["loop"]["release_handoff"] is True
     base, base_served = _run(_teacher_scene, monkeypatch, **switches)
     same, same_served = _run(_teacher_scene, monkeypatch, **switches, release_handoff=True)
@@ -407,17 +698,18 @@ def test_a_drop_off_every_box_keeps_the_stall_with_the_switch_on(monkeypatch):
     assert _without_rim(on) == off and _same(on_served, off_served)
 
 
-def test_the_rollout_and_the_client_refuse_the_release_handoff_without_the_guard(
-    monkeypatch, capsys
+@pytest.mark.parametrize("switch", ["release_handoff", "grip_guard"])
+def test_the_rollout_and_the_client_refuse_a_handoff_rule_without_the_guard(
+    switch, monkeypatch, capsys
 ):
     env, rig, policy, budget, _ = _teacher_scene(monkeypatch)
     with pytest.raises(loop.EvalFailure) as err:
-        _rollout(env, rig, policy, budget=budget, perceived=True, release_handoff=True)
+        _rollout(env, rig, policy, budget=budget, perceived=True, **{switch: True})
     env.close()
-    assert err.value.reason == "release_handoff"
+    assert err.value.reason == switch
     module = load_script("mj_eval_heap")
     with pytest.raises(SystemExit) as exit_info:
-        module.main(HEAP + ["--perceived", "--release_handoff"])
+        module.main(HEAP + ["--perceived", f"--{switch}"])
     assert exit_info.value.code == 2
     out = capsys.readouterr().out.strip().splitlines()
     assert len(out) == 1 and out[0].startswith("EVAL_FAIL ") and "--carry_guard" in out[0], out
@@ -617,8 +909,9 @@ def test_the_supervisor_forwards_the_guard_margin_and_splits_the_cache_on_it(tmp
     assert not hit(cfg, recorded | {"guard_margin": 0.03})
 
 
-def test_the_release_handoff_reaches_the_rollout_and_splits_the_supervisors_cache(
-    tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize("switch", ["release_handoff", "grip_guard"])
+def test_a_handoff_rule_reaches_the_rollout_and_splits_the_supervisors_cache(
+    switch, tmp_path, monkeypatch, capsys
 ):
     module = load_script("mj_eval_heap")
     monkeypatch.setattr(module.policy_client, "ServerPolicy", lambda server: _Policy())
@@ -633,18 +926,18 @@ def test_the_release_handoff_reaches_the_rollout_and_splits_the_supervisors_cach
         return {}
 
     guard = ["--perceived", "--carry_guard", "--guard_margin", "0.025"]
-    for argv, on in ((guard + ["--release_handoff"], True), (guard, False)):
+    for argv, on in ((guard + [f"--{switch}"], True), (guard, False)):
         assert module.main(HEAP + argv, run=run) == 0
         assert capsys.readouterr().out.strip().splitlines()[-1].startswith("EVAL_OK ")
-        assert seen.pop()["release_handoff"] is on
+        assert seen.pop()[switch] is on
     draw = ge.make_eval_draws(1, 1)[0]
     argv = _gate_argv(tmp_path) + ["--gripper", "continuous", "--perceived", "--carry_guard"]
     plain = ge._build_cfg(ge._parse_args(argv + ["--client_flags=--guard_margin 0.025"]))
-    flags = "--client_flags=--guard_margin 0.025 --release_handoff"
+    flags = f"--client_flags=--guard_margin 0.025 --{switch}"
     cfg = ge._build_cfg(ge._parse_args(argv + [flags]))
     cmd = ge._eval_command(cfg, draw)
-    assert cmd[cmd.index("--guard_margin") + 2] == "--release_handoff"
-    assert "--release_handoff" not in ge._eval_command(plain, draw)
+    assert cmd[cmd.index("--guard_margin") + 2] == f"--{switch}"
+    assert f"--{switch}" not in ge._eval_command(plain, draw)
     served = {"n_action_steps": 50, "temporal_ensemble_coeff": None}
     path = tmp_path / "eval_000.json"
 
@@ -655,9 +948,9 @@ def test_the_release_handoff_reaches_the_rollout_and_splits_the_supervisors_cach
         return ge._cached_payload(gate, draw) is not None
 
     recorded = ge.loop_switches(plain.client_flags)
-    assert recorded.pop("release_handoff") is False  # off: not recorded
+    assert recorded.pop(switch) is False  # off: not recorded
     assert hit(plain, recorded) and not hit(cfg, recorded)
-    on = recorded | {"release_handoff": True}
+    on = recorded | {switch: True}
     assert hit(cfg, on) and not hit(plain, on)
 
 
@@ -675,6 +968,9 @@ def test_the_supervisor_forwards_the_switch_and_its_cache_key_records_it(tmp_pat
         "rake_cap": 0,
         "retry_noise_at": 0,
         "carry_limit": 0,
+        "lift_limit": 0,
+        "up_limit": 0,
+        "late_look": 0,
         **ge.LOOP_MARGINS,
     }
     served = {"n_action_steps": 50, "temporal_ensemble_coeff": None}

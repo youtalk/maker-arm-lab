@@ -1008,6 +1008,9 @@ def test_a_loop_switch_reaches_the_heap_client_once_keys_the_cache_and_needs_its
         "rake_cap": 0,
         "retry_noise_at": 0,
         "carry_limit": 0,
+        "lift_limit": 0,
+        "up_limit": 0,
+        "late_look": 0,
     }
     off |= {**ge.LOOP_MARGINS, "noise_scales": ""}
     if "--perceived" in read:
@@ -1180,6 +1183,9 @@ def test_the_ms7d_switches_and_knobs_reach_the_heap_client_and_key_the_cache(tmp
             "rake_cap": 0,
             "retry_noise_at": 0,
             "carry_limit": 0,
+            "lift_limit": 0,
+            "up_limit": 0,
+            "late_look": 0,
             **ge.LOOP_MARGINS,
         }
         assert (

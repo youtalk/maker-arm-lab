@@ -529,6 +529,11 @@ def test_an_arm_fault_or_a_stopped_loop_holds_and_never_pushes_again():
         env.step(_action())
     assert err.value.reason == "watchdog_arm" and arm.pushes == [] and arm.holds == 1
     env, arm, _ = make_env()
+    arm.state = "hot"  # a word of its own: this arm can still fold itself
+    with pytest.raises(EvalFailure) as err:
+        env.step(_action())
+    assert err.value.reason == "watchdog_hot" and arm.pushes == [] and arm.holds == 1
+    env, arm, _ = make_env()
     arm.alive = False
     with pytest.raises(EvalFailure) as err:
         env.step(_action())

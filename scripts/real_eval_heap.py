@@ -166,15 +166,27 @@ SERVED_PI05_SWITCHES = {
     "retry_noise_at": 20,
     "guard_margin": 0.020,
     "lift_budget": 300,
+    "lift_limit": 45,
+    "up_limit": 120,
+    "close_on": True,
+    "grip_guard": True,
     "square_above": 0.080,
     "scripted_rake": False,
 }
-"""S's switches, the two that the pi0.5 reads add (MS7h), and three of the rig's first runs. A try with
-no lift ends after ``lift_budget`` steps, 26 s at half pace and not 70: on the simulator 99 % of the
-first grips come by step 525 and 95 % by 291. The wrist turns to the part from ``square_above`` m
-over it on and not from 0.040, so it touches fewer parts more than 20 degrees askew: 52 of 608
-against 100 of 605. With both, 544 of 600 parts were stowed, and 542 without them. No rake: with no
-grip possible the loop would sweep the closed jaws along the desk, which no real arm has done yet."""
+"""S's switches, the two that the pi0.5 reads add (MS7h), and those of the rig's first runs. A try
+with no lift ends after ``lift_budget`` steps, 26 s at half pace and not 70: on the simulator 99 %
+of the first grips come by step 525 and 95 % by 291. The wrist turns to the part from
+``square_above`` m over it on and not from 0.040, so it touches fewer parts more than 20 degrees
+askew: 52 of 608 against 100 of 605. With both, 544 of 600 parts were stowed, and 542 without them.
+A part held for ``lift_limit`` steps with no rise begun, 3 s at half pace, goes to the rig. On the
+simulator the policy of ``pi05_flow`` began to rise after 17 steps at the median and 22 at p90. It
+stood 45 steps in 30 of 1,052 tries, each with the target in the jaws, and 16 of them ended with no
+stow. One held for ``up_limit`` steps in a row and not 5 cm up, 8 s at half pace, goes there too.
+``close_on`` grips a brick that lies on its long side, 10 mm between the jaws and not 12.
+``grip_guard`` keeps a part that the policy would let go on its way up: with white and clear bricks,
+40 % of them turned over or on a side, 189 of 200 parts went into the right box with it and 184
+without, in 200 tries and not 222. No rake: with no grip possible the loop would sweep the closed
+jaws along the desk, which no real arm has done yet."""
 PI05_FORWARD_S = 0.9
 """What a refill of the pi0.5 queue may add to a tick. It runs up to two forwards, because a still
 chunk is drawn again. One took at most 166 ms on an idle RTX 5090
@@ -294,6 +306,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="take the next selection's overhead picture while the arm carries, and not at the "
         "release, where the arm waits for it",
     )
+    parser.add_argument(
+        "--late_look",
+        action="store_true",
+        help="let the hand go on while the picture of the release is read, and not stand for it",
+    )
     parser.add_argument("--namespace", default="/conduit")
     parser.add_argument(
         "--camera_path",
@@ -312,9 +329,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--wait_for",
         default="",
         metavar="FILE",
-        help="load everything that needs neither the arm nor a camera and print CLIENT_WAITS. Once "
-        "FILE exists, with the caller's PID and the number of bricks (0: one or more), open the "
-        "cameras. Once FILE.arm exists take the arm, and refuse a shelf that is not ready",
+        help="load everything that does not need the arm, see that both cameras give pictures and "
+        "print CLIENT_WAITS. Once FILE exists, with the caller's PID and the number of bricks (0: one "
+        "or more), see it again and print CLIENT_SEES. Once FILE.arm exists take the arm, and refuse "
+        "a shelf that is not ready",
     )
     parser.add_argument("--max_wall_minutes", type=float, default=None)
     parser.add_argument(
@@ -495,9 +513,9 @@ def check_start_pose(q) -> None:
 
 def stand_by(call: Path) -> int:
     """Load what the rest of the build imports, then wait for the file ``call``. Up to here the client
-    holds no camera and is no client of the daemon. ``call`` holds the caller's PID and the number of
-    bricks, which this returns."""
-    for name in ("core.loop", "core.perception", "real.sources", "real.stand", "real.uvc"):
+    is no client of the daemon, and nothing that it refuses has cost the arm its torque. ``call`` holds
+    the caller's PID and the number of bricks, which this returns."""
+    for name in ("core.loop", "core.perception"):
         importlib.import_module(f"maker_arm_lab.{name}")
     print(f"CLIENT_WAITS {call}", flush=True)
     wait_for(call)
@@ -519,16 +537,18 @@ def end_with(caller: int) -> None:
     os.kill(os.getpid(), signal.SIGINT)
 
 
-def first_pictures(timeout_s: float = CAMERA_WAIT_S, **sources) -> None:
-    """Refuse a camera that opened and gives no picture, before the arm is taken."""
+def new_pictures(timeout_s: float = CAMERA_WAIT_S, **sources) -> None:
+    """Wait for a picture of each camera that came in after this call, and refuse a camera that gives
+    none. A camera that hangs still opens (2026-12-31, 2027-01-01)."""
+    since = time.monotonic_ns()
     end = time.monotonic() + timeout_s
     for name, source in sources.items():
-        while source.frames.get() is None:
+        while (got := source.frames.get()) is None or got.arrival_mono_ns < since:
             if time.monotonic() > end:
                 raise EvalFailure(
                     "camera",
-                    f"THE {name.upper()} CAMERA GIVES NO PICTURE ({source.error}): pull its plug "
-                    "and put it back in",
+                    f"THE {name.upper()} CAMERA GIVES NO PICTURE ({source.error}): pull its own "
+                    "plug, not the one of a hub before it, and put it back in",
                 )
             time.sleep(0.02)
 
@@ -542,13 +562,14 @@ def look(env, want: int) -> None:
     moves = getattr(env.overhead_source, "stand_moves", [])
     for n in range(LOOKS):
         before = len(moves)
-        bricks, outside = backend.warm_up(shelf.BESIDE_M if n else 0.0)
+        bricks, seen = backend.warm_up(shelf.BESIDE_M if n else 0.0)
         why, remark = [], ""
         if moves:  # one per picture, for a rig that has the shelf's edges
-            seen = [px for px in moves[before:] if px is not None]
-            moved, remark = shelf.camera_moved(seen[-1] if seen else None)
+            px = [px for px in moves[before:] if px is not None]
+            moved, remark = shelf.camera_moved(px[-1] if px else None)
             why = [moved] if moved else []
-        why += shelf.faults(backend.boxes, bricks, outside, want, env.rig)
+        why += shelf.faults(backend.boxes, bricks, seen.get("outside", []), want, env.rig)
+        remark += shelf.pull(shelf.far_edge(seen, env.rig), env.rig)
         print(shelf.verdict(why, backend.boxes, bricks, remark), flush=True)
         if not why:
             return
@@ -668,13 +689,17 @@ def build_world(args, world: dict) -> None:
     world["worker_id"] = client.worker_id
     check_worker_calls(client.serves, args.without)
     call = Path(args.wait_for).expanduser() if args.wait_for else None
-    bricks = None if call is None else stand_by(call)
     direct = args.camera_path == "direct"
     overhead, wrist = open_sources(config, args.namespace, world["closers"], view, direct)
     world["overhead"] = overhead
-    first_pictures(overhead=overhead, wrist=wrist)
+    new_pictures(overhead=overhead, wrist=wrist)
+    bricks = None
     if call is not None:
+        bricks = stand_by(call)
+        new_pictures(overhead=overhead, wrist=wrist)
+        print("CLIENT_SEES", flush=True)
         wait_for(call.with_name(call.name + ".arm"))
+        new_pictures(overhead=overhead, wrist=wrist)
     arm = world["arm"] = connect_arm(args, config, dynamics)
     start_arm(arm, config.zeros)
     env = RealEnv(
@@ -700,6 +725,7 @@ def build_world(args, world: dict) -> None:
         env.cfg.num_bricks,
         read_lift="lift" not in args.without,
         ahead=args.look_ahead,
+        late=args.late_look,
     )
     if bricks is None:
         env.perception_backend.warm_up()
@@ -746,6 +772,7 @@ def real_block(args, world: dict) -> dict:
         "worker_id": world.get("worker_id"),
         "without": args.without,
         "look_ahead": args.look_ahead,
+        "late_look": args.late_look,
         "camera_path": args.camera_path,
         "row_grid": args.row_grid,
         "marker": marker_block(env),

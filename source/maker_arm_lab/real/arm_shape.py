@@ -12,6 +12,8 @@ between them. A real part there stays where the last look saw it.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import mujoco
 import numpy as np
 
@@ -49,9 +51,11 @@ class ArmShape:
             self._points.append((g, v[np.unique((v @ way).argmax(0))]))
         self._jaws = {m.jnt_bodyid[m.joint(n).id] for n in GRIPPER_JOINT_NAMES}
 
-    def covers(self, points, camera: Pinhole, pose: Pose, poses) -> np.ndarray:
-        """(N,) bool: does the arm hide the base frame's ``points`` (N, 3) in the picture, at any of
-        ``poses``, each the six true joint angles and both jaws' positions?"""
+    def outline(self, camera: Pinhole, pose: Pose, poses) -> Callable[[np.ndarray], np.ndarray]:
+        """A test for points (N, 3) of the base frame, (N,) bool: does the arm hide them in the picture,
+        at any of ``poses``, each the six true joint angles and both jaws' positions? The arm is drawn
+        here, once. A look tests each detection, and to draw the arm for each took 0.1 to 0.2 s on a
+        Jetson Thor, in which the hand ran out of commands."""
         f = np.array([camera.fx, camera.fy])
 
         def pixels(world):
@@ -59,8 +63,7 @@ class ArmShape:
             depth = np.maximum(cam[:, 2:], 0.05)
             return cam[:, :2] / depth * f, depth
 
-        seen = pixels(np.asarray(points, dtype=np.float64))[0] @ _WAY
-        out = np.zeros(len(seen), dtype=bool)
+        edges = []
         for q in poses:
             self._data.qpos[self._qpos] = q
             mujoco.mj_kinematics(self._model, self._data)
@@ -68,9 +71,14 @@ class ArmShape:
             for g, local in self._points:
                 rot = self._data.geom_xmat[g].reshape(3, 3)
                 px, depth = pixels(local @ rot.T + self._data.geom_xpos[g])
-                reach = (px @ _WAY).max(0) + MARGIN_M * f.max() / depth.min()
-                out |= (seen <= reach).all(axis=1)
+                edges.append((px @ _WAY).max(0) + MARGIN_M * f.max() / depth.min())
                 if self._model.geom_bodyid[g] in self._jaws:
-                    hand = np.maximum(hand, reach)
-            out |= (seen <= hand).all(axis=1)
-        return out
+                    hand = np.maximum(hand, edges[-1])
+            edges.append(hand)
+        edges = np.array(edges).reshape(-1, _WAYS)  # no pose: nothing is hidden
+
+        def covers(points):
+            seen = pixels(np.asarray(points, dtype=np.float64))[0] @ _WAY
+            return (seen[:, None] <= edges).all(axis=2).any(axis=1)
+
+        return covers

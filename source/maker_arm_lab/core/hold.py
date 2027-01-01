@@ -190,6 +190,12 @@ class HoldDetector:
         self.holding = self.lifted = False
         self.started = self.lift_started = self.ended = self.lost = self.blocked = False
 
+    @property
+    def still(self) -> bool:
+        """Whether the jaws stood still over the last ``stable_steps`` readings."""
+        full = len(self.gaps) == self.stable_steps
+        return full and max(self.gaps) - min(self.gaps) <= self.stable
+
     def update(
         self, measured_gap: float, commanded_gap: float, pick_z: float, entry: bool = True
     ) -> None:
@@ -209,9 +215,7 @@ class HoldDetector:
             elif not self.lifted and pick_z - self.start_z >= self.min_rise:
                 self.lifted = self.lift_started = True
             return
-        full = len(self.gaps) == self.stable_steps
-        still = full and max(self.gaps) - min(self.gaps) <= self.stable
-        self.run = self.run + 1 if grips and still else 0
+        self.run = self.run + 1 if grips and self.still else 0
         if self.run >= self.confirm_steps and not entry:
             self.blocked = self.run == self.confirm_steps
         elif self.run >= self.confirm_steps:

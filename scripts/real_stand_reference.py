@@ -14,6 +14,11 @@ number, that high over it. Every edge in it has to stand still to the arm: the r
 arm's foot plate, but no box, no cable and no shadow. Take edges of two directions. Write ``--band=...``
 with the equals sign, for a number can start with a minus.
 
+Once things stand on the edges, for example a box at the shelf's rim, keep the points that still show
+their edge, and name pictures of the shelf as it is now, 10 or more with the arm in several places:
+
+    ... --rig rig.json --still stand_ref.npz --check look1.jpg look2.jpg ... --out stand_ref2.npz
+
 Prints exactly one ``STAND_REF_OK {points, checks}`` or ``STAND_REF_FAIL {reason}`` line and
 leaves through ``os._exit``. ``checks`` has the pixels that the view moved in each picture of
 ``--check``, null where the edges are not found.
@@ -54,7 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = TokenArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--rig", required=True)
     p.add_argument("--picture", help="as the camera gave it, not undistorted; default: take one")
-    p.add_argument("--band", type=_band, action="append", required=True, metavar="X0,X1,Y0,Y1[,H]")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--band", type=_band, action="append", metavar="X0,X1,Y0,Y1[,H]")
+    source.add_argument("--still", metavar="NPZ", help="keep its points that stay in --check")
     p.add_argument("--per_band", type=int, default=100, help="the most points of each band")
     p.add_argument("--out", required=True, help="the npz to create")
     p.add_argument("--check", nargs="*", default=[], help="pictures to find the edges in again")
@@ -98,7 +105,10 @@ def _run(args) -> tuple[str, int]:
     if rig.overhead_k is None or rig.overhead_size is None:
         detail = "the rig has no overhead_k or overhead_size: scripts/real_wrist_intrinsics.py"
         return "STAND_REF_FAIL " + json.dumps({"reason": "rig", "detail": detail}), 1
-    if not args.picture and rig.overhead_device is None:
+    if args.still and not args.check:
+        detail = "--still needs the pictures of --check"
+        return "STAND_REF_FAIL " + json.dumps({"reason": "pictures", "detail": detail}), 1
+    if args.band and not args.picture and rig.overhead_device is None:
         detail = "no --picture, and the rig has no overhead_device"
         return "STAND_REF_FAIL " + json.dumps({"reason": "rig", "detail": detail}), 1
     k = np.array(rig.overhead_k).reshape(3, 3)
@@ -114,13 +124,18 @@ def _run(args) -> tuple[str, int]:
     def read(path) -> np.ndarray:
         return flat(cv2.imread(str(Path(path).expanduser())), path)
 
-    bands = [(*b[:4], rig.desk_z + b[4]) for b in args.band]
+    raw = None
     try:
-        raw = None if args.picture else _take(rig)
-        grey = read(args.picture) if args.picture else flat(raw, "the camera's frame")
-        ref = StandReference.from_bands(grey, camera, pose, bands, args.per_band)
-        if ref.fit(grey, camera, pose) is None:
-            raise ValueError("the edges are not found again in their own picture")
+        if args.still:
+            old = StandReference.load(Path(args.still).expanduser())
+            ref = old.still([read(path) for path in args.check], camera, pose)
+        else:
+            bands = [(*b[:4], rig.desk_z + b[4]) for b in args.band]
+            raw = None if args.picture else _take(rig)
+            grey = read(args.picture) if args.picture else flat(raw, "the camera's frame")
+            ref = StandReference.from_bands(grey, camera, pose, bands, args.per_band)
+            if ref.fit(grey, camera, pose) is None:
+                raise ValueError("the edges are not found again in their own picture")
         checks = {str(path): ref.fit(read(path), camera, pose) for path in args.check}
     except (ValueError, RuntimeError) as err:
         return "STAND_REF_FAIL " + json.dumps({"reason": str(err)}), 1

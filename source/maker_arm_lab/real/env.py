@@ -481,7 +481,8 @@ class RealEnv:
         if reading is None:
             self.trip("arm", "no arm snapshot")
         if reading.state != "enabled" or not reading.alive:
-            self.trip("arm", f"the arm is {reading.state} (fault {reading.fault})")
+            reason = "hot" if reading.state == "hot" else "arm"
+            self.trip(reason, f"the arm is {reading.state} (fault {reading.fault})")
 
     def _refresh(self, reading) -> None:
         self._check_arm(reading)

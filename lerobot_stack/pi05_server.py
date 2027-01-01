@@ -124,6 +124,7 @@ from derive_vla_dataset import TASK, derived_state
 from policy_protocol import (
     ACTION_SHAPE,
     CONTEXT_KEY,
+    PLAY_ON_KEY,
     PROMPT_KEY,
     PROTOCOL_VERSION,
     REPLAN_KEY,
@@ -446,7 +447,9 @@ class SharedServer:
             line = self._lines.setdefault(lane, DelayLine(self._delay, self._refill, self._jitter))
             start = time.perf_counter()
             try:
-                due = line.due(replan)  # under background it waits for a chunk that is late
+                due = line.due(
+                    replan, arrays.get(PLAY_ON_KEY)
+                )  # under background it waits for a chunk that is late
             except Exception:  # noqa: BLE001 -- the forward failed in its thread
                 error = _error("exception", traceback.format_exc())
                 self._lines.pop(lane, None)
