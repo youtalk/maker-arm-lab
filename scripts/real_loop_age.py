@@ -16,9 +16,11 @@ two frames (``oldest``) and per camera. It also says how evenly the rows went ou
 ``due_off_ms``: the same numbers unless the run had ``--row_grid``) and which calls waited
 for a late forward.
 
-``--camera_ms`` is what a frame's arrival stamp is behind its capture (the default is the rig's
-measured 52 ms), and ``--lead_ms`` what the arm's client plays a row behind its due time (the
-default is the record's own, or 40 ms).
+A frame's arrival stamp is behind its capture by its camera's time: the rig's measured 52 ms for
+the overhead camera and 36 ms for the wrist camera (``loop_record.CAMERA_S``). ``--camera_ms``
+sets it for both cameras and ``--wrist_camera_ms`` for the wrist camera alone. ``--lead_ms`` is
+what the arm's client plays a row behind its due time (the default is the record's own, or
+40 ms).
 
 With ``--bar_first_s`` or ``--bar_last_s`` the 95th percentile of the oldest frame's age at the
 first or the last rows must not be over the bar. Prints AGE_OK or AGE_FAIL with a JSON summary
@@ -43,7 +45,8 @@ class TokenArgumentParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     parser = TokenArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--record", action="append", required=True, help="a loop record file")
-    parser.add_argument("--camera_ms", type=float, default=None)
+    parser.add_argument("--camera_ms", type=float, default=None, help="both cameras")
+    parser.add_argument("--wrist_camera_ms", type=float, default=None, help="the wrist camera")
     parser.add_argument("--lead_ms", type=float, default=None)
     parser.add_argument("--bar_first_s", type=float, default=None)
     parser.add_argument("--bar_last_s", type=float, default=None)
@@ -70,7 +73,9 @@ def judge(summary: dict, bar_first_s: float | None, bar_last_s: float | None) ->
 def run(args) -> tuple[dict, list[dict]]:
     from maker_arm_lab.real import loop_record
 
-    camera_s = loop_record.CAMERA_S if args.camera_ms is None else args.camera_ms / 1e3
+    camera_s = loop_record.camera_times(None if args.camera_ms is None else args.camera_ms / 1e3)
+    if args.wrist_camera_ms is not None:
+        camera_s["wrist"] = args.wrist_camera_ms / 1e3
     aged: list[dict] = []
     skipped: dict = {}
     leads, periods = [], set()
@@ -99,7 +104,7 @@ def run(args) -> tuple[dict, list[dict]]:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    for name in ("camera_ms", "lead_ms", "bar_first_s", "bar_last_s"):
+    for name in ("camera_ms", "wrist_camera_ms", "lead_ms", "bar_first_s", "bar_last_s"):
         value = getattr(args, name)
         if value is not None and value < 0:
             parser.error(f"--{name} must not be negative")

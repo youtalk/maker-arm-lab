@@ -37,7 +37,8 @@ def test_the_read_takes_the_lead_of_the_record(tmp_path):
     path = write(tmp_path / "a.jsonl", [*range(10), *CHUNK, *CHUNK], lead_s=0.04)
     summary, aged = age.run(args("--record", path))
     assert summary["pass"] and summary["records"] == 1 and len(aged) == 24
-    assert summary["lead_s"] == [0.04] and summary["camera_s"] == 0.052
+    assert summary["lead_s"] == [0.04]
+    assert summary["camera_s"] == {"overhead": 0.052, "wrist": 0.036}
     assert summary["first_row_s"]["oldest"]["max"] == pytest.approx(3 * 0.066 + WAY + 0.04)
     assert aged[0]["record"] == path
 
@@ -48,6 +49,21 @@ def test_a_record_without_a_lead_is_read_with_the_daemon_clients(tmp_path):
     assert summary["lead_s"] == [loop_record.LEAD_S]
     summary, _ = age.run(args("--record", path, "--lead_ms", "0", "--camera_ms", "0"))
     assert summary["all_rows_s"]["oldest"]["max"] == pytest.approx(2 * 0.066 + WAY - 0.052)
+
+
+def test_the_wrist_cameras_time_can_be_named_apart(tmp_path):
+    path = write(tmp_path / "a.jsonl", [0, 1, 2])
+    base = 0.002 + 0.066 + 0.020 + 0.04  # both frames arrive 20 ms before the call
+    summary, _ = age.run(args("--record", path))
+    assert summary["all_rows_s"]["wrist"]["max"] == pytest.approx(2 * 0.066 + base + 0.036)
+    summary, _ = age.run(args("--record", path, "--wrist_camera_ms", "60"))
+    assert summary["camera_s"] == {"overhead": 0.052, "wrist": 0.06}
+    assert summary["all_rows_s"]["oldest"]["max"] == pytest.approx(2 * 0.066 + base + 0.06)
+    assert summary["first_row_oldest"] == {"overhead": 0, "wrist": 1}
+    summary, _ = age.run(args("--record", path, "--camera_ms", "30", "--wrist_camera_ms", "10"))
+    assert summary["camera_s"] == {"overhead": 0.03, "wrist": 0.01}
+    summary, _ = age.run(args("--record", path, "--camera_ms", "30"))
+    assert summary["camera_s"] == {"overhead": 0.03, "wrist": 0.03}
 
 
 def test_two_records_are_joined_each_on_its_own(tmp_path):
@@ -101,7 +117,15 @@ def _run(*argv):
     return out.returncode, [x for x in out.stdout.splitlines() if x.startswith("AGE_")]
 
 
-@pytest.mark.parametrize("argv", [[], ["--record", "x", "--lead_ms", "-1"], ["--bar_first_s", "1"]])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["--record", "x", "--lead_ms", "-1"],
+        ["--record", "x", "--wrist_camera_ms", "-1"],
+        ["--bar_first_s", "1"],
+    ],
+)
 def test_a_usage_error_prints_one_failing_token(argv):
     code, lines = _run(*argv)
     assert code == 2 and len(lines) == 1

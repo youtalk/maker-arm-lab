@@ -43,10 +43,45 @@ def test_the_parts_add_up_to_the_oldest_frames_age():
     for a in aged:
         assert sum(a["parts_s"].values()) == pytest.approx(a["age_s"]["oldest"])
     parts = aged[5]["parts_s"]
-    assert parts["camera"] == loop_record.CAMERA_S
+    assert aged[5]["oldest"] == "overhead" and parts["camera"] == loop_record.CAMERA_S["overhead"]
     assert parts["frame"] == pytest.approx(0.030)
     assert parts["delay"] == pytest.approx(2 * 0.066)
     assert parts["row"] == pytest.approx(0.004 + 0.066 + loop_record.LEAD_S)
+
+
+def test_each_camera_has_its_own_time_from_the_capture_to_the_arrival():
+    aged, _ = loop_record.ages(run([0, 1]).rows, lead_s=0.04)
+    due = 0.004 + 0.066 + 0.04  # from the call's start
+    assert aged[0]["age_s"]["overhead"] == pytest.approx(due + 0.030 + 0.052)
+    assert aged[0]["age_s"]["wrist"] == pytest.approx(due + 0.010 + 0.036)
+    table, _ = loop_record.ages(run([0, 1]).rows, lead_s=0.04, camera_s={"wrist": 0.1})
+    assert table[0]["age_s"]["overhead"] == aged[0]["age_s"]["overhead"]
+    assert table[0]["age_s"]["wrist"] == pytest.approx(due + 0.010 + 0.1)
+    assert table[0]["oldest"] == "wrist" and table[0]["parts_s"]["camera"] == 0.1
+    assert loop_record.camera_times(0.02) == {"overhead": 0.02, "wrist": 0.02}
+    assert loop_record.camera_times() == loop_record.CAMERA_S
+    assert loop_record.camera_times() is not loop_record.CAMERA_S
+    with pytest.raises(ValueError, match="side"):
+        loop_record.camera_times({"side": 0.03})
+
+
+def test_the_oldest_frame_is_the_one_captured_first_not_the_one_that_arrived_first():
+    record = loop_record.LoopRecord(PERIOD_NS / 1e9, lead_s=0.04)
+    # The wrist frame arrived 40 ms before the call and the overhead frame 30 ms before it, but
+    # the overhead camera's frame is 52 ms on its way and the wrist camera's 36 ms.
+    record.seen(-30_000_000, -40_000_000)
+    record.called(0, 1_000_000, 0.01, 0)
+    record.pushed(PUSH_AFTER_NS, AHEAD_S)
+    record.ticked(PERIOD_NS / 1e9, False)
+    (aged,), _ = loop_record.ages(record.rows)
+    assert aged["oldest"] == "overhead"
+    assert aged["age_s"]["oldest"] == aged["age_s"]["overhead"] > aged["age_s"]["wrist"]
+    assert aged["parts_s"]["frame"] == pytest.approx(0.030)
+    assert sum(aged["parts_s"].values()) == pytest.approx(aged["age_s"]["oldest"])
+    # With one time for both cameras the wrist frame, which arrived first, is the oldest.
+    (same,), _ = loop_record.ages(record.rows, camera_s=0.052)
+    assert same["oldest"] == "wrist" and same["parts_s"]["frame"] == pytest.approx(0.040)
+    assert sum(same["parts_s"].values()) == pytest.approx(same["age_s"]["oldest"])
 
 
 def test_a_chunk_is_a_run_that_counts_up_and_has_a_first_and_a_last_row():
@@ -135,13 +170,17 @@ def test_the_summary_reads_first_and_last_rows_without_the_looks():
     assert read["obs_calls"]["last"]["max"] == 9
     way = 0.004 + 0.066 + 0.04 + 0.052
     assert read["first_row_s"]["oldest"]["max"] == pytest.approx(3 * 0.066 + way + 0.030)
-    assert read["last_row_s"]["wrist"]["p50"] == pytest.approx(9 * 0.066 + way + 0.010)
+    assert read["last_row_s"]["overhead"]["p50"] == pytest.approx(9 * 0.066 + way + 0.030)
+    assert read["last_row_s"]["wrist"]["p50"] == pytest.approx(
+        9 * 0.066 + way - 0.052 + 0.036 + 0.010
+    )
     assert read["first_row_parts_s"] == {
         "camera": 0.052,
         "frame": 0.03,
         "delay": 0.198,
         "row": 0.11,
     }
+    assert read["first_row_oldest"] == {"overhead": 3, "wrist": 0}
 
 
 def test_a_call_that_waited_for_its_forward_is_counted_late_or_at_once():
@@ -193,7 +232,7 @@ def test_the_gap_between_due_times_is_the_plans_and_leaves_the_pushes_unevenness
     assert read["due_gap_s"]["n"] == 3 and read["due_off_ms"]["max"] == pytest.approx(0.0)
     # The age ends at the due time: the late push changes nothing of it.
     way = 2 * 0.066 + 0.004 + 0.066 + 0.04 + 0.052
-    assert aged[2]["age_s"]["wrist"] == pytest.approx(way + 0.010)
+    assert aged[2]["age_s"]["overhead"] == pytest.approx(way + 0.030)
 
 
 def test_the_due_times_on_the_arms_clock_are_read_where_the_record_has_them():
