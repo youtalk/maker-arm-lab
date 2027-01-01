@@ -221,7 +221,9 @@ def test_the_still_rows_alone_are_resampled_in_one_forward_at_their_noise_scale(
         np.testing.assert_array_equal(resample[key], first[key][[1, 3]])
     assert (action[[1, 3]] == 100.5).all()
     np.testing.assert_allclose(action[[0, 2], :6], arrays["state"][[0, 2], :6] + [[0.3], [0.1]])
-    assert re.fullmatch(r"FORWARD rows=4 ms=\d+\.\d still=2", capsys.readouterr().out.strip())
+    assert re.fullmatch(
+        r"FORWARD t=\d+\.\d{3} rows=4 ms=\d+\.\d still=2", capsys.readouterr().out.strip()
+    )
     assert s.ready(0)["inference"] == {
         **inference,
         "action_warp": 1.0,
@@ -238,7 +240,7 @@ def test_the_still_rule_is_off_by_default(capsys):
     s = server()  # FakeModel takes the obs alone, so a resample would fail the forward
     replies, _ = s.process([(b"a", *still_step([0.0], [1.0]))])
     assert replies[0][1]["type"] == "action"
-    assert re.fullmatch(r"FORWARD rows=1 ms=\d+\.\d", capsys.readouterr().out.strip())
+    assert re.fullmatch(r"FORWARD t=\d+\.\d{3} rows=1 ms=\d+\.\d", capsys.readouterr().out.strip())
     assert not [k for k in s.ready(0)["inference"] if k.startswith("still")]
 
 
@@ -270,7 +272,7 @@ def test_a_retry_row_draws_its_arm_noise_at_the_retry_scale_in_a_forward_of_its_
         assert len(off_model.calls[1][0]["state"]) == 2 and (served[1][[1, 3]] == 100.5).all()
         assert (served[1][[0, 2]] < 100).all()
         logs = capsys.readouterr().out.strip().splitlines()
-        assert [line.split(" ", 3)[3] for line in logs] == ["retry=2 still=1", "still=2"]
+        assert [line.split(" ", 4)[4] for line in logs] == ["retry=2 still=1", "still=2"]
     # On, a step without the key or with every flag False is the old forward; every row flagged
     # runs no forward at the configured noise.
     for extra in ({}, {"retry": np.zeros(4, bool)}):
@@ -437,8 +439,8 @@ def test_the_server_latches_each_chunk_before_the_warp(capsys):
     )
     assert not np.array_equal(np.stack(unlatched[:33]), want)
     forward = capsys.readouterr().out.strip().splitlines()
-    assert re.fullmatch(r"FORWARD rows=1 ms=\d+\.\d latched=1", forward[0])
-    assert re.fullmatch(r"FORWARD rows=1 ms=\d+\.\d", forward[2])  # off: as before
+    assert re.fullmatch(r"FORWARD t=\d+\.\d{3} rows=1 ms=\d+\.\d latched=1", forward[0])
+    assert re.fullmatch(r"FORWARD t=\d+\.\d{3} rows=1 ms=\d+\.\d", forward[2])  # off: as before
 
 
 class StandInPolicy:
@@ -537,6 +539,14 @@ def test_the_vision_tower_serves_in_float32_as_in_the_earlier_reads(stand_in):
     source = Path(root, "policies/pi05/modeling_pi05.py").read_text()  # read, not imported: 9 s
     assert source.count("self.precision") == 2  # set once, read by _vision_autocast alone
     assert "return not self.training and self.precision == torch.bfloat16" in source
+
+
+def test_the_vision_tower_keeps_lerobots_autocast_only_when_asked(stand_in):
+    policy, ckpt = stand_in
+    _, _, inference, _, sampling = ps.load_pi05(ckpt, "cpu", 5, vision_autocast=True)
+    assert policy.model.paligemma_with_expert.precision == torch.bfloat16
+    assert sampling == "+steps5+visbf16" and inference["vision_autocast"] is True
+    assert inference["num_inference_steps"] == 5
 
 
 def test_the_tokenizer_comes_from_the_checkpoint_if_it_holds_one(stand_in):
