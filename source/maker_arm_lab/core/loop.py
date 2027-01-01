@@ -1466,6 +1466,7 @@ class EnvState:
     counts: Counter = field(default_factory=Counter)
     look_since: int | None = None  # the step a streak of empty selections began (look_again)
     took: bool = False  # ``perceived``: the last cycle lifted something
+    put: bool = False  # and let go of it over a box
     wrist: perception.WristCamera | None = None  # ``wrist_fix``: this env's wrist look
     forces: list[float] = field(default_factory=list)  # MS7d: N, each approach step's force
     events: Counter = field(default_factory=Counter)  # MS7f: EVENT_NAMES this episode ran
@@ -2413,7 +2414,8 @@ def _perceived_scene(st: EnvState, env, rig, i: int, k: int):
     one slot per part (``PerceivedState.scene``), the perceived sizes and closing axes, and the
     failure and rake counts by position. Returns the state and the scene. Under
     ``marker_bias`` every centre is first corrected by the gripper marker's estimate."""
-    st.perceiver.took = st.took  # a rig's perceiver keeps the parts that the arm hides
+    # a rig's perceiver keeps the parts that the arm hides, and the places that it saw empty
+    st.perceiver.took, st.perceiver.put = st.took, st.put
     state = st.perceiver.perceive(backend_of(env).overhead(env, rig, i))
     if st.marker is not None:
         st.marker.look(rig.pick_point(i).tolist())
@@ -2461,12 +2463,16 @@ def books_failure(ok: bool, target: int, stowed: list[int], book_miss: bool) -> 
     return not ok or (book_miss and target not in stowed)
 
 
+PUT_REASONS = ("stowed", "released", "placed")
+"""The ends of a cycle that let go of its part over a box."""
+
+
 def _close_cycle(
     st: EnvState, reason: str, stowed: list[int], step: int, scene, book_miss: bool = False
 ) -> None:
     cycle = st.cycle
     ok = reason == "stowed"
-    if reason in ("stowed", "released", "placed") and cycle.box >= 0:
+    if reason in PUT_REASONS and cycle.box >= 0:
         st.box_load[cycle.box] += cycle.volume  # the loop's belief: its part went there
     st.outcomes.append(ok)
     st.reasons.append(reason)
@@ -2475,6 +2481,7 @@ def _close_cycle(
     st.stowed_parts.extend(stowed)
     _book_census(st, cycle, reason)
     st.took = cycle.lift_detected or cycle.carried
+    st.put = st.took and reason in PUT_REASONS
     if books_failure(ok, cycle.target, stowed, book_miss) and scene is not None:
         st.selector._mark_failure(scene, cycle.target)
     st.cycle = None
