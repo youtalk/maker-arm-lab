@@ -98,6 +98,7 @@ def test_a_push_or_a_tick_without_a_call_is_no_rows():
             "obs_calls": 3,
             "push_ns": 30,
             "ahead_s": 0.066,
+            "due_s": None,
             "tick_s": 0.07,
             "look": False,
         }
@@ -168,6 +169,61 @@ def test_the_gap_between_pushes_is_read_on_the_ticks_without_a_look():
     assert read["push_off_ms"]["max"] == pytest.approx(5.0)
     assert read["push_off_ms"]["p50"] == pytest.approx(2.5)
     assert loop_record.summary(aged, {})["push_off_ms"] is None
+    # Each of these rows is due one period after its push: the due times move with the pushes.
+    assert [a["due_gap_s"] for a in aged] == [
+        None,
+        pytest.approx(0.066),
+        pytest.approx(0.071),
+        None,
+        None,
+    ]
+    assert read["due_off_ms"] == read["push_off_ms"]
+    assert loop_record.summary(aged, {})["due_off_ms"] is None
+
+
+def test_the_gap_between_due_times_is_the_plans_and_leaves_the_pushes_unevenness_out():
+    record = run([0, 1, 2, 3])
+    record.rows[2]["push_ns"] += 5_000_000  # a late push, whose row is due on the grid
+    record.rows[2]["ahead_s"] -= 0.005
+    aged, _ = loop_record.ages(record.rows)
+    assert [a["push_gap_s"] for a in aged[1:]] == pytest.approx([0.066, 0.071, 0.061])
+    assert [a["due_gap_s"] for a in aged[1:]] == pytest.approx([0.066, 0.066, 0.066])
+    read = loop_record.summary(aged, {}, period_s=0.066)
+    assert read["push_off_ms"]["max"] == pytest.approx(5.0)
+    assert read["due_gap_s"]["n"] == 3 and read["due_off_ms"]["max"] == pytest.approx(0.0)
+    # The age ends at the due time: the late push changes nothing of it.
+    way = 2 * 0.066 + 0.004 + 0.066 + 0.04 + 0.052
+    assert aged[2]["age_s"]["wrist"] == pytest.approx(way + 0.010)
+
+
+def test_the_due_times_on_the_arms_clock_are_read_where_the_record_has_them():
+    record = run([0, 1, 2, 3])
+    # The arm's clock as read at each push: off by some ms, and so is each row's due time.
+    for row, due in zip(record.rows, (7.066, 7.135, 7.196, 7.264)):
+        row["due_s"] = due
+    aged, _ = loop_record.ages(record.rows)
+    assert [a["push_gap_s"] for a in aged[1:]] == pytest.approx([0.066, 0.066, 0.066])
+    assert [a["due_gap_s"] for a in aged[1:]] == pytest.approx([0.069, 0.061, 0.068])
+    read = loop_record.summary(aged, {}, period_s=0.066)
+    assert read["push_off_ms"]["max"] == pytest.approx(0.0)
+    assert read["due_off_ms"]["max"] == pytest.approx(5.0)
+    record.rows[2]["due_s"] = None  # one row without: both of its gaps fall back to the pushes
+    aged, _ = loop_record.ages(record.rows)
+    assert [a["due_gap_s"] for a in aged[1:]] == pytest.approx([0.069, 0.066, 0.066])
+
+
+def test_a_push_notes_its_due_time_on_the_arms_clock():
+    record = loop_record.LoopRecord(0.066)
+    record.pushed(5, 0.066, 7.0)  # no call before it: no row's
+    record.called(0, 1, 0.01, 0)
+    assert record.rows[0]["due_s"] is None
+    record.pushed(4_000_000, 0.066, 7.066)
+    record.pushed(9_000_000, 0.050, 9.0)  # only the first push after a call is its row's
+    assert (record.rows[0]["push_ns"], record.rows[0]["ahead_s"]) == (4_000_000, 0.066)
+    assert record.rows[0]["due_s"] == 7.066
+    record.called(2, 3, 0.01, 1)
+    record.pushed(70_000_000, 0.066)
+    assert record.rows[1]["due_s"] is None
 
 
 def test_an_empty_read_has_no_numbers():
@@ -176,3 +232,4 @@ def test_an_empty_read_has_no_numbers():
     nothing = {"n": 0, "p50": None, "p95": None, "p99": None, "max": None}
     assert read["first_row_s"]["oldest"] == nothing and read["push_gap_s"] == nothing
     assert read["first_row_parts_s"]["delay"] is None and read["push_off_ms"] is None
+    assert read["due_gap_s"] == nothing and read["due_off_ms"] is None

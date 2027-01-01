@@ -13,7 +13,8 @@ the client's monotonic clock:
 - ``called``: the call's start and end, the server's time in it and ``obs_calls``, the calls
   since the observation behind the served action (``DelayLine.obs_calls`` of the policy
   server);
-- ``pushed``: when the call's row went out, and how far ahead of the arm's clock it is due;
+- ``pushed``: when the call's row went out, how far ahead of the arm's clock it is due, and
+  that due time on the arm's clock (what the plan holds);
 - ``ticked``: the tick's duration and whether a perception call ran in it.
 
 ``ages`` joins the rows: row i plays a chunk forwarded from the frames of row i - obs_calls.
@@ -78,16 +79,20 @@ class LoopRecord:
                 "obs_calls": None if obs_calls is None else int(obs_calls),
                 "push_ns": None,
                 "ahead_s": None,
+                "due_s": None,
                 "tick_s": None,
                 "look": None,
             }
         )
 
-    def pushed(self, push_ns: int, ahead_s: float) -> None:
+    def pushed(self, push_ns: int, ahead_s: float, due_s: float | None = None) -> None:
         """The last call's row went out at ``push_ns``, due ``ahead_s`` after the arm's clock
-        at that moment. A push with no call before it (the teacher drives) is no row's."""
-        if self.rows and self.rows[-1]["push_ns"] is None:
-            self.rows[-1]["push_ns"], self.rows[-1]["ahead_s"] = int(push_ns), float(ahead_s)
+        at that moment, which is ``due_s`` on that clock. A push with no call before it (the
+        teacher drives) is no row's."""
+        row = self.rows[-1] if self.rows else None
+        if row is not None and row["push_ns"] is None:
+            row["push_ns"], row["ahead_s"] = int(push_ns), float(ahead_s)
+            row["due_s"] = None if due_s is None else float(due_s)
 
     def ticked(self, duration_s: float, look: bool) -> None:
         """The tick that held the last call is over. A perception call in it ran before the
@@ -118,8 +123,12 @@ def ages(
     """The picture age of every row that can have one, and the count of those that cannot.
 
     Each aged row is {"row", "obs_calls", "policy_ms", "first", "last", "look", "push_gap_s",
-    "age_s": {camera: s}, "parts_s": {...}}. ``push_gap_s`` is the time since the push of the
-    call before, None after a call with no push and on a tick with a perception call.
+    "due_gap_s", "age_s": {camera: s}, "parts_s": {...}}. ``push_gap_s`` is the time since the
+    push of the call before, None after a call with no push and on a tick with a perception
+    call; ``due_gap_s`` is the same between the two rows' due times, which is what the plan
+    holds: on the arm's clock where the record has ``due_s``, and else from the pushes and
+    how far ahead each row was due (the arm's clock is read with an error of some ms at each
+    push, which only the first of the two sees).
     ``age_s`` holds each camera's and ``oldest``. ``parts_s`` splits the
     oldest frame's age: ``camera`` (``camera_s``), ``frame`` (the frame's arrival to the start
     of its call), ``delay`` (that call's start to the start of this row's call) and ``row``
@@ -152,6 +161,7 @@ def ages(
         before = rows[i - 1].get("obs_calls") if i else None
         pushed = rows[i - 1].get("push_ns") if i else None
         gap = None if pushed is None or row.get("look") else (row["push_ns"] - pushed) / 1e9
+        due_gap = None if gap is None else _due_gap(rows[i - 1], row, gap)
         out.append(
             {
                 "row": i,
@@ -162,6 +172,7 @@ def ages(
                 # Rows i - k + 1 to i ran between the observation and this row.
                 "look": any(bool(r.get("look")) for r in rows[i - k + 1 : i + 1]),
                 "push_gap_s": gap,
+                "due_gap_s": due_gap,
                 "age_s": age,
                 "parts_s": {
                     "camera": camera_s,
@@ -174,6 +185,12 @@ def ages(
     for aged, after in zip(out, [*out[1:], None]):
         aged["last"] = after is None or after["first"] or after["row"] != aged["row"] + 1
     return out, skipped
+
+
+def _due_gap(before: dict, row: dict, push_gap: float) -> float:
+    if before.get("due_s") is not None and row.get("due_s") is not None:
+        return row["due_s"] - before["due_s"]
+    return push_gap + row["ahead_s"] - before["ahead_s"]
 
 
 def _block(values: Sequence[float], digits: int = 3) -> dict:
@@ -198,8 +215,9 @@ def summary(aged: Sequence[dict], skipped: dict, period_s: float | None = None) 
     apart; ``obs_calls`` of the first and last rows (the delay as served, in calls); the
     median of each part of a first row's age; ``push_gap_s``, the time from one row's push to
     the next on the ticks with no perception call, and with ``period_s`` how far that is off
-    the period (``push_off_ms``: the rows' due times move with it, since each row is due one
-    period after its push); and the calls that waited for a forward, in ms of
+    the period (``push_off_ms``); ``due_gap_s`` and ``due_off_ms``, the same between the rows'
+    due times (equal to the pushes' where each row is due one period after its push, and what
+    bar A3 of the loop design reads); and the calls that waited for a forward, in ms of
     the server's time: ``late_forward_ms`` at the first row of a chunk that was due some calls
     after its observation (the delay was too short for that forward, and the arm stood for
     it), ``at_once_ms`` at a chunk taken in its own call (the first after a reset)."""
@@ -208,6 +226,7 @@ def summary(aged: Sequence[dict], skipped: dict, period_s: float | None = None) 
     last = [a for a in moving if a["last"]]
     waited = [a for a in aged if a["first"] and (a["policy_ms"] or 0.0) > WAIT_MS]
     gaps = [a["push_gap_s"] for a in aged if a["push_gap_s"] is not None]
+    dues = [a["due_gap_s"] for a in aged if a["due_gap_s"] is not None]
     return {
         "rows": len(aged) + sum(skipped.values()),
         "aged": len(aged),
@@ -224,6 +243,10 @@ def summary(aged: Sequence[dict], skipped: dict, period_s: float | None = None) 
         "push_gap_s": _block(gaps, 4),
         "push_off_ms": (
             None if period_s is None else _block([1e3 * abs(g - period_s) for g in gaps], 2)
+        ),
+        "due_gap_s": _block(dues, 4),
+        "due_off_ms": (
+            None if period_s is None else _block([1e3 * abs(g - period_s) for g in dues], 2)
         ),
         "late_forward_ms": _block([a["policy_ms"] for a in waited if a["obs_calls"] > 0], 1),
         "at_once_ms": _block([a["policy_ms"] for a in waited if a["obs_calls"] == 0], 1),

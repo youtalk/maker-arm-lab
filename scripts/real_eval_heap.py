@@ -292,6 +292,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="jpeg: each overhead frame goes through a JPEG, and the views are warped in numpy. "
         "direct (a USB overhead camera only): no JPEG on the way, both warps through OpenCV",
     )
+    parser.add_argument(
+        "--row_grid",
+        action="store_true",
+        help="the rows are due on one grid (real.pacing.RowGrid), and the loop waits one period "
+        "after a row that went out late; without it each row is due one period after its push",
+    )
     parser.add_argument("--max_wall_minutes", type=float, default=None)
     parser.add_argument(
         "--release",
@@ -598,6 +604,7 @@ def build_world(args, world: dict) -> None:
         draw=sample_run_draw(random.Random(args.layout_seed)),
         dynamics=dynamics,
         forward_s=served.forward_s,
+        row_grid=args.row_grid,
     )
     world["env"] = env
     if served.view:
@@ -652,6 +659,7 @@ def real_block(args, world: dict) -> dict:
         "without": args.without,
         "look_ahead": args.look_ahead,
         "camera_path": args.camera_path,
+        "row_grid": args.row_grid,
         "marker": marker_block(env),
         "ticks": tick_summary(env.ticks.ticks),
         "stale_pauses": {

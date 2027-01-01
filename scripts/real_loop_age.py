@@ -12,7 +12,9 @@ simulated one. Several ``--record`` files are read as one set of rows, each join
 The read is over the rows with no perception call between the observation and the row: the
 ages of the first and of the last row of every chunk, and of all rows, each for the older of the
 two frames (``oldest``) and per camera. It also says how evenly the rows went out
-(``push_gap_s``, ``push_off_ms``) and which calls waited for a late forward.
+(``push_gap_s``, ``push_off_ms``), how evenly they are due in the plan (``due_gap_s``,
+``due_off_ms``: the same numbers unless the run had ``--row_grid``) and which calls waited
+for a late forward.
 
 ``--camera_ms`` is what a frame's arrival stamp is behind its capture (the default is the rig's
 measured 52 ms), and ``--lead_ms`` what the arm's client plays a row behind its due time (the

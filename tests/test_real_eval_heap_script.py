@@ -416,6 +416,21 @@ def test_build_world_checks_the_desk_before_it_connects_the_arm():
     assert body.index("dynamics = load_model(args)") < connect
 
 
+def test_the_row_grid_is_a_switch_that_is_off_and_reaches_the_env():
+    parse = real_eval_heap.parse_args
+    assert parse(ARGS).row_grid is False  # as every run so far
+    assert parse([*ARGS, "--row_grid"]).row_grid is True
+    tree = ast.parse(SCRIPT.read_text())
+    build = next(n for n in tree.body if getattr(n, "name", None) == "build_world")
+    env = next(
+        node
+        for node in ast.walk(build)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "RealEnv"
+    )
+    handed = {keyword.arg: ast.unparse(keyword.value) for keyword in env.keywords}
+    assert handed["row_grid"] == "args.row_grid"
+
+
 def test_the_direct_camera_path_needs_a_usb_overhead_camera():
     parse = real_eval_heap.parse_args
     usb = RigConfig(overhead_device="/dev/video9")
@@ -607,6 +622,7 @@ def test_a_finished_episode_prints_ok_with_the_real_block_and_releases(
     payload = json.loads(tokens[0][len("EVAL_OK ") :])
     assert payload["real"]["graded"] is False and "plain_ms" in payload["real"]["ticks"]
     assert payload["real"]["camera_path"] == "jpeg"
+    assert payload["real"]["row_grid"] is False
     written = json.loads(out.read_text())
     assert math.isnan(payload["perception"].pop("marker_error_mm"))
     assert math.isnan(written["perception"].pop("marker_error_mm"))

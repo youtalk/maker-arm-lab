@@ -266,6 +266,7 @@ class RealEnv:
         ik: GlobalIK | None = None,
         dynamics=None,
         forward_s: float = 0.0,
+        row_grid: bool = False,
     ):
         if not 0.0 < dilation <= 1.0:
             raise ValueError(f"dilation must be in (0, 1], got {dilation}")
@@ -351,6 +352,10 @@ class RealEnv:
         # What the picture age of a played row needs (``real.loop_record``). ``lead_s`` is how
         # far behind its due time the arm's client plays a row, where the arm says so.
         self.record = loop_record.LoopRecord(self.period, getattr(arm, "lead_s", None))
+        # ``row_grid``: the rows are due on one grid (``pacing.RowGrid``), and after a row that
+        # went out late the loop waits one period from it. Without it every row is due one
+        # period after its own push, as in every run so far.
+        self.grid = pacing.RowGrid(self.period) if row_grid else None
         self.holding = False
         self.stale_pauses: list[float] = []
         self._clock, self._sleep = clock, sleep
@@ -408,19 +413,26 @@ class RealEnv:
         target = self._eased(arm[0].numpy(), now)
         self._check_reach(target)
         grip = self._jaw_command(float(fraction[0]))
+        due = now + self.period if self.grid is None else self.grid.due(now)
         try:
             row = [float(v) for v in np.asarray(target) - self._zeros]
-            self.arm.push(now + self.period, self.period, [*row, grip])
+            self.arm.push(due, self.period, [*row, grip])
         except Exception as err:  # noqa: BLE001 -- trip raises EvalFailure("watchdog_arm")
             self.trip("arm", f"the push failed: {type(err).__name__}: {err}")
-        self.record.pushed(time.monotonic_ns(), self.period)
+        self.record.pushed(time.monotonic_ns(), due - now, due)
         self._targets.append(target)
+        # A row that went out after its tick's deadline (a look or a forward before it): the
+        # next step would push some ms later, and the loop would run that far ahead of the grid.
+        stalled = self.grid is not None and self.pacer.late()
+        wait_out = self._clock() + self.period if stalled else None
         tick = self.ticks.close(self.pacer.wait())
         self.record.ticked(tick.duration_s, tick.perception)
         self._steps += 1
         late = pacing.over_cap(tick, self.forward_s)
         if late is not None:
             self.trip("tick", late)
+        if wait_out is not None:
+            self.pacer.pause(wait_out)
         self._refresh(self.arm.read())
         truncated = torch.tensor([self._steps >= self.max_episode_length])
         return None, None, torch.zeros(1, dtype=torch.bool), truncated, {}

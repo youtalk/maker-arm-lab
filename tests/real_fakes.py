@@ -263,6 +263,7 @@ def make_env(
     dilation=1.0,
     class_to_box=(0, 1, 2, 3),
     forward_s=0.0,
+    row_grid=False,
 ):
     from maker_arm_lab.real.env import RealEnv
 
@@ -284,5 +285,6 @@ def make_env(
         clock=clock,
         sleep=clock.sleep,
         forward_s=forward_s,
+        row_grid=row_grid,
     )
     return env, arm, clock

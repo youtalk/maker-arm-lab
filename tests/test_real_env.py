@@ -82,6 +82,58 @@ def test_a_step_pushes_the_clamped_row_one_period_ahead_and_waits_for_the_tick()
     assert len(env.ticks.ticks) == 1
 
 
+def test_on_the_grid_rows_pushed_unevenly_are_due_a_period_apart():
+    env, arm, clock = make_env(row_grid=True)
+    creep, heads = pacing.GRID_CREEP * PERIOD, (0.004, 0.001, 0.007, 0.0, 0.003, 0.009, 0.002)
+    pushed = []
+    for head in heads:  # what the observation and the policy call take before the push
+        clock.advance(head)
+        pushed.append(arm.now())
+        env.step(_action())
+    dues = [due for due, _, _ in arm.pushes]
+    assert dues[0] == pytest.approx(pushed[0] + PERIOD)  # the first row starts the grid
+    gaps, plain = np.diff(dues), np.diff(pushed)
+    assert np.abs(plain - PERIOD).max() > 0.006 and np.abs(gaps - PERIOD).max() <= creep + 1e-12
+    assert np.abs(gaps - PERIOD).max() < 0.001  # a tenth of a push's distance, not all of it
+    assert len(clock.sleeps) == len(heads)  # one wait a step: nothing was waited out
+    assert all(dt == pytest.approx(PERIOD) for _, dt, _ in arm.pushes)
+
+
+def test_on_the_grid_the_loop_waits_out_a_period_after_a_row_that_went_out_late():
+    env, arm, clock = make_env(row_grid=True)
+    env.step(_action())
+    env.ticks.note_perception()
+    clock.advance(0.5)  # a look before the push: the row goes out at the end of a long tick
+    late = arm.now()
+    sleeps = len(clock.sleeps)
+    env.step(_action())
+    assert arm.pushes[-1][0] == pytest.approx(late + PERIOD)  # a new grid
+    assert env.ticks.ticks[-1].duration_s == pytest.approx(0.5)  # the tick is the work's
+    # The tick's own wait did not sleep; the loop waited one period from the push after it.
+    assert clock.sleeps[sleeps:] == [pytest.approx(PERIOD)]
+    assert arm.now() == pytest.approx(late + PERIOD)
+    clock.advance(0.004)
+    env.step(_action())
+    assert arm.pushes[-1][0] == pytest.approx(late + 2 * PERIOD + pacing.GRID_GAIN * 0.004)
+    assert env.ticks.ticks[-1].duration_s == pytest.approx(PERIOD) and not env.holding
+
+
+def test_without_the_grid_a_late_row_is_followed_at_once_as_in_every_run_so_far():
+    env, arm, clock = make_env()
+    assert env.grid is None
+    env.step(_action())
+    env.ticks.note_perception()
+    clock.advance(0.5)
+    sleeps = len(clock.sleeps)
+    env.step(_action())
+    assert clock.sleeps[sleeps:] == []
+    clock.advance(0.004)
+    now = arm.now()
+    env.step(_action())
+    assert arm.pushes[-1][0] == pytest.approx(now + PERIOD)
+    assert arm.pushes[-1][0] - arm.pushes[-2][0] == pytest.approx(0.004)  # 4 ms after the row
+
+
 def test_commands_and_state_share_the_gripper_map():
     rig = RigConfig(gripper_map=(-0.03, 0.002))
     env, arm, _ = make_env(rig=rig)
@@ -378,9 +430,27 @@ def test_the_loop_record_joins_the_frames_the_call_and_its_row():
         assert before - 1e9 <= row["overhead_ns"]  # the frames' own clock
         assert row["start_ns"] <= row["end_ns"] <= row["push_ns"] <= time.monotonic_ns()
         assert row["ahead_s"] == pytest.approx(PERIOD) and row["obs_calls"] == 4
+        assert row["due_s"] == arm.pushes[-1][0]
         assert row["tick_s"] == pytest.approx(env.ticks.ticks[-1].duration_s)
         assert row["look"] is look
     assert len(env.record.rows) == 2 and len(arm.pushes) == 3
+
+
+def test_on_the_grid_the_loop_record_says_how_far_ahead_each_row_is_due():
+    env, arm, clock = make_env(row_grid=True)
+    policy = pacing.TimedPolicy(_Served(), env.ticks, env.trip, env.record)
+    ahead = []
+    for head in (0.0, 0.006, 0.006):
+        clock.advance(head)
+        env.stamp_markers()
+        policy.step()
+        now = arm.now()
+        env.step(_action())
+        assert env.record.rows[-1]["ahead_s"] == pytest.approx(arm.pushes[-1][0] - now)
+        assert env.record.rows[-1]["due_s"] == arm.pushes[-1][0]  # on the arm's clock
+        ahead.append(env.record.rows[-1]["ahead_s"])
+    left = 1 - pacing.GRID_GAIN  # of a push's distance from the grid, after its row
+    assert ahead == pytest.approx([PERIOD, PERIOD - 0.006 * left, PERIOD - 0.006 * left**2])
 
 
 class _LeadArm(FakeArm):
