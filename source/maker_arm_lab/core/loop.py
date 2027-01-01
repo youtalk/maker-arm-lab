@@ -2997,6 +2997,8 @@ def rollout(
 
     started = time.monotonic()
     max_steps = int(env.max_episode_length)
+    # A rig takes the next selection's picture during the carry, where a selection costs a stop.
+    look_ahead = getattr(backend_of(env), "look_ahead", None) if perceived else None
     step = 0
     while step < max_steps and not tracker.all_done:
         if (time.monotonic() - started) / 60.0 > max_wall_minutes:
@@ -3067,9 +3069,13 @@ def rollout(
                     reason = "lift_budget"
                 if reason is None and stall_end and stall_ends(c.closed_empty, lifted, d.holding):
                     reason = "stall_end"  # booked as a budget end
+                if reason is None and look_ahead is not None and lifted and d.holding:
+                    look_ahead(env, rig, i)
                 if reason is not None:
                     if reason != "placed":
                         st.fail_mem.book(c.target_xy)  # never the selector's _mark_failure
+                        if look_ahead is not None:
+                            backend_of(env).drop_look()
                     if c.carry_released and reason in ("placed", "dropped"):
                         st.counts["carried_releases"] += 1
                         if reason == "placed":  # ``missed_lift``: look at the target's place

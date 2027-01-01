@@ -588,6 +588,39 @@ def test_the_release_gap_selects_at_once_after_a_perceived_release(monkeypatch):
         assert payload["inference"]["loop"]["release_gap"] is gap
 
 
+def test_a_backend_that_looks_ahead_is_asked_at_each_step_of_a_carry(monkeypatch):
+    """The rig's backend takes the next selection's picture during the carry
+    (``real.perceive.RealPerception.look_ahead``): the loop asks it while the detector holds a
+    lifted part, and at no other step. The teacher drives as the policy and places its parts, so
+    no look is dropped; the simulator's own backend has neither member."""
+    asked, dropped = [], []
+
+    class Ahead(loop.SimPerception):
+        def look_ahead(self, env, rig, i):
+            detector = rig.detector
+            asked.append((detector.holding, detector.lifted))
+
+        def drop_look(self):
+            dropped.append(True)
+
+    assert not hasattr(loop.SimPerception, "look_ahead")
+    env, rig = _env_and_rig()
+    _place(env, SPREAD)
+    env.perception_backend = Ahead((0.0, 0.0, 0.0))
+    made = loop.HoldDetector
+
+    def keep(*args, **kwargs):
+        rig.detector = made(*args, **kwargs)
+        return rig.detector
+
+    monkeypatch.setattr(loop, "HoldDetector", keep)
+    teacher = _Teacher(env, rig.oracle_factory)
+    payload = _rollout(env, rig, teacher, perceived=True, select_at_release=True, release_gap=True)
+    env.close()
+    assert payload["episodes"][0]["cycle_reasons"][:2] == ["placed", "placed"]
+    assert len(asked) > 20 and set(asked) == {(True, True)} and not dropped
+
+
 class _ScriptedHold:
     """A hold detector that reads nothing: it holds on the rollout's steps 10 to 14 and never
     lifts, so its hold ends with no lift on step 15."""
