@@ -263,6 +263,7 @@ the detector held it for N steps of the cycle. No other rule ends such a cycle b
 the stall needs an open command or a still hand, and ``lift_budget`` spares a cycle that read a lift.
 On the rig-view reads of 2027-01-01 about one cycle in 100 wandered so for 800 to 1200 steps, and its
 part stayed in the jaws for the next target. A good carry took 423 steps at most.
+A part that is not up yet is lifted straight up first.
 
 ``lift_limit`` N (with ``carry_guard``; 0 is off) hands a part to the rig's carry once closed jaws
 held it for N steps in a row with no rise of the pick point (``flat_hold_step``). The rig lifts it
@@ -3632,10 +3633,12 @@ def rollout(
                     air = stalls[i].stalled and step - c.start_step >= AIR_STALL_STEPS
                     voting = c.vote is not None or c.lift_view is not None
                     due = air or c.guard_run >= GUARD_STALL_STEPS or c.rim_due
+                    long = False
                     if carry_limit and c.first_hold_at is not None:
-                        due |= step - c.start_step - c.first_hold_at >= carry_limit
+                        long = step - c.start_step - c.first_hold_at >= carry_limit
                     up = d.lifted or (c.carried and not c.carry_released)
-                    low = not up and (c.grip_due or 0 < up_limit <= c.grip_run)
+                    low = not up and (long or c.grip_due or 0 < up_limit <= c.grip_run)
+                    due |= long
                     if lift_limit:
                         shut = gap_cmd[i] < c.close_below
                         low |= flat_hold_step(c, shut, d.holding, top_picks[i][2]) >= lift_limit
