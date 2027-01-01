@@ -49,6 +49,15 @@ class JpegFrame:
 
 
 @dataclass(frozen=True)
+class ImageFrame:
+    """A USB camera's frame as it was read, with no JPEG on its way."""
+
+    at: Arrival
+    bgr: np.ndarray  # (H, W, 3) uint8 in OpenCV's channel order, undistorted
+    frame_id: str
+
+
+@dataclass(frozen=True)
 class DepthFrame:
     at: Arrival
     depth_mm: np.ndarray  # (H, W) uint16 millimetres, 0 invalid

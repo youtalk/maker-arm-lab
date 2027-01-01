@@ -11,6 +11,7 @@ import pytest
 from PIL import Image
 
 from maker_arm_lab.core.cameras import WRIST_FOV_DEG
+from maker_arm_lab.real import sources
 from maker_arm_lab.real.camera_model import (
     Pinhole,
     overhead_warp,
@@ -19,7 +20,14 @@ from maker_arm_lab.real.camera_model import (
     sim_view,
     wrist_warp,
 )
-from maker_arm_lab.real.frames import Arrival, CameraInfo, DepthFrame, JpegFrame, relay
+from maker_arm_lab.real.frames import (
+    Arrival,
+    CameraInfo,
+    DepthFrame,
+    ImageFrame,
+    JpegFrame,
+    relay,
+)
 from maker_arm_lab.real.sources import (
     ConduitOverhead,
     Latest,
@@ -177,6 +185,95 @@ def test_the_bundle_carries_the_jpeg_the_depth_of_its_stamp_and_both_cameras():
     assert bundle.header["camera"]["size"] == [640, 480]
     assert bundle.header["depth_camera"]["size"] == [256, 192]
     assert bundle.header["camera"]["pose"]["quat"] == pytest.approx(list(POSE.quat()))
+
+
+def _smooth(shape=(480, 640, 3)):
+    """A picture a JPEG keeps well: slow waves, each channel its own."""
+    rows, cols = np.mgrid[0 : shape[0], 0 : shape[1]]
+    waves = [np.sin(cols / p) * np.cos(rows / q) for p, q in ((40, 31), (23, 57), (61, 19))]
+    return (120 + 90 * np.stack(waves, axis=-1)).astype(np.uint8)
+
+
+def _image_frame(bgr, stamp=1):
+    return ImageFrame(Arrival(None, stamp, time.monotonic_ns()), bgr, FRAME_ID)
+
+
+def test_a_frame_with_no_jpeg_on_its_way_gives_the_jpegs_view():
+    pytest.importorskip("cv2")
+    rgb = _smooth()
+    bgr = np.ascontiguousarray(rgb[..., ::-1])
+    by_jpeg, direct = ConduitOverhead(POSE, camera=REAL), ConduitOverhead(POSE, camera=REAL)
+    by_jpeg.on_jpeg(_frame(_jpeg(rgb)))
+    direct.on_image(_image_frame(bgr))
+    want, got = by_jpeg.frames.get().view, direct.frames.get()
+    diff = np.abs(got.view.astype(int) - want.astype(int))
+    assert diff.mean() < 1.0 and diff.max() <= 8, (diff.mean(), diff.max())
+    assert got.stamp_ns is None and direct.dropped == 0
+    assert np.abs(got.view[..., 0].astype(int) - got.view[..., 2]).max() > 50  # RGB, not BGR
+
+
+def test_the_direct_frame_is_reduced_as_its_jpeg_is_decoded(monkeypatch):
+    pytest.importorskip("cv2")
+    real = Pinhole(1920, 1440, 938.4, 938.4, 960.0, 720.0)
+    rgb = _smooth((1440, 1920, 3))
+    by_jpeg, direct = ConduitOverhead(POSE, camera=real), ConduitOverhead(POSE, camera=real)
+    assert direct.warp.jpeg_reduce() == 2
+    seen = []
+    apply_cv = direct.warp.apply_cv
+    monkeypatch.setattr(
+        direct.warp, "apply_cv", lambda image: seen.append(image) or apply_cv(image)
+    )
+    by_jpeg.on_jpeg(_frame(_jpeg(rgb)))
+    direct.on_image(_image_frame(np.ascontiguousarray(rgb[..., ::-1])))
+    assert seen[0].shape == (720, 960, 3)
+    diff = np.abs(direct.frames.get().view.astype(int) - by_jpeg.frames.get().view)
+    assert diff.mean() < 1.0 and diff.max() <= 8, (diff.mean(), diff.max())
+
+
+def test_the_direct_frames_jpeg_is_made_once_and_only_when_asked_for(monkeypatch):
+    pytest.importorskip("cv2")
+    encoded = []
+    encode = sources.encode_jpeg
+    monkeypatch.setattr(sources, "encode_jpeg", lambda bgr: encoded.append(1) or encode(bgr))
+    lazy = sources.LazyJpeg(np.zeros((8, 8, 3), np.uint8), sources.encode_jpeg)
+    assert encoded == []
+    first, second = bytes(lazy), bytes(lazy)
+    assert first is second and encoded == [1]
+    src = ConduitOverhead(POSE, camera=REAL)
+    rgb = _smooth()
+    for _ in range(3):
+        src.on_image(_image_frame(np.ascontiguousarray(rgb[..., ::-1])))
+    latest = src.frames.get()
+    assert isinstance(latest.raw, sources.LazyJpeg)
+    bundle = src.bundle(latest)
+    again = src.bundle(latest)
+    assert bundle.arrays["rgb_jpeg"].tobytes() == again.arrays["rgb_jpeg"].tobytes()
+    decoded, size = decode_jpeg(bundle.arrays["rgb_jpeg"].tobytes())
+    assert size == (640, 480) and np.abs(decoded.astype(int) - rgb).max() <= 8
+
+
+def test_a_direct_frame_before_a_camera_model_or_of_another_size_is_dropped():
+    pytest.importorskip("cv2")
+    src = ConduitOverhead(POSE)
+    src.on_image(_image_frame(np.zeros((480, 640, 3), np.uint8)))
+    assert src.frames.get() is None and src.dropped == 1
+    src = ConduitOverhead(POSE, camera=REAL)
+    src.on_image(_image_frame(np.zeros((240, 320, 3), np.uint8)))
+    assert src.frames.get() is None and src.dropped == 1
+    assert src.error == "a 320x240 frame for a 640x480 camera"
+
+
+def test_a_fast_wrist_source_warps_to_the_same_view_within_a_level():
+    pytest.importorskip("cv2")
+    camera = Pinhole(640, 480, 400.0, 400.0, 320.0, 240.0)
+    warp = wrist_warp(camera)
+    slow, fast = WristFrames(camera, warp), WristFrames(camera, warp, fast=True)
+    rgb = _smooth()
+    slow.on_frame(rgb, 7)
+    fast.on_frame(rgb, 7)
+    diff = np.abs(fast.frames.get().view.astype(int) - slow.frames.get().view)
+    assert diff.max() <= 1 and fast.frames.get().raw is rgb and fast.dropped == 0
+    assert WristFrames(Pinhole.sim(WRIST_FOV_DEG), None, fast=True).warp is None
 
 
 def test_without_depth_the_bundle_says_so():

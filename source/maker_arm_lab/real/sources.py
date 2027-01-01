@@ -5,7 +5,11 @@ kept by a background thread and warped to the view the policy was trained on.
 takes the Conduit messages: ``real.ros.ConduitSubscriber`` calls it on its executor thread,
 tests call it directly. The first camera info builds the overhead warp unless the rig gave a
 calibrated camera; a later one that moves fx, fy, cx or cy past ``K_REBUILD_PX`` rebuilds
-the warp, and every one records how far fx drifted (ARKit refocuses). Each JPEG is decoded at the warp's DCT reduction and warped. A JPEG before any camera model, or of another
+the warp, and every one records how far fx drifted (ARKit refocuses). Each JPEG is decoded at
+the warp's DCT reduction and warped. ``on_image`` takes a USB camera's frame as it was read
+instead (``real.uvc.UvcOverhead``): it is reduced by the same factor, warped through OpenCV, and
+its JPEG is made only when a look asks for it (``LazyJpeg``). A JPEG or a frame before any
+camera model, or of another
 size than the camera's, is dropped (``dropped``, ``error``); so is a message whose
 conversion or callback raised (``on_error``, which ``real.ros.ConduitSubscriber`` calls), so
 the frame-age watchdog names the cause. ``bundle`` hands the worker the raw JPEG, the depth
@@ -15,8 +19,8 @@ OpenCV on its own thread and warps each frame to the simulated wrist view; ``Wri
 checks each frame against the camera first, and a frame of another size (a camera that
 ignored the requested size) is dropped the same way. ``WristFrames.on_jpeg`` is the entry for
 the ROS wrist topic (a decode error raises, so ``relay`` drops the message). A rig with
-``wrist_dist`` undistorts each frame before the warp. OpenCV comes from the ``real`` group and
-is imported only there.
+``wrist_dist`` undistorts each frame before the warp, and ``fast`` warps it through OpenCV
+(``ViewWarp.apply_cv``). OpenCV comes from the ``real`` group and is imported only there.
 """
 
 from __future__ import annotations
@@ -32,10 +36,10 @@ from PIL import Image
 
 from maker_arm_lab.real import camera_model
 from maker_arm_lab.real.camera_model import OverheadView, Pinhole, Pose, ViewWarp
-from maker_arm_lab.real.frames import CameraInfo, DepthFrame, FrameBundle, JpegFrame
+from maker_arm_lab.real.frames import CameraInfo, DepthFrame, FrameBundle, ImageFrame, JpegFrame
 from maker_arm_lab.real.perceive import camera_block
 from maker_arm_lab.real.stand import StandReference
-from maker_arm_lab.real.uvc import UvcReader
+from maker_arm_lab.real.uvc import UvcReader, encode_jpeg
 
 DEPTH_KEEP = 8
 """Depth frames kept to match a JPEG's stamp."""
@@ -43,10 +47,28 @@ K_REBUILD_PX = 0.5
 """A camera info whose fx, fy, cx or cy moves more than this many pixels rebuilds the warp."""
 
 
+class LazyJpeg:
+    """The JPEG of a frame in OpenCV's channel order, encoded when ``bytes()`` first asks for
+    it. The loop needs an overhead frame's JPEG only at a look, and a frame at every step."""
+
+    def __init__(self, bgr: np.ndarray, encode=encode_jpeg):
+        self._bgr, self._encode = bgr, encode
+        self._data: bytes | None = None
+        self._lock = threading.Lock()
+
+    def __bytes__(self) -> bytes:
+        with self._lock:
+            if self._data is None:
+                self._data, self._bgr = self._encode(self._bgr), None
+            return self._data
+
+
 @dataclass(frozen=True)
 class Latest:
     view: np.ndarray  # (224, 224, 3) uint8, what the policy reads
-    raw: object  # the camera's own frame: JPEG bytes (overhead) or (H, W, 3) uint8 (wrist, undistorted with dist)
+    # The camera's own frame. Overhead: its JPEG, as ``bytes(raw)`` gives it (bytes or a
+    # ``LazyJpeg``). Wrist: (H, W, 3) uint8, undistorted with dist.
+    raw: object
     arrival_mono_ns: int
     stamp_ns: int | None  # the capture stamp; None for a camera without one
 
@@ -160,15 +182,40 @@ class ConduitOverhead:
         view = warp.apply(image)
         self.frames.put(Latest(view, frame.data, frame.at.arrival_mono_ns, frame.at.stamp_ns))
 
+    def on_image(self, frame: ImageFrame) -> None:
+        """A USB camera's frame with no JPEG on its way. The frame is reduced by the factor
+        that ``on_jpeg`` decodes at, by the mean of each block, and warped through OpenCV. The
+        view is ``on_jpeg``'s within the JPEG's own error."""
+        import cv2
+
+        warp, camera = self.warp, self.camera
+        if warp is None:
+            self.dropped += 1
+            return
+        h, w = frame.bgr.shape[:2]
+        if (w, h) != (camera.width, camera.height):
+            self.dropped += 1
+            self.error = f"a {w}x{h} frame for a {camera.width}x{camera.height} camera"
+            return
+        reduce = warp.jpeg_reduce()
+        small = frame.bgr
+        if reduce > 1:  # the size of a JPEG's reduced decoding: rounded up
+            size = (-(-w // reduce), -(-h // reduce))
+            small = cv2.resize(small, size, interpolation=cv2.INTER_AREA)
+        view = warp.apply_cv(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+        raw = LazyJpeg(frame.bgr)
+        self.frames.put(Latest(view, raw, frame.at.arrival_mono_ns, frame.at.stamp_ns))
+
     def bundle(self, latest: Latest) -> FrameBundle:
+        jpeg = bytes(latest.raw)
         if self._stand is not None:
-            grey = np.asarray(Image.open(io.BytesIO(latest.raw)).convert("L"))
+            grey = np.asarray(Image.open(io.BytesIO(jpeg)).convert("L"))
             fit = self._stand.fit(grey, self.camera, self.pose)
             self.stand_moves.append(None if fit is None else round(fit[1], 1))
             self._stands = self._stands if fit is None else fit[0]
         pos, quat = self._stands.pos, self._stands.quat()
         header = {"camera": camera_block(self.camera, pos, quat), "depth_camera": None}
-        arrays = {"rgb_jpeg": np.frombuffer(latest.raw, dtype=np.uint8)}
+        arrays = {"rgb_jpeg": np.frombuffer(jpeg, dtype=np.uint8)}
         depths = list(self._depths)
         if depths and self.depth_camera is not None:
             depth = next((d for d in depths if d.at.stamp_ns == latest.stamp_ns), depths[-1])
@@ -182,10 +229,17 @@ class WristFrames:
     the camera already serves the simulated 224x224 wrist view. A frame that is not
     ``camera``'s size, or whose warp raises, is dropped (``dropped``, ``error``). With ``dist``
     (OpenCV's coefficients for ``camera``'s K) each frame is undistorted, to the same K, before
-    the warp; OpenCV is imported only then."""
+    the warp; OpenCV is imported only then. ``fast`` warps through OpenCV too
+    (``ViewWarp.apply_cv``): the same view within one level, in a fraction of the time."""
 
-    def __init__(self, camera: Pinhole, warp: ViewWarp | None, dist: Sequence[float] | None = None):
-        self.camera, self.warp = camera, warp
+    def __init__(
+        self,
+        camera: Pinhole,
+        warp: ViewWarp | None,
+        dist: Sequence[float] | None = None,
+        fast: bool = False,
+    ):
+        self.camera, self.warp, self.fast = camera, warp, bool(fast)
         self._maps: tuple[np.ndarray, np.ndarray] | None = None
         if dist is not None:
             import cv2
@@ -220,7 +274,10 @@ class WristFrames:
         try:
             if self._maps is not None:
                 rgb = self._cv2.remap(rgb, *self._maps, self._cv2.INTER_LINEAR)
-            view = rgb if self.warp is None else self.warp.apply(rgb)
+            if self.warp is None:
+                view = rgb
+            else:
+                view = self.warp.apply_cv(rgb) if self.fast else self.warp.apply(rgb)
         except Exception as err:  # noqa: BLE001 -- the capture thread must keep running
             self.dropped += 1
             self.error = f"wrist warp: {type(err).__name__}: {err}"
@@ -237,8 +294,9 @@ class UvcWrist(WristFrames):
         camera: Pinhole,
         warp: ViewWarp | None,
         dist: Sequence[float] | None = None,
+        fast: bool = False,
     ):
-        super().__init__(camera, warp, dist)
+        super().__init__(camera, warp, dist, fast)
         # MJPG: uncompressed frames leave a second camera on the same USB 2 hub no room.
         self._reader = UvcReader(
             device,
