@@ -4,7 +4,9 @@ rate and classify every tick for the watchdogs and the twin gate's bars.
 A tick is one loop step, from the end of the previous step's wait to the end of this one's.
 With nothing late it lasts one period. A step whose work overruns the period does not sleep,
 and the next deadline restarts one period after it, so a late tick is never followed by a
-short one: the arm moves at most one period's worth per step. Ticks carry two tags: whether a
+short one. Its row goes out at its end, though, and the next step's row some ms into the next
+tick: ``RowGrid`` keeps the two a period apart in the plan, and ``Pacer.pause`` lets the loop
+wait out that period. Ticks carry two tags: whether a
 perception call ran (those ticks are counted apart and have their own cap) and the server's
 time in the policy call, which tells forward ticks from queue pops.
 """
@@ -31,6 +33,14 @@ FORWARD_MS = 2.0
 """A policy call over this many ms ran a forward; a queue pop takes microseconds."""
 LATE_SLACK_S = 0.002
 """A wake-up this far past the deadline is sleep overshoot, not a late tick."""
+GRID_TOLERANCE = 0.25
+"""Of a period: a row pushed this long after the row before it was due starts a new grid."""
+GRID_CREEP = 0.03
+"""Of a period: how far a row's due time leaves the grid towards its own push, at most."""
+GRID_GAIN = 0.1
+"""The share of a push's distance from the grid that its row takes up. Run 9 of the real arm showed
+why it is not the whole distance: the pushes were off by 2 ms at the median and 10 ms at p95, so
+with the creep alone over half of the rows sat at the creep's end, 2 ms before or after the grid."""
 
 
 @dataclass(frozen=True)
@@ -64,6 +74,49 @@ class Pacer:
         """Start a new tick now, one period to its deadline: a pause is no tick's work."""
         self.mark = self.clock()
         self.deadline = self.mark + self.period
+
+    def late(self) -> bool:
+        """Whether this tick's work is past its deadline already: its ``wait`` will not sleep."""
+        return self.clock() > self.deadline + LATE_SLACK_S
+
+    def pause(self, until: float) -> None:
+        """Sleep to ``until`` on this pacer's clock and start a new tick there."""
+        now = self.clock()
+        if now < until:
+            self.sleep(until - now)
+        self.restart()
+
+
+class RowGrid:
+    """The due times of the rows that go out, on one grid.
+
+    A row that is due one period after its own push repeats every unevenness of the loop's
+    pushes in the plan: the time from the observation to the push differs from step to step by
+    some ms, and the arm is asked for a row's way in a period that is as much shorter or
+    longer. On the grid a row is due one period after the row before it. The grid follows the
+    loop slowly: a row takes up ``gain`` of its own push's distance from the grid, and never more
+    than ``creep`` of a period. So a steady offset is taken up within some tens of rows, and the
+    scatter of single pushes reaches the due times at a tenth of its size.
+
+    A row pushed more than ``tolerance`` of a period after the row before it was due starts a
+    new grid, one period after its push: the arm stood, or the loop fell behind. A row pushed
+    early never does, so two rows are never due closer than a period less the creep."""
+
+    def __init__(self, period_s: float, tolerance=GRID_TOLERANCE, creep=GRID_CREEP, gain=GRID_GAIN):
+        self.period = float(period_s)
+        self.tolerance, self.creep = tolerance * self.period, creep * self.period
+        self.gain = float(gain)
+        self.last: float | None = None
+
+    def due(self, now: float) -> float:
+        """The due time of the row that is pushed at ``now``, on the clock of ``now``."""
+        due = now + self.period
+        if self.last is not None:
+            off = now - self.last  # a push on the grid comes when the row before it is due
+            if off <= self.tolerance:
+                due = self.last + self.period + max(-self.creep, min(self.creep, self.gain * off))
+        self.last = due
+        return due
 
 
 class TickLog:

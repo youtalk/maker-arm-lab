@@ -38,6 +38,102 @@ def test_a_restart_starts_a_fresh_tick_after_a_pause():
     assert pacer.wait() == pytest.approx(PERIOD)
 
 
+def test_the_pacer_says_when_a_ticks_work_is_past_its_deadline():
+    clock = FakeClock()
+    pacer = pacing.Pacer(PERIOD, clock, clock.sleep)
+    clock.advance(0.010)
+    assert not pacer.late()
+    clock.advance(PERIOD - 0.010 + pacing.LATE_SLACK_S / 2)  # a wake-up's overshoot
+    assert not pacer.late()
+    clock.advance(0.010)
+    assert pacer.late()
+    pacer.wait()
+    assert not pacer.late() and clock.sleeps == []
+
+
+def test_a_pause_sleeps_to_its_end_and_starts_a_fresh_tick_there():
+    clock = FakeClock()
+    pacer = pacing.Pacer(PERIOD, clock, clock.sleep)
+    clock.advance(1.6)
+    assert pacer.wait() == pytest.approx(1.6)
+    until = clock() + PERIOD
+    clock.advance(0.004)
+    pacer.pause(until)
+    assert clock.sleeps == [pytest.approx(PERIOD - 0.004)] and clock() == pytest.approx(until)
+    clock.advance(0.010)
+    assert pacer.wait() == pytest.approx(PERIOD)  # the pause was no tick's work
+    pacer.pause(clock() - 1.0)  # an end that has passed: no sleep, and a fresh tick now
+    assert len(clock.sleeps) == 2
+    clock.advance(0.010)
+    assert pacer.wait() == pytest.approx(PERIOD)
+
+
+ROW = 1.0 / 15.0  # the rig's rows: 30 Hz at dilation 0.5
+CREEP, GAIN = pacing.GRID_CREEP * ROW, pacing.GRID_GAIN
+
+
+def test_the_first_row_of_a_grid_is_due_one_period_after_its_push():
+    grid = pacing.RowGrid(ROW)
+    assert grid.due(5.0) == pytest.approx(5.0 + ROW)
+
+
+def test_rows_pushed_unevenly_are_due_a_period_apart_within_a_tenth_of_the_scatter():
+    rng = np.random.default_rng(0)
+    grid, plain, dues = pacing.RowGrid(ROW), [], []
+    for i in range(400):
+        now = 5.0 + i * ROW + float(rng.uniform(-0.009, 0.009))  # the record's worst pushes
+        plain.append(now + ROW)
+        dues.append(grid.due(now))
+    off_plain, off_grid = np.abs(np.diff(plain) - ROW), np.abs(np.diff(dues) - ROW)
+    assert off_plain.max() > 0.012 and off_grid.max() <= CREEP + 1e-12
+    assert CREEP == pytest.approx(0.002)  # under the 3 ms of the design's bar
+    # A row takes up a tenth of its push's distance, so no row sits at the creep's end.
+    assert GAIN == pytest.approx(0.1) and off_grid.max() < 0.0012
+    assert np.median(off_grid) < 0.0005 < np.median(off_plain)
+    # The grid stays with the loop: no row is due far from one period after its own push.
+    assert np.abs(np.asarray(dues) - np.asarray(plain)).max() < 0.009 + 3 * CREEP
+
+
+def test_with_the_whole_distance_taken_up_most_rows_sit_at_the_creeps_end():
+    """What run 9 of the real arm showed (``gain`` 1 is the grid as it first was)."""
+    rng = np.random.default_rng(0)
+    grid, dues = pacing.RowGrid(ROW, gain=1.0), []
+    for i in range(400):
+        dues.append(grid.due(5.0 + i * ROW + float(rng.uniform(-0.009, 0.009))))
+    off = np.abs(np.diff(dues) - ROW)
+    assert np.median(off) == pytest.approx(CREEP)
+
+
+def test_a_steady_offset_is_taken_up_over_some_tens_of_rows():
+    grid = pacing.RowGrid(ROW)
+    grid.due(5.0)
+    ahead = []
+    for i in range(1, 61):
+        now = 5.0 + i * ROW + 0.010  # every push from here 10 ms later in its tick
+        ahead.append(grid.due(now) - now)
+    assert ahead[0] == pytest.approx(ROW - 0.010 * (1 - GAIN))  # due sooner than its own period
+    assert ahead[:8] == pytest.approx([ROW - 0.010 * (1 - GAIN) ** k for k in range(1, 9)])
+    assert ahead[-1] == pytest.approx(ROW, abs=0.00002)  # 4 s on, the offset is the grid's
+
+
+def test_a_row_pushed_long_after_the_one_before_was_due_starts_a_new_grid():
+    grid = pacing.RowGrid(ROW)
+    first = grid.due(5.0)
+    tolerance = pacing.GRID_TOLERANCE * ROW
+    late = first + tolerance + 0.001  # the arm stood, or the loop fell behind
+    assert grid.due(late) == pytest.approx(late + ROW)
+    edge = grid.last + tolerance - 0.001
+    assert grid.due(edge) == pytest.approx(edge + ROW - (1 - GAIN) * (tolerance - 0.001))
+
+
+def test_a_row_pushed_early_is_never_due_closer_than_a_period_less_the_creep():
+    grid = pacing.RowGrid(ROW)
+    stalled = grid.due(5.0)  # the row of a step that a look held up
+    early = grid.due(5.010)  # the next step's row, 10 ms later
+    assert early == pytest.approx(stalled + ROW - CREEP)
+    assert grid.due(5.010 + ROW) == pytest.approx(early + ROW - CREEP)  # and it comes back slowly
+
+
 def test_the_tick_log_tags_one_tick_and_starts_the_next_clean():
     log = pacing.TickLog()
     log.note_perception()
