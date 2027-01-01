@@ -553,6 +553,25 @@ def test_an_empty_shelf_is_empty_once_every_place_was_seen(run4, worker_calls):
     assert worker_calls() == 4 and not last.detections and not last.covered
 
 
+@pytest.mark.parametrize("put", [True, False], ids=["over a box", "on the way"])
+def test_a_place_seen_empty_stays_empty_unless_a_part_fell(run4, worker_calls, put):
+    """At the last release the arm hides 37 of 49 places. The look before had each in plain view."""
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took, perceiver.put = torch.tensor([[*RED, 0.005]]), True, True
+    assert _places(look(START, [BLUE])) == [BLUE]
+    env.marker_points, perceiver.put = torch.tensor([[*BLUE, 0.005]]), put
+    state = look(OVER_BOX, [])
+    assert not state.detections and worker_calls() == 3
+    assert state.covered == (not put)
+
+
+def test_a_part_that_the_hand_pushed_away_may_lie_at_any_hidden_place(run4):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took, perceiver.put = torch.tensor([[*BLUE, 0.005]]), True, True
+    state = look(OVER_BOX, [])  # red lay in plain view of this pose and is not there any more
+    assert not state.detections and state.covered
+
+
 def test_a_look_that_is_put_off_reads_no_picture(run4, worker_calls):
     perceiver, env, look = run4
     env.marker_points, perceiver.took = torch.tensor([[*BLUE, 0.005]]), True
