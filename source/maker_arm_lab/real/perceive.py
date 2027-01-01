@@ -629,13 +629,13 @@ class RealPerception:
             self.env.trip("perception", f"lift class {cls!r}")
         return str(cls), 0
 
-    def warm_up(self, margin: float = 0.0) -> tuple[list, list]:
+    def warm_up(self, margin: float = 0.0) -> tuple[list, dict]:
         """Before the first tick: one ``parts`` call, and the boxes, each kept from the first picture
         that shows it. The first call of a freshly started worker took 1.3 s (2026-12-30), over the
         cap of a perception tick. Nothing moves from here to the first look, which takes this answer.
 
-        Returns the places of the parts, and of those that lie up to ``margin`` beside the picking
-        area. With 3 cm of it the worker takes 2.0 s and not 1.2 (2027-01-01)."""
+        Returns the places of the parts, and the worker's reply with what lies up to ``margin`` beside
+        the picking area. With 3 cm of it the worker takes 2.0 s and not 1.2 (2027-01-01)."""
         frame = self.env.overhead_frame()
         header = {**frame.header, "margin": margin} if margin else frame.header
         try:
@@ -655,7 +655,7 @@ class RealPerception:
         self._ahead = OverheadLook(frame.header, frame.arrays, (math.nan,) * 3, reply=call)
         seen = answer[0]
         parts = [d["centre"] for d in seen["detections"] if self.env.rig.may_lie(d["size"])]
-        return parts, seen.get("outside", [])
+        return parts, seen
 
     def answer(self, reply: Future):
         """The worker's answer to a look taken ahead. The arm holds while it is on its way."""

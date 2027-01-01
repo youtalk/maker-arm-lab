@@ -69,6 +69,25 @@ def test_look_says_why_the_shelf_is_not_ready():
     ]
 
 
+def test_look_says_that_the_arm_leaves_the_bricks_at_the_far_edge():
+    """What the worker read before the run of 2027-01-01 11:59: the area's edge cut one brick, and the
+    middle of another lay outside. At y -103 mm it reads a box's rim."""
+    rig = RigConfig(tray_centre=(0.195, 0.0), tray_interior=(0.14, 0.18), parts=((0.0318, 0.0158),))
+    reply = {
+        "detections": [
+            {"centre": [0.233, 0.058, 0.0], "size": [0.0318, 0.0158, 0.0096]},
+            {"centre": [0.254, -0.011, 0.0], "size": [0.0238, 0.0078, 0.0096]},
+            {"centre": [0.181, -0.041, 0.0], "size": [0.0798, 0.0318, 0.0096]},
+        ],
+        "outside": [[0.267, 0.051], [0.197, -0.103]],
+    }
+    far = shelf.far_edge(reply, rig)
+    assert far == [[0.254, -0.011, 0.0], [0.267, 0.051]]
+    words = shelf.pull(far, rig)
+    assert "2 MORE at the far edge" in words and "pull them 3 cm toward the arm" in words
+    assert shelf.pull([], rig) == "" and shelf.far_edge({"detections": []}, rig) == []
+
+
 def test_look_says_when_the_camera_has_moved():
     assert shelf.camera_moved(1.0) == ("", "")
     why, remark = shelf.camera_moved(7.6)
