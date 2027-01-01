@@ -199,8 +199,9 @@ pace.
   forwards are the next two parts.
 - The arm stands 3 to 4 mm off its command, and the loop corrects only the last way down. The correction
   belongs in the controller of maker-arm-rs.
-- The jaws have no speed limit when they open. One jump of 38 mm drove them into their stop with
-  7.5 N m, so the steps open them in five parts.
+- The jaws opened in five steps, because one jump of 38 mm drove them into their stop with 7.5 N m. Each
+  step overshot by 4 to 6 mm. `maker-arm-cli run` now moves the jaw along one smooth curve of 1.8 s
+  (maker-arm-rs #65). That has run on the simulated arm only.
 - `--look_ahead` and `--carry_limit` have not run on the real arm. The arm still stands over the box for
   1.2 s and more at each release.
 - All runs had 2x4 bricks that lay alone. Other parts, touching parts and a full heap are not tried.
