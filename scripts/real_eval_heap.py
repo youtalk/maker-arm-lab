@@ -25,6 +25,9 @@ other settings before it connects the arm:
   (``OVERHEAD=stand``);
 - ``pi05_left`` and ``pi05_right``: the same with that stand beside the arm (left is +y).
 - ``pi05_right_moving``: ``pi05_right`` with the forward in the background, so the arm moves on.
+- ``pi05_flow``: adapted to the teacher that moves without stops and turns the wrist clockwise
+  (``TEACHER="--flow --descend_speed 2.5 --wrist_max_deg 45"``), in the view of that stand where it was
+  measured (``OVERHEAD=shelf``), with a short forward in the background.
 
 Every policy so far learned over a desk level with the arm's base, so the loop serves it with
 ``level_desk`` at the drop of the rig's desk (``desk_z`` in the rig JSON). Measure that height: a
@@ -141,6 +144,16 @@ SERVED_PI05_MOVING = {
 --eager``, and ``n_action_steps`` 50 in its ``config.json``. At half pace 12 steps are 0.8 s, and a
 guided forward has to fit in them (``pi05_server.py``). With 25 the guidance ends where the played
 actions begin, and in run 8 of the first arm (2026-12-31) the hand went back and forth on its way."""
+SERVED_PI05_FAST = {
+    **SERVED_PI05_MOVING,
+    "infer_delay": 7,
+    "num_inference_steps": 5,
+    "vision_autocast": True,
+}
+"""The same with the forward made short: ``--vision_autocast --num_steps 5 --infer_delay 7``. On the
+Jetson Thor it takes 0.21 s instead of 0.41, so the picture behind a played row is 0.33 s younger. In
+the simulator the policy of ``pi05_flow`` put 184 of 200 parts into the right box so, and 177 with the
+long forward at a delay of 12."""
 SERVED_PI05_SWITCHES = {
     **SERVED_SWITCHES,
     "retry_noise_at": 20,
@@ -203,6 +216,9 @@ POLICIES = {
     "pi05_right": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "right_view", PI05_FORWARD_S),
     "pi05_right_moving": Served(
         SERVED_PI05_MOVING, SERVED_MOVING_SWITCHES, "right_view", PI05_FORWARD_S
+    ),
+    "pi05_flow": Served(  # adapted to the teacher of --flow, in the view of the shelf
+        SERVED_PI05_FAST, SERVED_MOVING_SWITCHES, "shelf_view", PI05_FORWARD_S
     ),
 }
 

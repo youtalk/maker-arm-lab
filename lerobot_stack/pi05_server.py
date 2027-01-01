@@ -72,6 +72,9 @@ n_action_steps - D. Neither the policy id nor the inference block records this c
 At that cadence the guidance ends where the played rows begin: they follow the picture of D steps
 ago alone. In run 8 of the first arm (2026-12-31, D = 12) a carry began within those D steps, the next
 chunk did not know it, and the hand turned back 67 mm. --eager, below, closes that gap.
+--vision_autocast leaves LeRobot's bfloat16 autocast of the vision tower on (``load_pi05`` turns it
+off). The actions change a little, so it is a serving of its own: the policy id gets ``+visbf16``
+after ``+steps<N>``, and the inference block ``"vision_autocast": true``.
 --background makes that delay real. The forward runs in a thread of its own while the lane plays
 on, and its chunk arrives at the same call as under the emulation, so the arm of a real rig moves
 through a forward and the simulator's read of the same D counts for it. A forward that is not
@@ -91,10 +94,10 @@ before. An id outside [0, 4) is bad_obs. The policy id does not change: the clie
 records the switch.
 2026-10-05 on Machine A's RTX 5090, shared with ACT read servers, on a 50-step dry-run checkpoint:
 one forward of 1 row took 172-207 ms, 3 rows 245-291 ms and 6 rows 346 ms, at 9.4 GiB peak.
-Every forward prints "FORWARD rows=N ms=T" (plus " retry=K", the rows forwarded at the retry
-noise, with --retry_noise_scale on, " still=K", the rows resampled, with the rule on, and
-" latched=K", the rows the latch changed, with it on), so a read's log holds its batch sizes and
-times.
+Every forward prints "FORWARD t=S rows=N ms=T", S its start in Unix seconds (plus " retry=K", the
+rows forwarded at the retry noise, with --retry_noise_scale on, " still=K", the rows resampled, with
+the rule on, and " latched=K", the rows the latch changed, with it on), so a log holds its batch sizes
+and times.
 
 The checkpoint is a pretrained_model directory of a pi05 fine-tune on the derived dataset; its
 action_space.json marker (the same walk as policy_server's) must say "absolute" and name the
@@ -402,7 +405,7 @@ class SharedServer:
         """The warped chunks of one refill: its forwards, with the retry rows apart and the still
         rows drawn again, and the latch. It prints the FORWARD line."""
         rows = len(retrying)
-        start = time.perf_counter()
+        at, start = time.time(), time.perf_counter()
         retried = np.flatnonzero(retrying) if self._retry is not None else []
         if len(retried):  # the retry rows' arm noise at S, in a forward of their own
             rest = np.setdiff1d(np.arange(rows), retried)
@@ -421,7 +424,7 @@ class SharedServer:
             chunk, latched = latch_jaw(chunk, obs["state"], self._latch)
         self.forward_sizes.append(rows)
         ms = 1000 * (time.perf_counter() - start)
-        log = f"FORWARD rows={rows} ms={ms:.1f}"  # the read's batch log
+        log = f"FORWARD t={at:.3f} rows={rows} ms={ms:.1f}"  # the read's batch log
         log += "" if self._retry is None else f" retry={len(retried)}"
         log += "" if self._still is None else f" still={len(still)}"
         log += f" latched={latched}" if self._latch else ""
@@ -547,6 +550,7 @@ def load_pi05(
     jaw_noise_shared: bool = False,
     jaw_noise_abs: float | None = None,
     rtc_delay: int = 0,
+    vision_autocast: bool = False,
 ):
     """(predict_chunk, n_action_steps, inference, gripper, sampling) of a pi05 pretrained_model
     directory. ``sampling`` is the policy id's ``+steps<N>+noise<S>+jawnoise<J>+jawshared`` and
@@ -578,7 +582,9 @@ def load_pi05(
     # faster. Every read before 0.7 served it in float32, and with the autocast the MS7k policy
     # leaves the bar of pi05_parity.py on one wrist joint. This attribute only turns it off, so
     # the reads stay comparable. (Training runs the tower under autocast in every version.)
-    policy.model.paligemma_with_expert.precision = torch.float32
+    # ``vision_autocast`` leaves it on: on a Jetson Thor the tower then takes 20 ms, not 110.
+    if not vision_autocast:
+        policy.model.paligemma_with_expert.precision = torch.float32
     config = policy.config
     images = sorted(config.image_features)
     state, action = config.robot_state_feature.shape, config.output_features["action"].shape
@@ -614,6 +620,8 @@ def load_pi05(
     kwargs, sampling = {}, ""  # what reaches sample_actions: nothing at the defaults
     if num_steps not in (None, config.num_inference_steps):
         kwargs["num_steps"], sampling = num_steps, f"+steps{num_steps}"
+    if vision_autocast:
+        sampling += "+visbf16"
     if noise_scale != 1.0:
         sampling += f"+noise{noise_scale}"
     if jaw_noise_scale != 1.0:
@@ -666,6 +674,7 @@ def load_pi05(
         "temporal_ensemble_coeff": None,
         "chunk_size": int(config.chunk_size),
         "num_inference_steps": int(kwargs.get("num_steps", config.num_inference_steps)),
+        **({"vision_autocast": True} if vision_autocast else {}),
         **({"noise_scale": noise_scale} if noise_scale != 1.0 else {}),
         **({"jaw_noise_scale": jaw_noise_scale} if jaw_noise_scale != 1.0 else {}),
         **({"jaw_noise_shared": True} if jaw_noise_shared else {}),
@@ -707,6 +716,9 @@ def main() -> int:
     parser.add_argument("--infer_delay", type=int, default=0, help="MS7j: steps a chunk waits")
     parser.add_argument("--infer_delay_jitter", type=int, default=0, help="MS7k: delay +- J")
     parser.add_argument("--rtc", action="store_true", help="MS7j: real-time chunking")
+    parser.add_argument(
+        "--vision_autocast", action="store_true", help="the vision tower in bfloat16, as LeRobot"
+    )
     parser.add_argument("--background", action="store_true", help="forward while the lane plays on")
     parser.add_argument("--eager", action="store_true", help="forward as soon as a chunk arrived")
     try:
@@ -745,6 +757,7 @@ def main() -> int:
             args.jaw_noise_shared,
             jaw_abs,
             args.infer_delay if args.rtc else 0,
+            args.vision_autocast,
         )
         policy_id = f"pi05:{args.checkpoint}" + (
             f"+warp{args.action_warp}" if args.action_warp != 1.0 else ""

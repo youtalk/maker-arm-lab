@@ -241,6 +241,11 @@ def test_pi05_is_served_as_its_reads_were():
             "clear_enough": 0.020,
         },
     )
+    assert real_eval_heap.POLICIES["pi05_flow"] == dataclasses.replace(
+        real_eval_heap.POLICIES["pi05_right_moving"],
+        inference={**moving, "infer_delay": 7, "num_inference_steps": 5, "vision_autocast": True},
+        view="shelf_view",
+    )
     act = real_eval_heap.POLICIES["act_s"]
     assert act == real_eval_heap.Served(
         real_eval_heap.SERVED_INFERENCE, real_eval_heap.SERVED_SWITCHES, "", 0.0
