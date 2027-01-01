@@ -5,6 +5,7 @@ carry entry is ``test_perceived_loop.test_no_decision_reads_the_truth`` (``_carr
 import itertools
 import json
 import math
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -351,15 +352,21 @@ def test_a_part_gripped_and_not_lifted_goes_to_the_rig(monkeypatch):
     The rig takes the part after 45 such steps, lifts it straight up and sets it down in its box."""
     monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 600)
     switches = {"noise_scales": ZERO, "carry_guard": True}
-    picks, entered = [], OracleRig._enter_phase
+    picks, entered, planned = [], OracleRig._enter_phase, []
 
     def enter(rig, i, scene, **kwargs):
         entered(rig, i, scene, **kwargs)
         if rig.carries[i] is not None and rig.goals[i].target_pos is not None:
             picks.append((rig.pick_point(i).tolist(), rig.goals[i].target_pos.tolist()))
 
+    def clocked(mp):  # an env whose ticks have a cap, as the real arm's: each leg's plan is noted
+        scene = _stuck_scene(mp)
+        scene[0].ticks = SimpleNamespace(note_plan=lambda: planned.append(1))
+        return scene
+
     monkeypatch.setattr(OracleRig, "_enter_phase", enter)
-    ep = _run(_stuck_scene, monkeypatch, **switches, lift_limit=45)[0]["episodes"][0]
+    ep = _run(clocked, monkeypatch, **switches, lift_limit=45)[0]["episodes"][0]
+    assert len(planned) >= len(picks) > 1
     assert ep["cycle_census"][0]["handoff"] == "placed" and ep["cycle_classes"][0] == "stowed"
     (start, up), (top, box) = picks[:2]
     assert up[:2] == pytest.approx(start[:2], abs=1e-4) and start[2] < 0.02
