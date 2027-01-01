@@ -9,6 +9,7 @@ import sys
 
 import numpy as np
 import pytest
+import torch
 from PIL import Image
 
 from helpers import ROOT, load_script
@@ -46,7 +47,7 @@ class FakeSegmenter:
     def __init__(self, sure=0.95):
         self.sure = sure
 
-    def masks(self, rgb, points, each=1):
+    def masks(self, rgb, points, each=1, min_score=0.0):
         bright, dark = rgb[..., 1] > 200, rgb[..., 1] < 60
         out = np.repeat(~(bright | dark)[None], len(points), axis=0)
         for i, (x, y) in enumerate(points):
@@ -57,7 +58,8 @@ class FakeSegmenter:
                 out[i] = window & bright
             elif dark[r, c]:
                 out[i] = dark
-        return out, np.full(len(points), self.sure)
+        n = len(points) if self.sure >= min_score else 0
+        return out[:n], np.full(n, self.sure)
 
 
 def footprint(cam, obj, plane_z):
@@ -115,8 +117,8 @@ def test_parts_drops_a_mask_that_the_model_is_not_sure_of():
 class ShadowSegmenter(FakeSegmenter):
     """The model as it is on the real shelf: a brick's mask takes the shadow beside it too."""
 
-    def masks(self, rgb, points, each=1):
-        masks, sure = super().masks(rgb, points, each)
+    def masks(self, rgb, points, each=1, min_score=0.0):
+        masks, sure = super().masks(rgb, points, each, min_score)
         for mask, (x, y) in zip(masks, points, strict=True):
             if rgb[int(y), int(x), 1] > 200:
                 mask |= rgb[..., 1] < 60
@@ -166,6 +168,55 @@ def test_a_desk_under_the_base_moves_the_detections_down_with_it():
     for a, b in zip(level, low, strict=True):
         assert b["centre"] == pytest.approx([*a["centre"][:2], a["centre"][2] - 0.044], abs=1e-6)
         assert b["size"] == pytest.approx(a["size"], abs=1e-6)
+
+
+def test_the_rig_s_smallest_part_sets_how_many_prompts_it_takes():
+    class Counting(FakeSegmenter):
+        def masks(self, rgb, points, *args, **more):
+            self.prompts = len(points)
+            return super().masks(rgb, points, *args, **more)
+
+    jpeg, _ = frame()
+    prompts, found = [], []
+    for more in (
+        {},
+        {"parts": [[0.0318, 0.0158]]},
+        {"parts": [[0.0318, 0.0158], [0.0158, 0.0078]]},
+    ):
+        seg = Counting()
+        found.append(call("parts", jpeg, None, RIG | more, segmenter=seg)[0]["detections"])
+        prompts.append(seg.prompts)
+    assert prompts[1] < 0.6 * prompts[0] and prompts[2] == prompts[0]  # 11.2 mm for 8 mm
+    assert [len(f) for f in found] == [2, 2, 2]
+
+
+def test_a_mask_that_the_model_is_not_sure_of_is_not_copied():
+    """The batches go through the two halves of ``SAM2ImagePredictor.predict``."""
+
+    class Predictor:
+        def set_image(self, rgb):
+            self.shape = rgb.shape[:2]
+
+        def _prep_prompts(self, coords, labels, box, mask, normalize):
+            return None, torch.as_tensor(coords), torch.as_tensor(labels), None
+
+        def _predict(self, xy, labels, multimask_output):
+            k = 3 if multimask_output else 1
+            n, x = len(xy), xy[:, 0, 0]
+            masks = torch.zeros(n, k, *self.shape, dtype=torch.bool)
+            masks[torch.arange(n), :, 0, x.long()] = True
+            return masks, (x / 10)[:, None] - 0.1 * torch.arange(k), None
+
+    seg = worker.Segmenter.__new__(worker.Segmenter)
+    seg._torch, seg._predictor, seg._device, seg.BATCH = torch, Predictor(), "cpu", 2
+    rgb, points = np.zeros((4, 10, 3), np.uint8), [(x, 0) for x in (9, 3, 8)]
+    masks, scores = seg.masks(rgb, points, min_score=0.8)
+    assert masks.shape == (2, 4, 10) and masks.dtype == bool
+    assert masks[:, 0].argmax(axis=1).tolist() == [9, 8]
+    assert scores.dtype == np.float64 and scores == pytest.approx([0.9, 0.8])
+    masks, scores = seg.masks(rgb, points, each=3)
+    assert len(masks) == 9 and scores[:3] == pytest.approx([0.9, 0.8, 0.7])
+    assert seg.masks(rgb, [])[0].shape == (0, 4, 10)
 
 
 def test_boxes_returns_the_boxes_in_the_bands():
@@ -313,7 +364,7 @@ class LabelSegmenter:
     def __init__(self):
         self.labels = []
 
-    def masks(self, rgb, points, each=1):
+    def masks(self, rgb, points, each=1, min_score=0.0):
         label = np.abs(rgb[..., 1:2].astype(int) - np.array(LEVELS)).argmin(axis=-1)
         out = np.zeros((len(points), *rgb.shape[:2]), bool)
         for i, (x, y) in enumerate(points):
