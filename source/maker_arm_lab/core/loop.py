@@ -1440,6 +1440,7 @@ class EnvState:
     rake_mem: perception.PositionMemory = field(default_factory=perception.PositionMemory)
     counts: Counter = field(default_factory=Counter)
     look_since: int | None = None  # the step a streak of empty selections began (look_again)
+    took: bool = False  # ``perceived``: the last cycle lifted something
     wrist: perception.WristCamera | None = None  # ``wrist_fix``: this env's wrist look
     forces: list[float] = field(default_factory=list)  # MS7d: N, each approach step's force
     events: Counter = field(default_factory=Counter)  # MS7f: EVENT_NAMES this episode ran
@@ -1612,14 +1613,20 @@ def over_tray(xy, lean_deg: float, height: float = layout.TRAY_WALL_HEIGHT) -> b
 
 
 def look_again(
-    tool_xy, lean_deg: float, streak: int, height: float = layout.TRAY_WALL_HEIGHT
+    tool_xy,
+    lean_deg: float,
+    streak: int,
+    height: float = layout.TRAY_WALL_HEIGHT,
+    covered: bool = False,
+    cap: int | None = None,
 ) -> bool:
     """``perceived``: after a selection with neither a target nor a rake, wait and perceive
     again instead of ending the episode ``no_candidate``? Yes while the tool may hide a part
-    in the tray (``tool_clear_of_tray``, walls ``height`` high) and the streak of empty
-    selections, ``streak`` steps old (0 at its first), is under the retreat wait's cap. Pure."""
-    cap = int(SELECT_WAIT_FRACTION * CYCLE_STEP_BUDGET)
-    return not tool_clear_of_tray(tool_xy, lean_deg, height) and streak < cap
+    in the tray (``tool_clear_of_tray``, walls ``height`` high), or the picture showed the arm over
+    it (``covered``), and the streak of empty selections, ``streak`` steps old (0 at its first), is
+    under ``cap``, the retreat wait's unless the env has its own (``look_again_steps``). Pure."""
+    cap = int(SELECT_WAIT_FRACTION * CYCLE_STEP_BUDGET) if cap is None else cap
+    return (covered or not tool_clear_of_tray(tool_xy, lean_deg, height)) and streak < cap
 
 
 def over_box(xy, boxes, sizes) -> bool:
@@ -2370,6 +2377,7 @@ def _perceived_scene(st: EnvState, env, rig, i: int, k: int):
     one slot per part (``PerceivedState.scene``), the perceived sizes and closing axes, and the
     failure and rake counts by position. Returns the state and the scene. Under
     ``marker_bias`` every centre is first corrected by the gripper marker's estimate."""
+    st.perceiver.took = st.took  # a rig's perceiver keeps the parts that the arm hides
     state = st.perceiver.perceive(backend_of(env).overhead(env, rig, i))
     if st.marker is not None:
         st.marker.look(rig.pick_point(i).tolist())
@@ -2430,6 +2438,7 @@ def _close_cycle(
     st.targets.append(cycle.target)
     st.stowed_parts.extend(stowed)
     _book_census(st, cycle, reason)
+    st.took = cycle.lift_detected or cycle.carried
     if books_failure(ok, cycle.target, stowed, book_miss) and scene is not None:
         st.selector._mark_failure(scene, cycle.target)
     st.cycle = None
@@ -3102,6 +3111,11 @@ def rollout(
                 if not ready:
                     st.select_wait_steps += 1
                     continue
+            # A rig's look takes a second and holds the arm, which must move on to uncover the area.
+            every = getattr(env, "look_again_every", 1)
+            if st.look_since is not None and (step - st.look_since) % every:
+                st.counts["look_again_steps"] += 1
+                continue
             if (box_empty or refill or stretch) and between_cycles(
                 env,
                 i,
@@ -3168,7 +3182,8 @@ def rollout(
                 continue
             if target is None and perceived and st.selector.cycles < cycle_budget:
                 streak = 0 if st.look_since is None else step - st.look_since
-                if look_again(top_picks[i][:2], lean, streak, wall_height):
+                cap = getattr(env, "look_again_steps", None)
+                if look_again(top_picks[i][:2], lean, streak, wall_height, state.covered, cap):
                     if st.look_since is None:
                         st.look_since = step
                         st.counts["look_again_waits"] += 1

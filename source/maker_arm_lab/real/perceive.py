@@ -37,15 +37,17 @@ from __future__ import annotations
 import importlib.util
 import math
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+import numpy as np
 import zmq
 
 from maker_arm_lab.core import desk_boxes
 from maker_arm_lab.core.perception import Detection, MarkerBias, PerceivedState
 from maker_arm_lab.real import tags
-from maker_arm_lab.real.camera_model import Pinhole, Pose
+from maker_arm_lab.real.arm_shape import ArmShape
+from maker_arm_lab.real.camera_model import Pinhole, Pose, quat_matrix
 from maker_arm_lab.real.rig import fold_box_yaw, label_boxes
 
 PERCEPTION_STACK = Path(__file__).resolve().parents[3] / "perception_stack"
@@ -60,6 +62,10 @@ hold."""
 MARKER_MAX_M = 0.030
 """m: a gripper tag that reads further than this from its FK point ends the run. The phone or the
 base has moved, or the rig is another arm's, and the parts are as far off as the tag."""
+
+
+SAME_PART_M = 0.020
+"""Two looks at a part less than this apart, in x and y, are one part."""
 
 
 def _load_protocol():
@@ -145,6 +151,39 @@ class OverheadLook:
     pick: tuple[float, float, float]
 
 
+def _near(d: Detection, places) -> bool:
+    """Whether ``d`` lies at one of ``places``. A NaN place is none."""
+    return any(math.dist(d.centre[:2], p[:2]) < SAME_PART_M for p in places)
+
+
+class Hidden:
+    """What the arm hides of the picking area in one overhead picture."""
+
+    def __init__(self, backend: RealPerception, look: OverheadLook):
+        env, cam = backend.env, look.header["camera"]
+        k, (width, height) = cam["k"], cam["size"]
+        camera = Pinhole(width, height, k[0], k[4], k[2], k[5])
+        pose = Pose.from_pos_quat(cam["pose"]["pos"], cam["pose"]["quat"])
+        self._down = np.array([0.0, 0.0, env.base_z])
+        poses = env.overhead_arm()
+        self._covers = lambda p: backend.arm_shape.covers(p - self._down, camera, pose, poses)
+        (cx, cy), (lx, ly) = env.rig.tray_centre, env.rig.tray_interior
+        area = Detection((cx, cy, 0.0), (1.0, 0.0, 0.0, 0.0), (lx, ly, 0.0), "", -1)
+        self.any = bool(self._covers(self._grid(area)).any())
+        """Whether the arm hides any of the area."""
+
+    @staticmethod
+    def _grid(d: Detection) -> np.ndarray:
+        """(49, 3): points spread over the footprint of ``d``, over the desk."""
+        u = (np.arange(7) - 3.0) / 6.0
+        local = np.stack([*(g.ravel() for g in np.meshgrid(u, u)), np.zeros(49)], axis=1)
+        return local * d.size @ quat_matrix(d.quat).T + d.centre
+
+    def __call__(self, d: Detection) -> bool:
+        """Whether most of the place of ``d`` is behind the arm."""
+        return self.any and bool(self._covers(self._grid(d)).mean() > 0.5)
+
+
 class RealPerceiver:
     """``perception.Perceiver``'s surface on the worker."""
 
@@ -156,6 +195,11 @@ class RealPerceiver:
         self.sizes: list[tuple[float, float, float]] = []
         """The size in each slot of the last perceive call. The loop perceives only to select, so
         through a cycle these are the ones its target was selected from."""
+        self._seen: list[Detection] = []
+        self.took = False
+        """Whether the last cycle lifted its target. The loop sets it before each look."""
+        self.not_parts = 0
+        """How many detections lay on the arm."""
 
     @property
     def box_poses(self) -> tuple[tuple[float, float, float], ...]:
@@ -185,23 +229,34 @@ class RealPerceiver:
     def perceive(self, look: OverheadLook) -> PerceivedState:
         self.last_look = look
         reply, _ = self.backend.request("parts", look.header, look.arrays)
-        detections = []
-        for slot, d in enumerate(reply.get("detections", [])[: self.backend.num_slots]):
+        found = []
+        for d in reply.get("detections", []):
             try:
                 proto.validate_detection(d)
             except ValueError as err:
                 self.backend.env.trip("perception", str(err))
-            detections.append(
+            found.append(
                 Detection(
                     centre=self.backend.over_desk(d["centre"]),
                     quat=tuple(float(v) for v in d["quat"]),
                     size=tuple(float(v) for v in d["size"]),
                     cls=d["cls"],
-                    sim_index=slot,
+                    sim_index=-1,
                 )
             )
+        hidden = self.backend.hidden(look)
+        seen = [d for d in found if not hidden(d)]
+        # A part under the arm is unknown, not gone: it stays where the last look saw it, unless
+        # it was the target (the frozen marker) of a cycle that lifted it.
+        gone = [self.backend.env.marker_points[0].tolist()] if self.took else []
+        seen += [
+            d for d in self._seen if hidden(d) and not _near(d, [*gone, *(s.centre for s in seen)])
+        ]
+        self.not_parts += sum(hidden(d) for d in found)
+        detections = [replace(d, sim_index=j) for j, d in enumerate(seen[: self.backend.num_slots])]
+        self._seen = detections
         self.sizes = [d.size for d in detections]
-        return PerceivedState(detections, self._box_poses)
+        return PerceivedState(detections, self._box_poses, covered=hidden.any)
 
     def classify(self, true_cls: str, part: int | None = None) -> str:
         """The wrist class ``lift_class`` measured, as it is."""
@@ -327,11 +382,15 @@ class RealPerception:
     def __init__(self, env, client: WorkerClient, num_slots: int, read_lift: bool = True):
         self.env, self.client, self.num_slots = env, client, int(num_slots)
         self.read_lift = read_lift
+        self.arm_shape = ArmShape()
         self.last_marker: RealMarker | None = None
         """The episode's marker, for the payload."""
         self.last_perceiver: RealPerceiver | None = None
         self.wrist_target: tuple[float, tuple[float, float, float]] = (math.nan, (math.nan,) * 3)
         """The z (in the arm's base frame) and the size of the wrist look's target."""
+
+    def hidden(self, look: OverheadLook) -> Hidden:
+        return Hidden(self, look)
 
     def over_desk(self, point) -> tuple[float, float, float]:
         """A point of the arm's base frame with its z counted from the desk."""
