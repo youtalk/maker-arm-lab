@@ -399,10 +399,10 @@ def test_the_rig_view_moves_the_marker_and_the_context_row():
     assert rows[0][0] - rows[1][0] == pytest.approx(0.139) and rows[0][1:] == rows[1][1:]
 
 
-def test_a_perception_tick_over_a_second_holds():
+def test_a_perception_tick_over_two_seconds_holds():
     env, arm, clock = make_env()
     env.ticks.note_perception()
-    clock.advance(1.2)
+    clock.advance(2.2)
     with pytest.raises(EvalFailure) as err:
         env.step(_action())
     assert err.value.reason == "watchdog_tick" and arm.holds == 1

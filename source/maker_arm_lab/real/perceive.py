@@ -49,8 +49,10 @@ from maker_arm_lab.real.camera_model import Pinhole, Pose
 from maker_arm_lab.real.rig import fold_box_yaw, label_boxes
 
 PERCEPTION_STACK = Path(__file__).resolve().parents[3] / "perception_stack"
-WORKER_TIMEOUT_MS = 2000
-"""A worker call with no reply within this holds the arm. The perception tick cap (1 s) does
+WARM_UP_TIMEOUT_MS = 10_000
+"""How long ``RealPerception.warm_up`` waits. No tick runs yet and the arm holds its pose."""
+WORKER_TIMEOUT_MS = 3000
+"""A worker call with no reply within this holds the arm. The perception tick cap (2 s) does
 not cut a call short: ``RealEnv.step`` checks it only after the tick's calls return, so a
 hung worker blocks the loop for up to this long per call (and a tick can carry parts, wrist and
 lift calls) while the arm plays its last ``Tracking`` row, which holds still but is not the SDK's
@@ -100,8 +102,8 @@ class WorkerClient:
     """A REQ socket to the worker; ``call`` returns the reply or raises ``WorkerError``."""
 
     def __init__(self, endpoint: str, timeout_ms: int = WORKER_TIMEOUT_MS):
+        self._timeout_ms = int(timeout_ms)
         self._socket = zmq.Context.instance().socket(zmq.REQ)
-        self._socket.setsockopt(zmq.RCVTIMEO, int(timeout_ms))
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.connect(endpoint)
         header, _ = self.call("hello", {"protocol": proto.PROTOCOL_VERSION})
@@ -109,7 +111,15 @@ class WorkerClient:
         self.serves = tuple(header.get("serves", ()))
         """The image calls that the worker answers."""
 
-    def call(self, kind: str, header: dict | None = None, arrays: dict | None = None):
+    def call(
+        self,
+        kind: str,
+        header: dict | None = None,
+        arrays: dict | None = None,
+        timeout_ms: int | None = None,
+    ):
+        """``timeout_ms`` replaces the client's own for this one call."""
+        self._socket.setsockopt(zmq.RCVTIMEO, int(timeout_ms or self._timeout_ms))
         proto.send_message(self._socket, {"type": kind, **(header or {})}, arrays)
         try:
             reply, out = proto.recv_message(self._socket)
@@ -373,6 +383,15 @@ class RealPerception:
             # raise there, mid-carry, instead of holding the arm here.
             self.env.trip("perception", f"lift class {cls!r}")
         return str(cls), 0
+
+    def warm_up(self) -> None:
+        """One ``parts`` call before the first tick, its answer not read. The first call of a freshly
+        started worker took 1.3 s (2026-12-30), over the cap of a perception tick."""
+        frame = self.env.overhead_frame()
+        try:
+            self.client.call("parts", frame.header, frame.arrays, WARM_UP_TIMEOUT_MS)
+        except WorkerError as err:
+            self.env.trip("perception", f"the warm-up: {err}")
 
     def request(self, kind: str, header: dict, arrays: dict):
         self.env.ticks.note_perception()

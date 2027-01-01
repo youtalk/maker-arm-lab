@@ -337,6 +337,24 @@ def test_an_unknown_lift_class_holds_the_arm(rig_parts):
     assert err.value.reason == "watchdog_perception" and env.holds == 1
 
 
+def test_the_warm_up_waits_longer_than_a_tick_and_is_none(rig_parts):
+    worker, env, backend = rig_parts(timeout_ms=100, delay_s=0.3)
+    backend.warm_up()
+    assert [kind for kind, *_ in worker.requests if kind != "hello"] == ["parts"]
+    assert env.holds == 0 and not env.ticks.close(0.0).perception
+    with pytest.raises(EvalFailure):  # the client's own timeout is back
+        backend.perceiver(1, 0, {}).reset_episode(None)
+
+
+def test_a_warm_up_that_fails_holds_the_arm(rig_parts):
+    worker, env, backend = rig_parts()
+    worker.malformed_reply = True
+    with pytest.raises(EvalFailure) as err:
+        backend.warm_up()
+    assert err.value.reason == "watchdog_perception" and "warm-up" in err.value.detail
+    assert env.holds == 1
+
+
 def test_a_worker_timeout_holds_the_arm(rig_parts):
     _, env, backend = rig_parts(timeout_ms=100, delay_s=0.5)
     with pytest.raises(EvalFailure) as err:
