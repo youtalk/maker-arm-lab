@@ -1,5 +1,6 @@
 """MS5 design sections 4.3 and 8: the step clock, the tick classes and their caps."""
 
+import numpy as np
 import pytest
 
 from maker_arm_lab.core.eval_loop import EvalFailure
@@ -104,3 +105,29 @@ def test_a_failed_policy_step_trips():
     with pytest.raises(EvalFailure) as err:
         pacing.TimedPolicy(_Policy(fail=True), pacing.TickLog(), trip).step("obs")
     assert err.value.reason == "watchdog_policy" and "TimeoutError" in err.value.detail
+
+
+def _rows(asked, dt=0.08):
+    x, v, out = np.asarray(asked[0], float), np.zeros(6), []
+    for target in asked:
+        x, v = pacing.eased(x, v, target, dt)
+        out.append(x)
+    return np.array(out)
+
+
+def test_a_gentle_move_goes_out_as_it_is():
+    t = np.arange(0, 3, 0.08)[:, None]
+    asked = 0.2 * (1 - np.cos(2.0 * t)) * np.array([1, -1, 0.5, 0.2, 0, 2])  # 0.4 rad/s on J1
+    assert np.abs(_rows(asked) - asked).max() < 1e-9
+
+
+def test_a_jump_and_a_swing_go_out_within_the_limit_and_stop_at_the_target():
+    asked = np.zeros((60, 6))
+    asked[5:20], asked[20:30], asked[30:] = 0.4, -0.3, 0.1
+    asked[:, 1] *= 2
+    rows = _rows(asked)
+    accel = np.diff(rows, 2, axis=0) / 0.08**2
+    assert (np.abs(accel).max(0) <= np.array(pacing.ROW_ACCEL_MAX) + 1e-6).all()
+    assert np.abs(rows[-1] - asked[-1]).max() < 1e-6
+    assert rows[:20].max() <= 0.8 + 1e-6  # never past what was asked
+    assert np.ptp(rows[5:12, 0] / rows[5:12, 1]) < 1e-6  # the joints share one time law

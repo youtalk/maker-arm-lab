@@ -11,9 +11,12 @@ time in the policy call, which tells forward ticks from queue pops.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+
+import numpy as np
 
 from maker_arm_lab.real.latency import percentile
 
@@ -143,3 +146,23 @@ class TimedPolicy:
             raise
         self._ticks.note_policy(getattr(self._policy, "last_policy_ms", None))
         return action
+
+
+ROW_ACCEL_MAX = (5.0, 5.0, 5.0, 5.0, 5.0, 15.0)
+"""rad/s2 of J1 to J6 between the rows that go out. In the rig's first good pick and place no joint of
+J1 to J5 asked for more than 4.3; a policy that missed its grip asked for 38 and shook the shelf."""
+
+
+def eased(x, v, target, dt: float, accel=ROW_ACCEL_MAX) -> tuple[np.ndarray, np.ndarray]:
+    """The row to send, and its speed, one step of ``dt`` after the row ``x`` that moved at ``v``:
+    ``target``, unless that asks a joint for more than ``accel``. All joints then share one time
+    law, which can always stop at ``target``. Pure."""
+    accel = np.asarray(accel, dtype=np.float64)
+    way = np.asarray(target, dtype=np.float64) - x
+    far = (np.abs(way) / accel).max()
+    if far > 0.0:
+        way = way * min(1.0 / dt, dt * (math.sqrt(0.25 + 2.0 * far / dt**2) - 0.5) / far)
+    turn = way - v
+    hard = (np.abs(turn) / accel).max()
+    v = v + turn * (min(1.0, dt / hard) if hard > 0.0 else 1.0)
+    return x + v * dt, v

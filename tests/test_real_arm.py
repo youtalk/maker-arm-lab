@@ -268,3 +268,14 @@ def test_the_daemon_arm_moves_holds_and_leaves_the_daemons_arm_held(tmp_path):
         # The daemon outlives the client and still holds: the next one finds the arm there.
         again = real_arm.DaemonArm.connect("can0", str(socket)).read()
         assert again.state == "holding" and again.q == pytest.approx(target, abs=0.02)
+
+
+def test_a_row_sent_one_period_ahead_never_lets_the_stream_run_dry():
+    sent = []
+    arm = real_arm.DaemonArm.__new__(real_arm.DaemonArm)
+    arm.client = type("Client", (), {"push": lambda self, t0, dt, rows: sent.append(t0)})()
+    period, late = 1.0 / 15.0, 0.009  # the rig's rows came up to 9 ms late
+    for k in range(5):
+        arm.push(k * period + period, period, [0.0] * 7)
+    # The stream's frame just before row k + 1 comes reads the plan 20 ms ahead.
+    assert all(sent[k] > (k + 1) * period + late + 0.020 for k in range(5))

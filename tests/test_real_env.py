@@ -19,7 +19,7 @@ from maker_arm_lab.core.profile import gripper_angle, sim_profile
 from maker_arm_lab.core.quat import rpy_from_quat
 from maker_arm_lab.core.torque import pick_force
 from maker_arm_lab.real import arm as real_arm
-from maker_arm_lab.real import camera_model
+from maker_arm_lab.real import camera_model, pacing
 from maker_arm_lab.real.arm import pick_point
 from maker_arm_lab.real.env import TAG_STILL_S, RealEnv
 from maker_arm_lab.real.rig import RigConfig
@@ -209,6 +209,9 @@ def test_the_wrist_camera_stands_where_it_took_the_frame(monkeypatch):
     ``wrist_latency_s`` to arrive lies between the poses of the steps around that moment."""
     now = [10**12]
     monkeypatch.setattr(time, "monotonic_ns", lambda: now[0])
+    monkeypatch.setattr(
+        pacing, "eased", lambda x, v, target, dt: (target, v)
+    )  # the turn in one row
     env, _, _ = make_env(rig=RigConfig(wrist_latency_s=0.040))
     first = env.wrist_camera_header()["pose"]
     turn = _action()
@@ -512,7 +515,8 @@ def test_the_gripper_tag_is_where_the_arm_holds_it_and_is_read_only_at_rest():
     action = torch.tensor([[*true.tolist(), JAW_FULL_GAP]], dtype=torch.float32)
     still = env.gripper_tag()
     action[0, 0] += 0.05  # about 1 cm at the tag
-    env.step(action)
+    for _ in range(3):
+        env.step(action)
     assert env.gripper_tag() is None
     for _ in range(math.ceil(TAG_STILL_S / env.period) + 1):
         env.step(action)
@@ -550,3 +554,17 @@ def test_class_to_box_must_be_a_permutation_of_the_four_boxes():
 def test_the_real_env_context_camera_follows_the_rig_target():
     env, _, _ = make_env(rig=RigConfig(overhead_back_m=0.139))
     assert env.context_camera[0, 0] == pytest.approx(cameras.OVERHEAD_CAM_POS[0] - 0.139)
+
+
+def test_a_jump_of_the_policy_goes_out_in_small_rows_from_rest_after_every_pause():
+    env, arm, _ = make_env()
+    limit = pacing.ROW_ACCEL_MAX[0] * env.period**2
+    jump = _action()
+    jump[0, 0] += 0.3
+    for _ in range(4):
+        env.step(jump)
+    sent = np.array([row[0] for _, _, row in arm.pushes]) - HOME[0]
+    assert np.diff(sent, 2, prepend=[0.0, 0.0]) == pytest.approx([limit] * 4, abs=1e-6)
+    env._clock.advance(0.09)  # a forward
+    env.step(jump)
+    assert arm.pushes[-1][2][0] - arm.pushes[-2][2][0] == pytest.approx(limit, abs=1e-6)
