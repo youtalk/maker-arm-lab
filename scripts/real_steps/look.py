@@ -144,7 +144,8 @@ def look(args) -> tuple[bool, str]:
     header = {"camera": camera_block(lens, pose.pos, pose.quat())}
     worker = WorkerClient(args.worker, 20000)
     reply = worker.call("parts", {**header, "margin": BESIDE_M}, arrays)[0]
-    bricks = [d["centre"] for d in reply["detections"]]
+    # of the sizes that the rig names, as the client takes them
+    bricks = [d["centre"] for d in reply["detections"] if rig.may_lie(d["size"])]
     boxes = []
     for raw in raws:  # the arm half hides a box, and some pictures miss it
         boxes = add_boxes(boxes, worker.call("boxes", header, flatten(raw, rig)[1])[0]["poses"])
