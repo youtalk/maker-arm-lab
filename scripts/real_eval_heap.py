@@ -25,6 +25,9 @@ other settings before it connects the arm:
   (``OVERHEAD=stand``);
 - ``pi05_left`` and ``pi05_right``: the same with that stand beside the arm (left is +y).
 - ``pi05_right_moving``: ``pi05_right`` with the forward in the background, so the arm moves on.
+- ``pi05_flow``: adapted to the teacher that moves without stops and turns the wrist clockwise
+  (``TEACHER="--flow --descend_speed 2.5 --wrist_max_deg 45"``), in the view of that stand where it was
+  measured (``OVERHEAD=shelf``), with a short forward in the background.
 
 Every policy so far learned over a desk level with the arm's base, so the loop serves it with
 ``level_desk`` at the drop of the rig's desk (``desk_z`` in the rig JSON). Measure that height: a
@@ -129,9 +132,28 @@ SERVED_PI05_INFERENCE = {
 """The same for the pi0.5 policies, as ``colab_rig_view.sh`` read them: a merged checkpoint
 whose ``config.json`` has ``n_action_steps`` 25, behind ``pi05_server.py --noise_scale 0
 --still_noise_scale 1.0 --jaw_noise_abs 1 --jaw_latch 15 --retry_noise_scale 1.0``."""
-SERVED_PI05_MOVING = {**SERVED_PI05_INFERENCE, "infer_delay": 12, "rtc": 25, "background": True}
-"""The same policy with the arm moving through each forward: ``--infer_delay 12 --rtc --background``.
-At half pace 12 steps are 0.8 s, and a guided forward has to fit in them (``pi05_server.py``)."""
+SERVED_PI05_MOVING = {
+    **SERVED_PI05_INFERENCE,
+    "n_action_steps": 50,
+    "infer_delay": 12,
+    "rtc": 25,
+    "background": True,
+    "eager": True,
+}
+"""The same policy with the arm moving through each forward: ``--infer_delay 12 --rtc --background
+--eager``, and ``n_action_steps`` 50 in its ``config.json``. At half pace 12 steps are 0.8 s, and a
+guided forward has to fit in them (``pi05_server.py``). With 25 the guidance ends where the played
+actions begin, and in run 8 of the first arm (2026-12-31) the hand went back and forth on its way."""
+SERVED_PI05_FAST = {
+    **SERVED_PI05_MOVING,
+    "infer_delay": 7,
+    "num_inference_steps": 5,
+    "vision_autocast": True,
+}
+"""The same with the forward made short: ``--vision_autocast --num_steps 5 --infer_delay 7``. On the
+Jetson Thor it takes 0.21 s instead of 0.41, so the picture behind a played row is 0.33 s younger. In
+the simulator the policy of ``pi05_flow`` put 184 of 200 parts into the right box so, and 177 with the
+long forward at a delay of 12."""
 SERVED_PI05_SWITCHES = {
     **SERVED_SWITCHES,
     "retry_noise_at": 20,
@@ -175,6 +197,17 @@ class Served:
     """What its forward may add to a tick's cap (``pacing.over_cap``)."""
 
 
+SERVED_MOVING_SWITCHES = {
+    **SERVED_PI05_SWITCHES,
+    "blend": 1.5,
+    "snap_measured": True,
+    "glide": True,
+    "close_gate": True,
+    "clear_enough": 0.020,
+}
+"""What the moving forward adds: the smoothed rows, and since run 7 of the first arm (2026-12-31) the
+three rules against a finger on top of the brick. There the arm stood 5 to 9 mm beside its command, the
+jaws closed in the air in four of nine descents, and the long side of a lone 2x4 was the target."""
 POLICIES = {
     "act_s": Served(SERVED_INFERENCE, SERVED_SWITCHES),
     "pi05_rig": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "rig_view", PI05_FORWARD_S),
@@ -182,7 +215,10 @@ POLICIES = {
     "pi05_left": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "left_view", PI05_FORWARD_S),
     "pi05_right": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "right_view", PI05_FORWARD_S),
     "pi05_right_moving": Served(
-        SERVED_PI05_MOVING, {**SERVED_PI05_SWITCHES, "blend": 1.5}, "right_view", PI05_FORWARD_S
+        SERVED_PI05_MOVING, SERVED_MOVING_SWITCHES, "right_view", PI05_FORWARD_S
+    ),
+    "pi05_flow": Served(  # adapted to the teacher of --flow, in the view of the shelf
+        SERVED_PI05_FAST, SERVED_MOVING_SWITCHES, "shelf_view", PI05_FORWARD_S
     ),
 }
 
@@ -237,6 +273,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--without",
         default="",
         help=f"the looks to run without, comma separated: {', '.join(CALL_SWITCHES)}",
+    )
+    parser.add_argument(
+        "--look_ahead",
+        action="store_true",
+        help="take the next selection's overhead picture while the arm carries, and not at the "
+        "release, where the arm waits for it",
     )
     parser.add_argument("--namespace", default="/conduit")
     parser.add_argument("--max_wall_minutes", type=float, default=None)
@@ -531,7 +573,11 @@ def build_world(args, world: dict) -> None:
     if served.view:
         check_overhead_coverage(env.overhead_coverage)
     env.perception_backend = RealPerception(
-        env, client, env.cfg.num_bricks, read_lift="lift" not in args.without
+        env,
+        client,
+        env.cfg.num_bricks,
+        read_lift="lift" not in args.without,
+        ahead=args.look_ahead,
     )
     env.perception_backend.warm_up()
     rng = random.Random(args.run_seed)
@@ -574,6 +620,7 @@ def real_block(args, world: dict) -> dict:
         "rig": asdict(world["config"]),
         "worker_id": world.get("worker_id"),
         "without": args.without,
+        "look_ahead": args.look_ahead,
         "marker": marker_block(env),
         "ticks": tick_summary(env.ticks.ticks),
         "stale_pauses": {

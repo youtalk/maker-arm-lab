@@ -352,6 +352,7 @@ def test_the_tool_is_clear_of_the_tray_40_mm_off_its_footprint_at_the_rim():
     clear = ((x1 + radius + 0.01, 0.0), 0.0)
     assert loop.look_again(*clear, 0, covered=True)  # but the arm hides the area in the picture
     assert not loop.look_again(*clear, cap, covered=True)
+    assert not loop.look_again(over, 0.0, 0, covered=False)  # a picture that shows the area decides
 
 
 def test_the_selector_skips_the_destination_grade_when_it_knows_no_destination():
@@ -586,6 +587,39 @@ def test_the_release_gap_selects_at_once_after_a_perceived_release(monkeypatch):
         assert after_stow and set(after_stow) == {not gap}, after_stow
         assert [row["target_in_box"] for row in ep["cycle_census"]] == [False] * 3
         assert payload["inference"]["loop"]["release_gap"] is gap
+
+
+def test_a_backend_that_looks_ahead_is_asked_at_each_step_of_a_carry(monkeypatch):
+    """The rig's backend takes the next selection's picture during the carry
+    (``real.perceive.RealPerception.look_ahead``): the loop asks it while the detector holds a
+    lifted part, and at no other step. The teacher drives as the policy and places its parts, so
+    no look is dropped; the simulator's own backend has neither member."""
+    asked, dropped = [], []
+
+    class Ahead(loop.SimPerception):
+        def look_ahead(self, env, rig, i):
+            detector = rig.detector
+            asked.append((detector.holding, detector.lifted))
+
+        def drop_look(self):
+            dropped.append(True)
+
+    assert not hasattr(loop.SimPerception, "look_ahead")
+    env, rig = _env_and_rig()
+    _place(env, SPREAD)
+    env.perception_backend = Ahead((0.0, 0.0, 0.0))
+    made = loop.HoldDetector
+
+    def keep(*args, **kwargs):
+        rig.detector = made(*args, **kwargs)
+        return rig.detector
+
+    monkeypatch.setattr(loop, "HoldDetector", keep)
+    teacher = _Teacher(env, rig.oracle_factory)
+    payload = _rollout(env, rig, teacher, perceived=True, select_at_release=True, release_gap=True)
+    env.close()
+    assert payload["episodes"][0]["cycle_reasons"][:2] == ["placed", "placed"]
+    assert len(asked) > 20 and set(asked) == {(True, True)} and not dropped
 
 
 class _ScriptedHold:

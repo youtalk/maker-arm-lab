@@ -194,15 +194,19 @@ class Worker:
         cx, cy = rig["tray_centre"]
         hx, hy = rig["tray_interior"][0] / 2, rig["tray_interior"][1] / 2
         region = (cx - hx, cx + hx, cy - hy, cy + hy)
+        # ``look`` asks for the parts beside the region too, to say that they lie outside. The loop does
+        # not: each prompt takes time.
+        m = float(header.get("margin", 0.0))
+        wide = (region[0] - m, region[1] + m, region[2] - m, region[3] + m)
         corners = np.array(
-            [(x, y, z) for x in region[:2] for y in region[2:] for z in (floor_z, floor_z + 0.03)]
+            [(x, y, z) for x in wide[:2] for y in wide[2:] for z in (floor_z, floor_z + 0.03)]
         )
         px = rules.project(corners, k, rot, pos)
         h, w = rgb.shape[:2]
         x0, y0 = np.maximum(np.floor(px.min(0)) - CROP_MARGIN_PX, 0).astype(int)
         x1 = min(int(np.ceil(px[:, 0].max())) + CROP_MARGIN_PX, w)
         y1 = min(int(np.ceil(px[:, 1].max())) + CROP_MARGIN_PX, h)
-        prompts = rules.floor_prompts(region, floor_z + rules.BRICK_HEIGHT_M / 2)
+        prompts = rules.floor_prompts(wide, floor_z + rules.BRICK_HEIGHT_M / 2)
         points = rules.project(prompts, k, rot, pos) - [x0, y0]
         points = points[((points >= 0) & (points < [x1 - x0, y1 - y0])).all(axis=1)]
         if not len(points):
@@ -210,7 +214,7 @@ class Worker:
         masks, scores = self.segmenter.masks(rgb[y0:y1, x0:x1], points)
         sure = scores >= rules.MASK_SCORE_MIN
         masks, scores = masks[sure], scores[sure]
-        detections = []
+        detections, outside = [], []
         distinct = rules.distinct_masks(masks, scores)
         # the shadow beside a part, or a part that another one covers. A brick's own mask often takes
         # its shadow too, which moves the brick by 6 mm
@@ -227,10 +231,13 @@ class Worker:
             # a tall box, or the arm, that stands behind the tray region in the picture gets prompts
             # too: what is found there projects outside the region
             size = rules.catalogue_size(det["size"])
-            if size and rules.is_part(det["size"]) and rules.in_region(det["centre"], region):
+            if size and rules.is_part(det["size"]):
+                if not rules.in_region(det["centre"], region):
+                    outside.append([float(v) for v in det["centre"][:2]])
+                    continue
                 det |= {"size": size, "cls": rules.classify(size)}
                 detections.append(det | {"score": min(float(scores[i]), 1.0)})
-        return {"type": "parts", "detections": detections}, {}
+        return {"type": "parts", "detections": detections, "outside": outside}, {}
 
     def _wrist(self, header, arrays):
         rgb = arrays["wrist_rgb"]

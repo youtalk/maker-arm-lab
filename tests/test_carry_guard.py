@@ -304,6 +304,28 @@ def test_the_rollout_refuses_a_retry_noise_at_without_its_guard_or_its_flag(monk
         assert err.value.reason == "retry_noise_at", kwargs
 
 
+def test_a_part_held_past_the_carry_limit_goes_to_the_rigs_carry(monkeypatch):
+    """The teacher carries each part in far under 300 steps, so that limit changes no step. Twenty
+    steps are over in the middle of the first carry: the rig takes the part there and sets it down
+    in its box."""
+    switches = {"noise_scales": ZERO, "carry_guard": True}
+    off, off_served = _run(_teacher_scene, monkeypatch, **switches)
+    far, far_served = _run(_teacher_scene, monkeypatch, **switches, carry_limit=300)
+    assert far["inference"]["loop"].pop("carry_limit") == 300
+    assert far == off and _same(far_served, off_served)
+    near, _ = _run(_teacher_scene, monkeypatch, **switches, carry_limit=20)
+    ep, plain = near["episodes"][0], off["episodes"][0]  # this teacher loses count after a handoff
+    assert ep["cycle_census"][0]["handoff"] == "placed" and ep["cycle_classes"][0] == "stowed"
+    assert ep["cycle_steps"][0] < plain["cycle_steps"][0]
+    assert plain["cycle_census"][0]["handoff"] is None
+    for kwargs in ({"carry_limit": 20}, {"carry_limit": -1, "carry_guard": True}):
+        env, rig, policy, budget, _ = _teacher_scene(monkeypatch)
+        with pytest.raises(loop.EvalFailure) as err:
+            _rollout(env, rig, policy, budget=budget, perceived=True, **kwargs)
+        env.close()
+        assert err.value.reason == "carry_limit", kwargs
+
+
 def test_a_margin_past_the_boxs_half_width_guards_the_teachers_centre_release(monkeypatch):
     """At zero noise the teacher opens over its box centre, so the default margin, passed or not,
     guards nothing and changes no payload byte. A 0.2 m margin leaves no point deep enough: the
@@ -652,6 +674,7 @@ def test_the_supervisor_forwards_the_switch_and_its_cache_key_records_it(tmp_pat
         "carry_guard": True,
         "rake_cap": 0,
         "retry_noise_at": 0,
+        "carry_limit": 0,
         **ge.LOOP_MARGINS,
     }
     served = {"n_action_steps": 50, "temporal_ensemble_coeff": None}

@@ -44,6 +44,28 @@ def test_keep_in_is_two_ranges_in_metres(tmp_path):
             rig.RigConfig.from_json(path)
 
 
+def test_parts_are_the_footprints_that_may_lie_on_the_desk(tmp_path):
+    path = tmp_path / "rig.json"
+    path.write_text(json.dumps({"parts": [[0.0318, 0.0158]]}))
+    config = rig.RigConfig.from_json(path)
+    assert config.may_lie((0.0318, 0.0158, 0.0096))
+    assert not config.may_lie((0.0798, 0.0318, 0.0096)) and not config.may_lie((0.0238, 0.0158))
+    assert rig.RigConfig().may_lie((0.0798, 0.0318, 0.0096))  # no list: every size
+    assert json.loads(config.to_json())["parts"] == [[0.0318, 0.0158]]
+    for bad in (
+        [],
+        [0.0318, 0.0158],
+        [[0.0158, 0.0318]],
+        [[0.0318, 0]],
+        [[0.0318]],
+        [["1", "1"]],
+        1,
+    ):
+        path.write_text(json.dumps({"parts": bad}))
+        with pytest.raises(ValueError, match="parts"):
+            rig.RigConfig.from_json(path)
+
+
 def test_joint_zeros_are_six_small_angles_in_radians(tmp_path):
     path = tmp_path / "rig.json"
     zeros = [0.0, -0.0236, -0.0883, -0.0632, 0.0309, 0.0]

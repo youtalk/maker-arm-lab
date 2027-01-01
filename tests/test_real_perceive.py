@@ -1,7 +1,11 @@
 """MS5 design section 4.3 and P2: the real perception backend on a fake worker."""
 
+import dataclasses
 import io
 import math
+import time
+import types
+from collections import Counter
 
 import numpy as np
 import pytest
@@ -15,7 +19,7 @@ from maker_arm_lab.core.perception import PARKED_CENTRE
 from maker_arm_lab.real import tags
 from maker_arm_lab.real.frames import FrameBundle
 from maker_arm_lab.real.pacing import TickLog
-from maker_arm_lab.real.perceive import BOX_LOOKS, RealPerception, WorkerClient, proto
+from maker_arm_lab.real.perceive import BOX_LOOKS, SKIPS_MAX, RealPerception, WorkerClient, proto
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
 from real_fakes import FakeWorker, make_env, tag_corners
 
@@ -282,6 +286,61 @@ def test_a_wrist_miss_is_none(rig_parts):
     assert backend.wrist(1, 0, {}).look((0.2, 0.03), math.nan, False) is None
 
 
+def test_a_late_wrist_look_answers_while_the_arm_goes_on(rig_parts):
+    worker, env, backend = rig_parts(wrist=[0.203, 0.031, 0.4], delay_s=0.15)
+    late = backend.wrist(1, 0, {}).ask((0.2, 0.03), math.nan, False)
+    assert not late.done() and not env.ticks.close(0.1).perception
+    for _ in range(100):
+        if late.done():
+            break
+        time.sleep(0.01)
+    assert late.result() == pytest.approx((0.203, 0.031, 0.4))
+    # The next call waits for one that is still out, and its own answer stays its own.
+    late = backend.wrist(1, 0, {}).ask((0.2, 0.03), math.nan, False)
+    backend.request("parts", {}, {})
+    assert late.result() == pytest.approx((0.203, 0.031, 0.4))
+    worker.wrist = [0.2, 0.03]
+    late = backend.wrist(1, 0, {}).ask((0.2, 0.03), math.nan, False)
+    with pytest.raises(EvalFailure):
+        late.result()
+
+
+class _LateWrist:
+    """A wrist camera whose answer comes when the test says so."""
+
+    def __init__(self, look):
+        self.found, self.there, self.asked = look, False, 0
+
+    def ask(self, xy, yaw, hidden):
+        self.asked += 1
+        return types.SimpleNamespace(done=lambda: self.there, result=lambda: self.found)
+
+    def look(self, xy, yaw, hidden):
+        return self.found
+
+
+@pytest.mark.parametrize("found", [(0.203, 0.031, 0.4), None])
+def test_the_loop_takes_a_late_look_when_it_is_there(rig_parts, found):
+    _, env, backend = rig_parts(detections=[det(0.2, 0.03)])
+    backend.perceiver(1, 0, {}).perceive(backend.overhead(env, _Rig(), 0))
+    env.marker_points[0] = torch.tensor([0.2, 0.03, 0.0048])
+    env.perception_backend = backend
+    wrist = _LateWrist(found)
+    cycle = loop.Cycle(ordinal=1, target=0, start_step=0, stowed_before=set())
+    st = types.SimpleNamespace(cycle=cycle, wrist=wrist, counts=Counter())
+    row, pick = [0.2, 0.03, 0.0048, 1.0, 0.0, 0.0318, 0.0048], (0.2, 0.03, 0.03)
+    for _ in range(3):
+        loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
+        assert wrist.asked == 1 and cycle.asked is not None and cycle.serving_row is None
+    wrist.there = True
+    loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
+    assert cycle.asked is None and st.counts["wrist_looks"] == 1
+    assert (cycle.serving_row is None) == (found is None)
+    assert st.counts["wrist_misses"] == (found is None)
+    loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
+    assert wrist.asked == 1  # one look a stay
+
+
 @pytest.mark.parametrize("bad_look", [[0.2, math.nan, 0.4], [0.2, 0.03]])
 def test_a_malformed_wrist_reply_holds_the_arm(rig_parts, bad_look):
     _, env, backend = rig_parts(wrist=bad_look)
@@ -433,6 +492,20 @@ def run4(rig_parts):
     return perceiver, env, look
 
 
+@pytest.fixture()
+def worker_calls(run4):
+    """How many pictures the worker of ``run4`` was asked about."""
+    client, n = run4[0].backend.client, [1]
+    ask = client.call
+
+    def call(*args, **kwargs):
+        n[0] += 1
+        return ask(*args, **kwargs)
+
+    client.call = call
+    return lambda: n[0]
+
+
 def _places(state):
     assert [d.sim_index for d in state.detections] == list(range(len(state.detections)))
     return [d.centre[:2] for d in state.detections]
@@ -446,6 +519,21 @@ def test_a_detection_on_the_arm_is_no_part(run4):
     assert len(perceiver.sizes) == 1
 
 
+def test_a_shadow_as_large_as_another_brick_is_no_part(run4):
+    """Run 10: a strip of shadow beside a box, in plain view at the first look and under the hand at the
+    later ones, read as a brick of 4 by 10 studs."""
+    perceiver, env, _ = run4
+    worker_det, strip = det(*BLUE), det(0.181, -0.041)
+    strip["size"] = list(make_part("brick", 4, 10).size)
+    perceiver.backend.request = lambda *_: ({"detections": [strip, worker_det]}, {})
+    env.arm = [START]
+    look = perceiver.backend.overhead(env, _Rig(), 0)
+    assert len(perceiver.perceive(look).detections) == 2  # the rig names no sizes
+    env.rig = dataclasses.replace(env.rig, parts=((0.0318, 0.0158),))
+    before = perceiver.not_parts
+    assert _places(perceiver.perceive(look)) == [BLUE] and perceiver.not_parts == before + 1
+
+
 def test_a_part_under_the_arm_stays_and_one_missing_in_plain_view_is_gone(run4):
     perceiver, env, look = run4
     env.marker_points, perceiver.took = torch.tensor([[*RED, 0.005]]), True
@@ -453,7 +541,98 @@ def test_a_part_under_the_arm_stays_and_one_missing_in_plain_view_is_gone(run4):
     assert _places(under) == [BLUE] and under.covered
     assert _places(look(RELEASE, [])) == [BLUE]
     gone = look(START, [])
-    assert _places(gone) == [] and not gone.covered
+    assert _places(gone) == [] and gone.covered  # one more look makes sure
+    assert not look(START, []).covered
+
+
+# The looks after the last release of run 8, 2026-12-31: over the box, on the way back, over the shelf.
+OVER_BOX, ON_THE_WAY, OVER_SHELF = (
+    [*q, 0.019, 0.019]
+    for q in (
+        (0.7881, -1.5705, 1.4283, -0.8962, -0.0054, 0.0201),
+        (0.698, -1.3388, 1.2603, -0.9545, -0.0475, 0.1322),
+        (0.0896, -0.9729, 1.126, -1.202, -0.018, -0.2948),
+    )
+)
+
+
+def test_an_empty_shelf_is_empty_once_every_place_was_seen(run4, worker_calls):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took = torch.tensor([[*RED, 0.005]]), True
+    assert look(START, [BLUE]).detections
+    env.marker_points = torch.tensor([[*BLUE, 0.005]])
+    assert look(OVER_BOX, []).covered and worker_calls() == 3
+    # The arm hides most of what no look saw: the loop goes on, and the worker is not asked.
+    assert look(OVER_BOX, []).covered and look(ON_THE_WAY, []).covered and worker_calls() == 3
+    # Here the arm hides one place that no look saw, and one is not enough to go on for.
+    last = look(OVER_SHELF, [])
+    assert worker_calls() == 4 and not last.detections and not last.covered
+
+
+@pytest.mark.parametrize("put", [True, False], ids=["over a box", "on the way"])
+def test_a_place_seen_empty_stays_empty_unless_a_part_fell(run4, worker_calls, put):
+    """At the last release the arm hides 37 of 49 places. The look before had each in plain view."""
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took, perceiver.put = torch.tensor([[*RED, 0.005]]), True, True
+    assert _places(look(START, [BLUE])) == [BLUE]
+    env.marker_points, perceiver.put = torch.tensor([[*BLUE, 0.005]]), put
+    state = look(OVER_BOX, [])
+    assert not state.detections and worker_calls() == 3
+    assert state.covered == (not put)
+
+
+@pytest.mark.parametrize(("pose", "gap"), [("box", (0.160, -0.066)), ("way", (0.129, 0.0))])
+def test_the_desk_between_the_open_jaws_is_no_part(run4, pose, gap):
+    """Both places were served by the worker as bricks with the hand open after a release, in runs 6 and
+    8. A part that lay there before stays where it was."""
+    _, _, look = run4
+    q = [*{"box": OVER_BOX, "way": ON_THE_WAY}[pose][:6], 0.0524, 0.0524]
+    look(START, [RED])
+    assert _places(look(q, [RED, gap])) == [RED]
+    look(START, [gap])
+    assert _places(look(q, [(gap[0] + 0.005, gap[1])])) == [gap]
+
+
+def test_a_part_that_the_hand_pushed_away_may_lie_at_any_hidden_place(run4):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took, perceiver.put = torch.tensor([[*BLUE, 0.005]]), True, True
+    state = look(OVER_BOX, [])  # red lay in plain view of this pose and is not there any more
+    assert not state.detections and state.covered
+
+
+def test_a_part_that_one_picture_misses_gets_one_more_look(run4):
+    """With the arm out of the way no place is hidden, and the picture's answer alone ends a run."""
+    perceiver, _, look = run4
+    assert perceiver.put is False
+    look(START, [BLUE])
+    assert look(START, []).covered and not look(START, []).covered
+    look(START, [BLUE])
+    assert look(START, []).covered and _places(look(START, [BLUE])) == [BLUE]
+
+
+def test_a_look_that_is_put_off_reads_no_picture(run4, worker_calls):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took = torch.tensor([[*BLUE, 0.005]]), True
+    look(START, [BLUE])
+    look(OVER_BOX, [])
+    pictures, read = [], env.overhead_frame
+    env.overhead_frame = lambda *args, **kwargs: pictures.append(1) or read(*args, **kwargs)
+    asked = worker_calls()
+    assert look(OVER_BOX, []).covered and worker_calls() == asked and not pictures
+    assert not look(OVER_SHELF, []).covered and worker_calls() == asked + 1 and pictures
+
+
+def test_looks_are_put_off_only_for_a_while_and_a_found_part_starts_anew(run4, worker_calls):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took = torch.tensor([[*BLUE, 0.005]]), True
+    look(START, [BLUE])
+    look(OVER_BOX, [])
+    for _ in range(SKIPS_MAX):
+        assert look(OVER_BOX, []).covered and worker_calls() == 3
+    assert look(OVER_BOX, []).covered and worker_calls() == 4
+    assert _places(look(OVER_SHELF, [BLUE])) == [BLUE]
+    env.marker_points = torch.tensor([[0.5, 0.5, 0.005]])
+    assert _places(look(OVER_BOX, [])) == [BLUE]
 
 
 @pytest.mark.parametrize("took", [True, False])
@@ -462,3 +641,75 @@ def test_the_target_under_the_arm_stays_unless_the_arm_lifted_it(run4, took):
     env.marker_points, perceiver.took = torch.tensor([[*BLUE, 0.005]]), took
     state = look(RELEASE, [])
     assert (BLUE in _places(state)) == (not took) and state.covered
+
+
+def _ahead(rig_parts, **worker):
+    """The backend with the background look on, its rig's pick point and the worker."""
+    worker, env, backend = rig_parts(detections=[det(0.2, 0.0)], **worker)
+    backend.ahead = True
+    cx, cy = env.rig.tray_centre
+    places = {"tray": (cx, cy, 0.1), "box": (cx, cy - env.rig.tray_interior[1], 0.1)}
+    rig = types.SimpleNamespace(pick_point=lambda i: torch.tensor(places[rig.at]), at="tray")
+    return worker, env, backend, rig
+
+
+def _looks(worker):
+    return [kind for kind, *_ in worker.requests].count("parts")
+
+
+def test_the_look_taken_during_the_carry_is_the_selections(rig_parts):
+    worker, env, backend, rig = _ahead(rig_parts, delay_s=0.2)
+    perceiver = backend.perceiver(1, 0, {})
+    backend.look_ahead(env, rig, 0)  # the arm still hides the parts
+    assert backend._ahead is None
+    rig.at, env.arm = "box", ["the arm over the box"]
+    started = time.monotonic()
+    backend.look_ahead(env, rig, 0)
+    assert time.monotonic() - started < 0.1  # the worker reads, the arm goes on
+    env.arm = ["the arm at the release"]
+    backend.look_ahead(env, rig, 0)
+    look = backend.overhead(env, rig, 0)
+    assert look.arm == ["the arm over the box"] and backend._ahead is None
+    env.arm = []
+    state = perceiver.perceive(dataclasses.replace(look, arm=[]))
+    assert _places(state) == [(0.2, 0.0)] and _looks(worker) == 1
+    # Without a new carry the next selection takes its own picture.
+    worker.delay_s = 0.0
+    assert perceiver.perceive(backend.overhead(env, rig, 0)).detections and _looks(worker) == 2
+
+
+def test_a_look_of_a_moving_arm_leaves_the_marker_alone(rig_parts):
+    _worker, env, backend, rig = _ahead(rig_parts)
+    perceiver = backend.perceiver(1, 0, {})
+    marker, rig.at = backend.marker(perceiver, 1, 0), "box"
+    backend.look_ahead(env, rig, 0)
+    perceiver.perceive(backend.overhead(env, rig, 0))
+    marker.look((0.0, 0.0, 0.0))
+    assert (marker.looks, marker.misses) == (0, 1)
+
+
+def test_a_lost_part_takes_a_new_look_after_the_one_on_its_way(rig_parts):
+    worker, env, backend, rig = _ahead(rig_parts, delay_s=0.1)
+    perceiver, rig.at = backend.perceiver(1, 0, {}), "box"
+    backend.look_ahead(env, rig, 0)
+    backend.drop_look()
+    worker.detections = [det(0.25, 0.05)]
+    assert _places(perceiver.perceive(backend.overhead(env, rig, 0))) == [(0.25, 0.05)]
+    assert _looks(worker) == 2
+
+
+def test_a_look_ahead_that_fails_holds_the_arm_at_the_selection(rig_parts):
+    _worker, env, backend, rig = _ahead(rig_parts, delay_s=0.5, timeout_ms=100)
+    perceiver, rig.at = backend.perceiver(1, 0, {}), "box"
+    backend.look_ahead(env, rig, 0)
+    assert env.holds == 0
+    with pytest.raises(EvalFailure):
+        perceiver.perceive(backend.overhead(env, rig, 0))
+    assert env.holds == 1
+
+
+def test_without_the_switch_no_look_is_taken_ahead(rig_parts):
+    worker, env, backend, rig = _ahead(rig_parts)
+    backend.ahead, rig.at = False, "box"
+    backend.look_ahead(env, rig, 0)
+    assert backend._ahead is None and _looks(worker) == 0

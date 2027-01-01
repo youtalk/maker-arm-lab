@@ -4,6 +4,10 @@ The segmenter cuts pieces of the arm out as bricks. In the first full pick and p
 (2026-12-31) the picture for the second target was taken while the arm released over a box: four
 of its five detections lay on the arm, and the loop served one of them for 35 s. The simulator's
 perception reads the true poses, so it never shows this.
+
+The open hand frames a piece of the desk between its jaws, and the segmenter cuts that out as a brick
+too, with a score of 0.81 to 0.92 (runs 6 to 8). So the two jaws count as one shape with the gap
+between them. A real part there stays where the last look saw it.
 """
 
 from __future__ import annotations
@@ -25,7 +29,8 @@ _FACES = 300
 
 
 class ArmShape:
-    """Each mesh counts as the convex outline of its points in the picture."""
+    """Each mesh counts as the convex outline of its points in the picture, and both jaws together as
+    one."""
 
     def __init__(self):
         spec = mujoco.MjSpec.from_string(scene._urdf_with_compiler())
@@ -42,6 +47,7 @@ class ArmShape:
             v = m.mesh_vert[first : first + m.mesh_vertnum[m.geom_dataid[g]]]
             # the outermost points only: the outline needs no others
             self._points.append((g, v[np.unique((v @ way).argmax(0))]))
+        self._jaws = {m.jnt_bodyid[m.joint(n).id] for n in GRIPPER_JOINT_NAMES}
 
     def covers(self, points, camera: Pinhole, pose: Pose, poses) -> np.ndarray:
         """(N,) bool: does the arm hide the base frame's ``points`` (N, 3) in the picture, at any of
@@ -58,9 +64,13 @@ class ArmShape:
         for q in poses:
             self._data.qpos[self._qpos] = q
             mujoco.mj_kinematics(self._model, self._data)
+            hand = np.full(_WAYS, -np.inf)
             for g, local in self._points:
                 rot = self._data.geom_xmat[g].reshape(3, 3)
                 px, depth = pixels(local @ rot.T + self._data.geom_xpos[g])
                 reach = (px @ _WAY).max(0) + MARGIN_M * f.max() / depth.min()
                 out |= (seen <= reach).all(axis=1)
+                if self._model.geom_bodyid[g] in self._jaws:
+                    hand = np.maximum(hand, reach)
+            out |= (seen <= hand).all(axis=1)
         return out

@@ -258,6 +258,12 @@ does not hover and often recovers in the cycle. A one-chunk noisy redraw does no
 the next zero-noise forward goes back to the hover. The census rows then carry ``retry_at``, the
 cycle step retry mode began (None when it never did).
 
+``carry_limit`` N (with ``carry_guard``; 0 is off) hands a part to the rig's perceived carry too once
+the detector held it for N steps of the cycle. No other rule ends such a cycle before its step budget:
+the stall needs an open command or a still hand, and ``lift_budget`` spares a cycle that read a lift.
+On the rig-view reads of 2027-01-01 about one cycle in 100 wandered so for 800 to 1200 steps, and its
+part stayed in the jaws for the next target. A good carry took 423 steps at most.
+
 ``guard_margin`` M (MS7h, with ``carry_guard``; default ``GUARD_BOX_MARGIN_M``) is the margin in
 meters the guard reads: it lets the jaws open on a lifted part only with the FK pick point M
 inside the served box's interior, and ``guard_rim_steps`` counts its steps inside the interior
@@ -282,6 +288,18 @@ joints that would hold the tool M higher, and the loop takes M off the tool heig
 targets. So the policy sees and commands the tool as over its own desk, and the wrist camera's
 view of the parts is the one it knows. M is the height that the rig believes. The ``inference``
 block records it only when on.
+
+``snap_measured`` (with ``pick_snap``; off by default) trims the command near the desk until the
+MEASURED pick point is over the part, and keeps the hand up and the jaws open until then
+(``core.trim.Trim``): an arm that stands beside its command lands a finger on the part otherwise.
+It reads the joint angles that the arm reports, no contact and no part pose but the served row.
+``glide`` (with ``snap_measured``; off by default) brings the command to the waiting place, over each
+trim and down to the part along minimum-jerk curves (``core.trim.Glide``). A rig's wrist look then
+answers while the hand goes on, and the hand waits for it only over the part.
+``arm_error`` S (0 is off) gives the simulated arm that error, S times the first arm's
+(``core.trim.stand_off``). ``clear_enough`` M (m; 0 is off) ranks every free space over M as equal
+in the perceived selector, so that the narrower side of a part wins (``grasp.rank_grasps``). The
+``inference`` block records each only when on.
 
 ``record_all`` (MS7i, with a policy, desk boxes, the continuous gripper, a served target row
 and an env built with ``record_all``) records every frame of the episode, the policy's, a
@@ -328,7 +346,7 @@ from functools import partial
 
 import torch
 
-from maker_arm_lab.core import checker, desk_boxes, grasp, layout, oracle, perception
+from maker_arm_lab.core import checker, desk_boxes, grasp, layout, oracle, perception, trim
 from maker_arm_lab.core.blend import Blend
 from maker_arm_lab.core.checker import HELD_MIN_FORCE, held_brick_from_forces
 from maker_arm_lab.core.dagger_loop import CLOSED_NO_PINCH_STEPS, DECLINE_COOLDOWN, trigger_reason
@@ -1363,6 +1381,7 @@ class Cycle:
     seen_yaw: float = 0.0
     serving_row: list | None = None
     in_window: bool = False
+    asked: tuple | None = None  # a late wrist look on its way, and whether its target is covered
     # The MS7d census: the target's true centre lay in a true box region, any box, at the
     # selection (``TruthReads.boxed``); None without desk boxes. A metric read only.
     target_in_box: bool | None = None
@@ -1447,6 +1466,7 @@ class EnvState:
     counts: Counter = field(default_factory=Counter)
     look_since: int | None = None  # the step a streak of empty selections began (look_again)
     took: bool = False  # ``perceived``: the last cycle lifted something
+    put: bool = False  # and let go of it over a box
     wrist: perception.WristCamera | None = None  # ``wrist_fix``: this env's wrist look
     forces: list[float] = field(default_factory=list)  # MS7d: N, each approach step's force
     events: Counter = field(default_factory=Counter)  # MS7f: EVENT_NAMES this episode ran
@@ -1623,16 +1643,19 @@ def look_again(
     lean_deg: float,
     streak: int,
     height: float = layout.TRAY_WALL_HEIGHT,
-    covered: bool = False,
+    covered: bool | None = None,
     cap: int | None = None,
 ) -> bool:
     """``perceived``: after a selection with neither a target nor a rake, wait and perceive
-    again instead of ending the episode ``no_candidate``? Yes while the tool may hide a part
-    in the tray (``tool_clear_of_tray``, walls ``height`` high), or the picture showed the arm over
-    it (``covered``), and the streak of empty selections, ``streak`` steps old (0 at its first), is
-    under ``cap``, the retreat wait's unless the env has its own (``look_again_steps``). Pure."""
+    again instead of ending the episode ``no_candidate``? Yes while the arm may hide a part in the
+    tray and the streak of empty selections, ``streak`` steps old (0 at its first), is under ``cap``,
+    the retreat wait's unless the env has its own (``look_again_steps``). A rig's picture says
+    whether the arm hides one (``covered``). Without that answer (None) the tool's place decides
+    (``tool_clear_of_tray``, walls ``height`` high). Pure."""
     cap = int(SELECT_WAIT_FRACTION * CYCLE_STEP_BUDGET) if cap is None else cap
-    return (covered or not tool_clear_of_tray(tool_xy, lean_deg, height)) and streak < cap
+    if covered is None:
+        covered = not tool_clear_of_tray(tool_xy, lean_deg, height)
+    return covered and streak < cap
 
 
 def over_box(xy, boxes, sizes) -> bool:
@@ -2258,15 +2281,26 @@ def backend_of(env):
     return getattr(env, "perception_backend", None) or SimPerception(shift)
 
 
-def _wrist_look(st: EnvState, env, rig, i: int, pick, row) -> None:
+def _wrist_look(st: EnvState, env, rig, i: int, pick, row, late: bool = False) -> None:
     """``wrist_fix``: take a wrist look at the cycle's target if ``look_due`` says so, and set
     the serving row from it (``wrist_row``). ``row`` is the target row served at selection. A
-    miss or a covered target keeps the serving row as it is."""
+    miss or a covered target keeps the serving row as it is. ``late`` lets a wrist camera with
+    ``ask`` answer on a later step, and the hand goes on meanwhile."""
     c = st.cycle
-    if not look_due(c, pick, row if c.serving_row is None else c.serving_row):
+    due = look_due(c, pick, row if c.serving_row is None else c.serving_row)
+    if c.asked is not None:
+        call, covered = c.asked
+        if not call.done():
+            return
+        look, c.asked = call.result(), None
+    elif due:
+        x, y, yaw, covered = backend_of(env).wrist_look(env, rig, i, c.target)
+        if late and hasattr(st.wrist, "ask"):
+            c.asked = st.wrist.ask((x, y), yaw, covered), covered
+            return
+        look = st.wrist.look((x, y), yaw, covered)
+    else:
         return
-    x, y, yaw, covered = backend_of(env).wrist_look(env, rig, i, c.target)
-    look = st.wrist.look((x, y), yaw, covered)
     st.counts["wrist_looks"] += 1
     st.counts["wrist_covered"] += covered
     st.counts["wrist_misses"] += look is None and not covered
@@ -2383,7 +2417,8 @@ def _perceived_scene(st: EnvState, env, rig, i: int, k: int):
     one slot per part (``PerceivedState.scene``), the perceived sizes and closing axes, and the
     failure and rake counts by position. Returns the state and the scene. Under
     ``marker_bias`` every centre is first corrected by the gripper marker's estimate."""
-    st.perceiver.took = st.took  # a rig's perceiver keeps the parts that the arm hides
+    # a rig's perceiver keeps the parts that the arm hides, and the places that it saw empty
+    st.perceiver.took, st.perceiver.put = st.took, st.put
     state = st.perceiver.perceive(backend_of(env).overhead(env, rig, i))
     if st.marker is not None:
         st.marker.look(rig.pick_point(i).tolist())
@@ -2431,12 +2466,16 @@ def books_failure(ok: bool, target: int, stowed: list[int], book_miss: bool) -> 
     return not ok or (book_miss and target not in stowed)
 
 
+PUT_REASONS = ("stowed", "released", "placed")
+"""The ends of a cycle that let go of its part over a box."""
+
+
 def _close_cycle(
     st: EnvState, reason: str, stowed: list[int], step: int, scene, book_miss: bool = False
 ) -> None:
     cycle = st.cycle
     ok = reason == "stowed"
-    if reason in ("stowed", "released", "placed") and cycle.box >= 0:
+    if reason in PUT_REASONS and cycle.box >= 0:
         st.box_load[cycle.box] += cycle.volume  # the loop's belief: its part went there
     st.outcomes.append(ok)
     st.reasons.append(reason)
@@ -2445,6 +2484,7 @@ def _close_cycle(
     st.stowed_parts.extend(stowed)
     _book_census(st, cycle, reason)
     st.took = cycle.lift_detected or cycle.carried
+    st.put = st.took and reason in PUT_REASONS
     if books_failure(ok, cycle.target, stowed, book_miss) and scene is not None:
         st.selector._mark_failure(scene, cycle.target)
     st.cycle = None
@@ -2520,6 +2560,11 @@ def rollout(
     level_desk: float = 0.0,
     square_above: float = SQUARE_ABOVE,
     blend: float = 0.0,
+    snap_measured: bool = False,
+    glide: bool = False,
+    arm_error: float = 0.0,
+    clear_enough: float = 0.0,
+    carry_limit: int = 0,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
 
@@ -2593,6 +2638,9 @@ def rollout(
     it needs ``square_wrist``.
     ``blend`` smooths the policy's arm rows (``core.blend``), a Gaussian's sigma in control steps. It
     needs a policy whose ``step`` takes ``ahead`` and leaves the rows after its own in ``ahead``.
+    ``snap_measured``, ``glide``, ``arm_error`` and ``clear_enough`` are the module docstring's: the
+    first needs ``pick_snap``, the second the first, the last ``perceived``, and the two numbers are
+    0 or more.
     ``record_all`` (MS7i) is the module docstring's; it needs a policy, desk boxes, the
     continuous gripper, a served target row and the env's recorder with ``record_all``.
     ``pi05_prompt`` (MS7i) is the module docstring's; it needs a policy and a served target row,
@@ -2710,12 +2758,22 @@ def rollout(
         raise EvalFailure("retry_noise_at", "reads carry_guard's stall and asks by the replan flag")
     if not 0.0 <= guard_margin < math.inf:
         raise EvalFailure("guard_margin", "must be a finite margin of 0 m or more")
+    if carry_limit < 0 or (carry_limit and not carry_guard):
+        raise EvalFailure("carry_limit", "is 0 steps or more and hands over as carry_guard does")
     if guard_margin != GUARD_BOX_MARGIN_M and not carry_guard:
         raise EvalFailure("guard_margin", "is carry_guard's margin: it needs carry_guard")
     if not 0.0 < square_above < math.inf or (square_above != SQUARE_ABOVE and not square_wrist):
         raise EvalFailure("square_above", "is a height over 0 m for square_wrist and needs it")
     if not 0.0 <= blend < math.inf or (blend and policy is None):
         raise EvalFailure("blend", "is a sigma of 0 or more control steps and needs a policy")
+    if snap_measured and not pick_snap:
+        raise EvalFailure("snap_measured", "trims pick_snap's command: it needs pick_snap")
+    if glide and not snap_measured:
+        raise EvalFailure("glide", "smooths snap_measured's command: it needs snap_measured")
+    if not 0.0 <= arm_error < math.inf:
+        raise EvalFailure("arm_error", "is a scale of 0 or more")
+    if not 0.0 <= clear_enough < math.inf or (clear_enough and not perceived):
+        raise EvalFailure("clear_enough", "is a space of 0 m or more and needs perceived")
     if release_handoff and not carry_guard:
         raise EvalFailure(
             "release_handoff", "hands carry_guard's rim steps to the rig: it needs carry_guard"
@@ -2889,6 +2947,7 @@ def rollout(
             st.selector.knows_destinations = False
             st.selector.box_filter_xy = box_filter_xy
             st.selector.clear_first = clear_first
+            st.selector.clear_enough = clear_enough
             st.selector.overhang_guard = overhang_guard
             if box_walls:
                 # L9: the grasp model and the rake also read the perceived boxes' walls.
@@ -2958,6 +3017,16 @@ def rollout(
         switches["square_above"] = float(square_above)
     if blend:
         switches["blend"] = float(blend)
+    if snap_measured:
+        switches["snap_measured"] = True
+    if glide:
+        switches["glide"] = True
+    if arm_error:
+        switches["arm_error"] = float(arm_error)
+    if clear_enough:
+        switches["clear_enough"] = float(clear_enough)
+    if carry_limit:
+        switches["carry_limit"] = int(carry_limit)
     if clear_first:
         switches["clear_first"] = True
     if overhang_guard:
@@ -2968,6 +3037,7 @@ def rollout(
             switches["vote_weights"]["stage"] = "final"
     replan = torch.zeros(num_envs, dtype=torch.bool)  # envs whose row changed since the last step
     smooth = Blend(blend, lambda q: commanded_pick(rig.ik, q)[2]) if blend else None
+    trims = [trim.Trim(st.counts, glide) for st in states]
     # The pick point's last GATE_WINDOW + 1 heights per env, the gate's descent read.
     pick_z_hist = [deque(maxlen=GATE_WINDOW + 1) for _ in range(num_envs)]
     # The roll command each env received on the last step, ``square_wrist``'s rate read.
@@ -2997,6 +3067,8 @@ def rollout(
 
     started = time.monotonic()
     max_steps = int(env.max_episode_length)
+    # A rig takes the next selection's picture during the carry, where a selection costs a stop.
+    look_ahead = getattr(backend_of(env), "look_ahead", None) if perceived else None
     step = 0
     while step < max_steps and not tracker.all_done:
         if (time.monotonic() - started) / 60.0 > max_wall_minutes:
@@ -3067,9 +3139,13 @@ def rollout(
                     reason = "lift_budget"
                 if reason is None and stall_end and stall_ends(c.closed_empty, lifted, d.holding):
                     reason = "stall_end"  # booked as a budget end
+                if reason is None and look_ahead is not None and lifted and d.holding:
+                    look_ahead(env, rig, i)
                 if reason is not None:
                     if reason != "placed":
                         st.fail_mem.book(c.target_xy)  # never the selector's _mark_failure
+                        if look_ahead is not None:
+                            backend_of(env).drop_look()
                     if c.carry_released and reason in ("placed", "dropped"):
                         st.counts["carried_releases"] += 1
                         if reason == "placed":  # ``missed_lift``: look at the target's place
@@ -3386,6 +3462,8 @@ def rollout(
                     air = stalls[i].stalled and step - c.start_step >= AIR_STALL_STEPS
                     voting = c.vote is not None or c.lift_view is not None
                     due = air or c.guard_run >= GUARD_STALL_STEPS or c.rim_due
+                    if carry_limit and c.first_hold_at is not None:
+                        due |= step - c.start_step - c.first_hold_at >= carry_limit
                     if d.holding and due and not voting:
                         if c.rim_due:
                             c.release_handoff = True
@@ -3413,7 +3491,8 @@ def rollout(
                         continue
                     c = st.cycle
                     if wrist_fix:
-                        _wrist_look(st, env, rig, i, picks[i], ctx_target[i])
+                        _wrist_look(st, env, rig, i, picks[i], ctx_target[i], late=glide)
+                        trims[i].asked = c.asked is not None
                     # CONTEXT_TARGET_NAMES: z at 2, width at 5, half height 6. ``wrist_fix``
                     # serves the last wrist look's row; the policy keeps ``ctx_target``'s.
                     row = ctx_target[i] if c.serving_row is None else c.serving_row
@@ -3466,8 +3545,15 @@ def rollout(
                             thin=thin_snap,
                             jaw_gap=measured_gap if snap_closed else None,
                         )
-                        if any(c.snap):
-                            snapped = snapped_arm(rig.ik, action_cpu[i, :6], c.snap)
+                        shift = c.snap
+                        if snap_measured:
+                            want = [float(a) + b for a, b in zip(cmd, c.snap)]
+                            live = snap_window(picks[i], row) and not held_so_far
+                            more = trims[i](want, picks[i], row, live)
+                            shift = tuple(a + b for a, b in zip(c.snap, more))
+                            hold_open = hold_open or trims[i].busy
+                        if any(shift):
+                            snapped = snapped_arm(rig.ik, action_cpu[i, :6], shift)
                             if snapped is not None:
                                 action_cpu[i, :6] = snapped.to(action_cpu.dtype)
                                 c.snapped_steps += 1
@@ -3823,6 +3909,13 @@ def rollout(
                     recorder.negate_actor(i, ordinal[i])
                     states[i].takeovers_failed += 1
                     env.oracle_actor[i] = 0
+        if arm_error:  # the arm stands beside what it was told, and no rule above knows
+            for i in range(num_envs):
+                x, y, z = commanded_pick(rig.ik, clamped[i, :6]).tolist()
+                off = trim.stand_off((x, y, z + level_desk), arm_error)
+                beside = snapped_arm(rig.ik, clamped[i, :6], off)
+                if beside is not None:
+                    clamped[i, :6] = beside.to(clamped.dtype)
         _, _, terminated, truncated, _ = env.step(clamped.to(env.device))
         if record_all or pi05_prompt:  # the width each frame recorded (a takeover's: the rig's)
             sub_width = [float(w) for w in ctx_target[:, 5]]
@@ -4056,6 +4149,7 @@ def rollout(
                 + (MISSED_LIFT_COUNTS if missed_lift else ())
                 + (CARRY_VOTE_COUNTS if carry_votes else ())
                 + (OVERHANG_COUNTS if overhang_guard else ())
+                + (trim.COUNTS if snap_measured else ())
             },
             # The MS7g census: the category order of the cycle rows' log probabilities.
             **({"logp_order": list(class_names)} if classifier is not None else {}),
@@ -4077,6 +4171,8 @@ def rollout(
         }
     if level is not None:
         payload["level_desk_unsolved"] = level.unsolved
+    if snap_measured:
+        payload["trims"] = [t.descents for t in trims]
     return payload
 
 

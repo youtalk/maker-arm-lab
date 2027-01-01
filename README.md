@@ -24,11 +24,11 @@ Each milestone has a report in [`docs/`](docs/), and the reports keep the failed
 
 ## What comes next
 
-MS5 moves this system to the physical Maker Arm. It covers real sensing, which maps an iPhone and a wrist camera to the simulator's views and to the perceived state. It also covers the control stack of maker-arm-rs: gravity compensation, admittance and a disturbance observer.
+MS5 moves this system to the physical Maker Arm. A π0.5 policy puts two LEGO bricks from a shelf into their box there ([`ms5-first-sorting-runs.md`](docs/ms5-first-sorting-runs.md)). A full heap, other parts and a success rate come next. MS5 covers real sensing, which maps an overhead camera and a wrist camera to the simulator's views and to the perceived state. It also covers the control stack of maker-arm-rs: gravity compensation, admittance and a disturbance observer.
 
 ## Milestones
 
-Two tracks run in this repository. The MA milestones prepare and identify the physical arm. The MS milestones build a sorting task in simulation and train policies on it. MS1 to MS4 sort six bricks into bins by color. MS6 and MS7 sort a heap of mixed parts into desk boxes by class. MS5 is the real-arm milestone and has no report yet.
+Two tracks run in this repository. The MA milestones prepare and identify the physical arm. The MS milestones build a sorting task in simulation and train policies on it. MS1 to MS4 sort six bricks into bins by color. MS6 and MS7 sort a heap of mixed parts into desk boxes by class. MS5 is the real-arm milestone, and it has no gate yet.
 
 | Milestone | Task | Result | Report |
 | --- | --- | --- | --- |
@@ -37,6 +37,7 @@ Two tracks run in this repository. The MA milestones prepare and identify the ph
 | MS2 | The first ACT training and rollout gate | Failed: 52/720 = 0.072 against 0.15. | [`ms2-act-gate.md`](docs/ms2-act-gate.md) |
 | MS3 | The MuJoCo port and the corpus recipe | Passed: 605/720 = 0.840 against 0.70. | [`ms3-mujoco-gate.md`](docs/ms3-mujoco-gate.md) |
 | MS4 | Corpus levers, then DAgger with the oracle as expert | Passed: DAgger round 1 reads 660/720 = 0.9167 against 0.90. | [`ms4-corpus-levers.md`](docs/ms4-corpus-levers.md), [`ms4-dagger.md`](docs/ms4-dagger.md) |
+| MS5 | The heap loop and a learned policy on the real arm | No gate yet. In each of the last four of nine runs a π0.5 policy put both 2x4 bricks into the right box. It saw no real picture in its training. | [`ms5-foundations.md`](docs/ms5-foundations.md), [`ms5-production-desk.md`](docs/ms5-production-desk.md), [`ms5-first-sorting-runs.md`](docs/ms5-first-sorting-runs.md) |
 | MS6 | A teacher, then an ACT policy, for a heap of 50 mixed parts | Goal met: the teacher stows 0.933 of held-out parts, and the ACT policy stows 2759/3000 = 0.920 at 1.198 cycles per stowed part, against 0.80. | [`ms6-bare-desk-heap.md`](docs/ms6-bare-desk-heap.md), [`ms6-square-wrist.md`](docs/ms6-square-wrist.md) and the reports before them |
 | MS7 | The heap sorted into 4 to 8 desk boxes by class. The loop reads only a perceived state, a classifier names each part, and a π0.5 policy runs beside ACT. | Passed with four boxes (5205/6000 = 0.868), with a perceived state (5521/6000 = 0.920) and with 8 classes (5299/6000 = 0.883). Failed on 150-part heaps (2522/3000 = 0.841) and in a head-to-head against the teacher. The π0.5 LoRA places 5126 of 6000 against 5073 for ACT, at about two thirds of its rate. | [`ms7-sorting.md`](docs/ms7-sorting.md) and the ten `docs/ms7*.md` reports after it |
 | MA2 | A MuJoCo bench for the tracking controller | `BENCH_FAIL`: 8 of 10 bars pass. | [`ma2-tracking-bench.md`](docs/ma2-tracking-bench.md) |
@@ -463,6 +464,8 @@ uv run python scripts/real_stand_reference.py --rig rig_cal.json --picture calib
 
 Without `overhead_device` the loop reads the overhead view and its depth from Conduit (MS5 design section 4.2, the Conduit design `2026-09-26-ar-aligned-depth` section 5): namespace `/conduit`, frame `camera_back_optical_frame`, and four topics, `camera/wide/image_raw/compressed` (JPEG), `camera/wide/camera_info`, `camera/wide/depth/image_raw` (16UC1 mm, 0 invalid) and `camera/wide/depth/camera_info`. `real/ros.py` is the only module that subscribes to them.
 
+The rig key `parts` names the footprints that lie on the desk, `[[length, width], ...]` in m, for example `[[0.0318, 0.0158]]` for 2x4 bricks. A detection of another size is then no part. Without it a shadow that looks like a brick of another size can become a target.
+
 `scripts/real_view.py` shows both USB cameras in Conduit, on the topics `/view/overhead/image_raw/compressed` and `/view/wrist/image_raw/compressed`, up to 5 pictures a second. For Conduit's 3D panel it sends the arm (`/robot_description`, `/tf`) and `/view/scene`, which holds the tray and the boxes and parts that the running program perceived last. The arm moves with `--cli`, the `maker-arm-cli` of the serve daemon's build. The viewer reads the daemon's status as a monitor, which cannot command the arm. For the arm's real shape, run the [mesh helper](https://conduit.direct/robot-shape/) of Conduit once on the same host. It can run all the time beside the loop. While a program reads a camera, the viewer sends the copies that the program leaves in memory (`real/view.py`). While no program reads it, the viewer opens the camera itself, and lets go of it within a second when a program asks for it. It runs only on idle CPU time. A script that opens a camera without `real/uvc.py` must hold the same lock: `flock /dev/shm/maker_arm_camera_<name>.lock python3 script.py`, where `<name>` is the last part of the device path. It starts its own Zenoh router on port 7448, and Conduit connects to that address with the same domain ID. A device on the interface `--net` can only read, but every device there can see the pictures.
 
 ```bash
@@ -514,9 +517,25 @@ The rig's geometry and session settings are one JSON file, `real.rig.RigConfig` 
 `real_eval_heap.py` never opens the CAN bus. It streams targets to the serve daemon (`real.arm.DaemonArm` over `maker_arm_rs.DaemonClient`), which must hold the arm already. The daemon has the joint signs, zeros, limits and caps of the arm in its profile, so the client and the policy speak URDF joint coordinates. The rig's `caps`, `calibration`, `gripper_map`, `rt` and `tracking_params` play no part there. Only one client at a time commands the daemon, so do not run the ROS 2 driver beside it. Before it sends a target the client refuses:
 
 - a run with no `--model`. The loop reads the contact force as the motor torque that the model does not explain, so give it the file that the daemon runs with `--dynamics`.
-- a rig JSON with no `jaw_open`, the position of one jaw with the jaws fully open (`maker-arm-cli status`, about 0.0398 m on the first arm). The simulator's jaws open to 0.0524 m. Up to 0.9 of the arm's travel a metre stays a metre, and the rest of the simulator's travel shrinks into the last tenth, so that fully open reads as fully open.
+- a rig JSON with no `jaw_open`, the position of one jaw with the jaws fully open (`maker-arm-cli status`, 0.0379 m on the first arm with the gripper map below). The simulator's jaws open to 0.0524 m. Up to 0.9 of the arm's travel a metre stays a metre, and the rest of the simulator's travel shrinks into the last tenth, so that fully open reads as fully open.
 - an arm with a joint over 0.35 rad from the pose where every demonstration began. The walk above goes there. It is the simulator's start pose (`robots.frames.HOME_JOINT_POS`) in the first arm's own angles, that is less its `joint_zeros`. Its J4 of -1.237 needs a PROFILE whose `joints[3].q_lo` is set to -1.6 rad. The vendor's limit of -1.138 is not the arm's stop, which is at -1.752 (measured by hand; see the README of maker-arm-rs). With the vendor's limit the daemon clamps such a target, and lower ones of the policy. On this walk the pick point stays 8 cm or more over the plane of the base, lowest in the folded rest itself, and the hand stays under x 0.35 m (computed with the first arm's `joint_zeros`, not yet seen on the arm). Clear the space in front of the arm anyway.
 - a motor at 45 C or more. From 60 C on, a run ends with the arm held.
+
+The gripper map of the first arm is in `scripts/real_steps/gripper.json`, with two corrections that stay apart. `b_true` makes the reading true to the millimetre between the pads. `sim_under` takes 1.5 mm off, because the simulator shows a gripped part that much narrower than it is, and the policy learned that. With a map that read 2 mm too wide, the policy gripped a brick and never lifted it: it lifts only when the gap reads at least 0.8 mm under the part's width. `scripts/real_steps/gripper_map.py` prints the numbers for `--gripper_map` and writes the rig's `jaw_open`. Measure `b_true` again after any change of the gripper.
+
+`scripts/real_steps/arm.sh` holds the steps of a run, one word per step:
+
+```bash
+export ARM_DATA=~/data/maker-arm   # profile.json, dynamics.json, rig.json, sheet.json, and arm.env with other names and flags
+scripts/real_steps/arm.sh check    # the daemon's start-up test
+scripts/real_steps/arm.sh look 2   # four boxes and two bricks? both cameras? moves nothing
+scripts/real_steps/arm.sh serve    # TORQUE ON, after a typed yes
+scripts/real_steps/arm.sh go       # walk, jaws, look, the client, and home
+scripts/real_steps/arm.sh release  # at once: at rest with torque on, motor 3 warms by 3 C a minute
+scripts/real_steps/arm.sh stop
+```
+
+`serve` refuses over 38 C. `go` does everything up to the client in one go, because the shoulder warms by 6 C in the first 25 s at the start pose and by 3 C a minute after that. After a normal end or a refusal the arm goes home by itself. After Ctrl-C or a watchdog it holds, and `home` folds it, up to 58 C. Each step first asks the daemon where the arm is, and refuses out of its order. `look` and `go` also take the number of bricks, and refuse any other. `look` names a brick that lies up to 30 mm beside the picking area, and measures how far the camera stand has moved. The client runs under `film.py`, which keeps five pictures a second of each camera and the answers of the perception worker in `$ARM_DATA/runs`. `ARM_IF=sim` rehearses every step on the simulated arm. A person stands at the e-stop from `serve` to `release`.
 
 The rig key `keep_in`, `[x_lo, x_hi, y_lo, y_hi]` in m in the arm's base frame, bounds the place of the whole hand. The client holds the arm and ends the run (`watchdog_reach`) before it sends a target that takes a corner of the hand outside. Set it where a wall or a display stands near the arm. A policy can ask for any place, and neither the policy nor the daemon knows of a wall. The check covers the hand with its camera mount and both jaws, not the cables and not the elbow. On the simulator's heaps the teacher's hand stays under x 0.36 m and within 0.28 m to each side.
 
