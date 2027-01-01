@@ -496,6 +496,53 @@ def test_a_part_let_go_on_its_way_up_stays_gripped_and_goes_to_the_rig(monkeypat
     assert opened > 0.1 and closed < 0.03
 
 
+class _HoversLow(_Teacher):
+    """The teacher, but its row stays as it was once it raised the first part by 2 cm."""
+
+    low, row = math.inf, None
+
+    def step(self, *args, **kwargs):
+        if self.row is None:
+            row = super().step(*args, **kwargs)
+            z = float(self.rig.pick_point(0)[2])
+            self.low = min(self.low, z) if row[0, 6] < 0.03 else math.inf
+            if z <= self.low + 0.02:
+                return row
+            self.row = row.copy()
+        return self.row
+
+
+def test_a_part_held_low_past_the_up_limit_goes_to_the_rig(monkeypatch):
+    """The pi0.5 policy held a part 20 to 36 mm up to the end of the cycle (2027-01-01). The lift
+    had begun and the jaws stayed closed, so neither ``lift_limit`` nor ``grip_guard`` saw it."""
+
+    def scene(monkeypatch):
+        env, rig, _, budget, switches = _teacher_scene(monkeypatch)
+        return env, rig, _HoversLow(env, rig.oracle_factory), budget, switches
+
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 600)
+    switches = {"noise_scales": ZERO, "carry_guard": True, "lift_limit": 75, "grip_guard": True}
+    off = _run(scene, monkeypatch, **switches)[0]["episodes"][0]
+    assert off["cycle_census"][0]["handoff"] is None and off["cycle_reasons"][0] == "budget"
+    on = _run(scene, monkeypatch, **switches, up_limit=120)[0]
+    assert on["inference"]["loop"]["up_limit"] == 120
+    ep = on["episodes"][0]
+    assert ep["cycle_census"][0]["handoff"] == "placed" and ep["cycle_classes"][0] == "stowed"
+    assert ep["cycle_census"][0]["grip_guard"] is False
+
+
+def test_an_up_limit_past_every_lift_changes_no_step(monkeypatch):
+    switches = {"noise_scales": ZERO, "carry_guard": True}
+    off, off_served = _run(_teacher_scene, monkeypatch, **switches)
+    on, on_served = _run(_teacher_scene, monkeypatch, **switches, up_limit=120)
+    assert on["inference"]["loop"].pop("up_limit") == 120
+    assert on == off and _same(on_served, off_served)
+    env, rig, policy, budget, _ = _teacher_scene(monkeypatch)
+    with pytest.raises(loop.EvalFailure, match="up_limit"):
+        _rollout(env, rig, policy, budget=budget, perceived=True, up_limit=120)
+    env.close()
+
+
 def test_the_grip_guard_changes_no_step_of_a_teacher_that_never_lets_go(monkeypatch):
     switches = {"noise_scales": ZERO, "carry_guard": True}
     off, off_served = _run(_teacher_scene, monkeypatch, **switches)
@@ -922,6 +969,7 @@ def test_the_supervisor_forwards_the_switch_and_its_cache_key_records_it(tmp_pat
         "retry_noise_at": 0,
         "carry_limit": 0,
         "lift_limit": 0,
+        "up_limit": 0,
         "late_look": 0,
         **ge.LOOP_MARGINS,
     }

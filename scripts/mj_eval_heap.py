@@ -438,6 +438,13 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         "rig, which lifts and carries it; 0 off",
     )
     parser.add_argument(
+        "--up_limit",
+        type=int,
+        default=0,
+        help="with --carry_guard: a part held for N steps in a row that is not up yet goes to the "
+        "rig, which lifts and carries it; 0 off",
+    )
+    parser.add_argument(
         "--grip_guard",
         action="store_true",
         help="with --carry_guard: a gripped part that the policy would let go before it is up "
@@ -546,7 +553,7 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         parser.error("--retry_noise_at needs --carry_guard and --replan_on_switch")
     if not 0.0 <= args.guard_margin < math.inf:
         parser.error("--guard_margin must be a finite margin of 0 m or more")
-    for name in ("carry_limit", "lift_limit"):
+    for name in ("carry_limit", "lift_limit", "up_limit"):
         if getattr(args, name) < 0 or (getattr(args, name) and not args.carry_guard):
             parser.error(f"--{name} is 0 steps or more and needs --carry_guard")
     if args.guard_margin != GUARD_BOX_MARGIN_M and not args.carry_guard:
@@ -847,6 +854,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             clear_enough=args.clear_enough,
             carry_limit=args.carry_limit,
             lift_limit=args.lift_limit,
+            up_limit=args.up_limit,
             close_on=args.close_on,
             grip_guard=args.grip_guard,
             late_look=args.late_look,
