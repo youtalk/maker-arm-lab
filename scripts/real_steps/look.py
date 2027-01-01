@@ -18,26 +18,15 @@ import cv2
 import numpy as np
 
 from maker_arm_lab.real import camera_model as cm
+from maker_arm_lab.real import shelf
 from maker_arm_lab.real.perceive import BOX_LOOKS, WorkerClient, add_boxes, camera_block
 from maker_arm_lab.real.rig import NUM_BOXES, RigConfig
 from maker_arm_lab.real.stand import StandReference
 from maker_arm_lab.real.uvc import UvcReader
 
-MOVED_PX, MOVED_MAX_PX = 2.0, 10.0
-"""From the first on a remark, past the second a NO. One pixel is about 0.9 mm on the shelf. The places
-are corrected, but the policy sees the picture as from the calibrated place."""
-
 WRIST_PICTURES, WRIST_WAIT_S = 10, 3.0
 SETTLE_PICTURES, EVERY, OVERHEAD_WAIT_S = 20, 5, 5.0
 """The exposure settles first, then every fifth picture is kept."""
-
-BOX_X_M, BOX_Y_M = (0.045, 0.215), (0.175, 0.225)
-"""Where a box's middle lies in the policy's demonstrations, y to each side."""
-BOX_OFF_M = 0.010
-"""How far outside that a box may stand. In two tries of 2027-01-01 a box 3 mm outside stopped the run."""
-
-BESIDE_M = 0.03
-"""How far beside the picking area a brick is looked for, to say that it lies outside."""
 
 
 def wrist_gives_pictures(rig: RigConfig) -> bool:
@@ -94,48 +83,17 @@ def camera_place(flat: np.ndarray, rig: RigConfig, lens) -> tuple[cm.Pose, str, 
     if not rig.overhead_ref:
         return pose, "", ""
     ref = StandReference.load(Path(rig.overhead_ref).expanduser())
-    fit = ref.fit(cv2.cvtColor(flat, cv2.COLOR_BGR2GRAY), lens, pose)
-    if fit is None:
-        return (
-            pose,
-            "the shelf's edges are not where the calibration saw them: measure it again",
-            "",
-        )
-    pose, px = fit
-    moved = f"moved by {px:.0f} px since its calibration"
-    if px > MOVED_MAX_PX:
-        return pose, f"THE CAMERA {moved}: measure it again", ""
-    return pose, "", f" | the camera {moved}, corrected" if px > MOVED_PX else ""
-
-
-def mm(points) -> list[list[int]]:
-    return [[round(1000 * v) for v in p[:2]] for p in points]
-
-
-def faults(boxes: list, bricks: list, outside: list, want: int, rig: RigConfig) -> list[str]:
-    """Why the shelf is not ready: boxes, bricks and what lies beside the picking area, in m. ``want``
-    is the number of bricks, or 0 for one or more."""
-    why = []
-    if len(boxes) != NUM_BOXES or sum(b[1] > 0 for b in boxes) != NUM_BOXES // 2:
-        why.append(f"{len(boxes)} boxes, not two on each side")
-    (x0, x1), (y0, y1) = ((lo - BOX_OFF_M, hi + BOX_OFF_M) for lo, hi in (BOX_X_M, BOX_Y_M))
-    if out := [b for b in boxes if not (x0 <= b[0] <= x1 and y0 <= abs(b[1]) <= y1)]:
-        why.append(f"box out of its band {mm(out)}")
-    if len(bricks) != want if want else not bricks:
-        why.append(f"{len(bricks)} bricks, not {want}" if want else "no brick")
-        if outside:  # the second brick of a run lay 8 mm outside, and nothing said so (2026-12-31)
-            (cx, cy), (lx, ly) = rig.tray_centre, rig.tray_interior
-            (ax0, ay0), (ax1, ay1) = mm([(cx - lx / 2, cy - ly / 2), (cx + lx / 2, cy + ly / 2)])
-            why.append(
-                f"OUTSIDE the picking area (x {ax0} to {ax1}, y {ay0} to {ay1} mm): {mm(outside)}"
-            )
-    return why
+    pose, px = ref.fit(cv2.cvtColor(flat, cv2.COLOR_BGR2GRAY), lens, pose) or (pose, None)
+    return pose, *shelf.camera_moved(px)
 
 
 def look(args) -> tuple[bool, str]:
     rig = RigConfig.from_json(args.rig)
     if not wrist_gives_pictures(rig):
-        return False, "THE WRIST CAMERA GIVES NO PICTURE: pull its USB plug and put it back in"
+        return (
+            False,
+            "NO look: THE WRIST CAMERA GIVES NO PICTURE: pull its USB plug and put it back in",
+        )
     if args.image:
         raws = [cv2.imread(str(args.image))]
     else:
@@ -146,7 +104,7 @@ def look(args) -> tuple[bool, str]:
     pose, moved, remark = camera_place(flat, rig, lens)
     header = {"camera": camera_block(lens, pose.pos, pose.quat())}
     worker = WorkerClient(args.worker, 20000)
-    reply = worker.call("parts", {**header, "margin": BESIDE_M}, arrays)[0]
+    reply = worker.call("parts", {**header, "margin": shelf.BESIDE_M}, arrays)[0]
     # of the sizes that the rig names, as the client takes them
     bricks = [d["centre"] for d in reply["detections"] if rig.may_lie(d["size"])]
     boxes = []
@@ -155,9 +113,8 @@ def look(args) -> tuple[bool, str]:
         if len(boxes) >= NUM_BOXES:
             break
     why = [moved] if moved else []
-    why += faults(boxes, bricks, reply.get("outside", []), args.bricks, rig)
-    found = f"boxes {sorted(mm(boxes))} bricks {mm(bricks)} mm{remark}"
-    return not why, " | ".join(filter(None, ["; ".join(why), found]))
+    why += shelf.faults(boxes, bricks, reply.get("outside", []), args.bricks, rig)
+    return not why, shelf.verdict(why, boxes, bricks, remark)
 
 
 def main() -> int:
@@ -170,8 +127,8 @@ def main() -> int:
     try:
         good, text = look(ap.parse_args())
     except (RuntimeError, OSError, ValueError) as err:
-        good, text = False, str(err)
-    print(f"{'GOOD' if good else 'NO'} look: {text}", flush=True)
+        good, text = False, f"NO look: {err}"
+    print(text, flush=True)
     return 0 if good else 1
 
 

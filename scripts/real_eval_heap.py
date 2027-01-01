@@ -60,12 +60,15 @@ how many calls old the observation behind its action is, and when its row went o
 import argparse
 import gc
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
 import random
 import signal
 import sys
+import threading
+import time
 import traceback
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -241,6 +244,12 @@ OVERHEAD_COVERAGE_MIN = 0.99
 """The least share of a ``Served.view`` that the camera's frame must cover. The rest is black, which
 the policy never saw."""
 
+CAMERA_WAIT_S = 5.0
+"""From the open camera to its first picture: 1 s goes to the exposure (``real.uvc``)."""
+
+LOOKS = 3
+"""How often the shelf may fail the check before the run is refused."""
+
 
 class TokenArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
@@ -297,6 +306,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="the rows are due on one grid (real.pacing.RowGrid), and the loop waits one period "
         "after a row that went out late; without it each row is due one period after its push",
+    )
+    parser.add_argument(
+        "--wait_for",
+        default="",
+        metavar="FILE",
+        help="load everything that needs neither the arm nor a camera and print CLIENT_WAITS. Once "
+        "FILE exists, with the caller's PID and the number of bricks (0: one or more), open the "
+        "cameras. Once FILE.arm exists take the arm, and refuse a shelf that is not ready",
     )
     parser.add_argument("--max_wall_minutes", type=float, default=None)
     parser.add_argument(
@@ -475,6 +492,68 @@ def check_start_pose(q) -> None:
         )
 
 
+def stand_by(call: Path) -> int:
+    """Load what the rest of the build imports, then wait for the file ``call``. Up to here the client
+    holds no camera and is no client of the daemon. ``call`` holds the caller's PID and the number of
+    bricks, which this returns."""
+    for name in ("core.loop", "core.perception", "real.sources", "real.stand", "real.uvc"):
+        importlib.import_module(f"maker_arm_lab.{name}")
+    print(f"CLIENT_WAITS {call}", flush=True)
+    wait_for(call)
+    caller, bricks = (int(word) for word in call.read_text().split())
+    threading.Thread(target=end_with, args=(caller,), daemon=True).start()
+    return bricks
+
+
+def wait_for(file: Path) -> None:
+    while not file.exists():
+        time.sleep(0.05)
+
+
+def end_with(caller: int) -> None:
+    """End the episode as a Ctrl-C does once the process ``caller`` is gone. The client is not the
+    child of who called it, so else nobody could stop it then."""
+    while Path(f"/proc/{caller}").exists():
+        time.sleep(0.2)
+    os.kill(os.getpid(), signal.SIGINT)
+
+
+def first_pictures(timeout_s: float = CAMERA_WAIT_S, **sources) -> None:
+    """Refuse a camera that opened and gives no picture, before the arm is taken."""
+    end = time.monotonic() + timeout_s
+    for name, source in sources.items():
+        while source.frames.get() is None:
+            if time.monotonic() > end:
+                raise EvalFailure(
+                    "camera",
+                    f"THE {name.upper()} CAMERA GIVES NO PICTURE ({source.error}): pull its plug "
+                    "and put it back in",
+                )
+            time.sleep(0.02)
+
+
+def look(env, want: int) -> None:
+    """Warm the perception up and refuse a shelf that is not ready, by the rules of the step ``look``.
+    Some pictures miss a box or a brick, so it looks up to ``LOOKS`` times."""
+    from maker_arm_lab.real import shelf
+
+    backend = env.perception_backend
+    moves = getattr(env.overhead_source, "stand_moves", [])
+    for _ in range(LOOKS):
+        before = len(moves)
+        bricks, outside = backend.warm_up()
+        why, remark = [], ""
+        if moves:  # one per picture, for a rig that has the shelf's edges
+            seen = [px for px in moves[before:] if px is not None]
+            moved, remark = shelf.camera_moved(seen[-1] if seen else None)
+            why = [moved] if moved else []
+        why += shelf.faults(backend.boxes, bricks, outside, want, env.rig)
+        print(shelf.verdict(why, backend.boxes, bricks, remark), flush=True)
+        if not why:
+            return
+    raise EvalFailure("look", "; ".join(why))
+
+
 def start_arm(arm, zeros) -> None:
     """Take the arm. ``zeros`` are the rig's ``joint_zeros``. The simulator's arm starts at its own
     zero pose and is not checked."""
@@ -587,11 +666,16 @@ def build_world(args, world: dict) -> None:
     world["closers"].append(client.close)
     world["worker_id"] = client.worker_id
     check_worker_calls(client.serves, args.without)
-    arm = world["arm"] = connect_arm(args, config, dynamics)
-    start_arm(arm, config.zeros)
+    call = Path(args.wait_for).expanduser() if args.wait_for else None
+    bricks = None if call is None else stand_by(call)
     direct = args.camera_path == "direct"
     overhead, wrist = open_sources(config, args.namespace, world["closers"], view, direct)
     world["overhead"] = overhead
+    first_pictures(overhead=overhead, wrist=wrist)
+    if call is not None:
+        wait_for(call.with_name(call.name + ".arm"))
+    arm = world["arm"] = connect_arm(args, config, dynamics)
+    start_arm(arm, config.zeros)
     env = RealEnv(
         arm,
         overhead,
@@ -616,7 +700,10 @@ def build_world(args, world: dict) -> None:
         read_lift="lift" not in args.without,
         ahead=args.look_ahead,
     )
-    env.perception_backend.warm_up()
+    if bricks is None:
+        env.perception_backend.warm_up()
+    else:
+        look(env, bricks)
     rng = random.Random(args.run_seed)
 
     world["rig"] = OracleRig(

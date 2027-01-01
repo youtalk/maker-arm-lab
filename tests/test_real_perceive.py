@@ -402,7 +402,7 @@ def test_an_unknown_lift_class_holds_the_arm(rig_parts):
 
 def test_the_warm_up_waits_longer_than_a_tick_and_is_none(rig_parts):
     worker, env, backend = rig_parts(timeout_ms=100, delay_s=0.3)
-    backend.warm_up()
+    assert len(backend.warm_up()[0]) == len(worker.detections)
     asked = [kind for kind, *_ in worker.requests if kind != "hello"]
     assert asked == ["parts", *["boxes"] * BOX_LOOKS]  # this worker sees no box
     assert env.holds == 0 and not env.ticks.close(0.0).perception

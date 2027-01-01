@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # The powered motion of a run, ONE step per call:  arm.sh STEP
 #   check    the daemon's start-up test, no torque
-#   serve    TORQUE ON: the arm holds its rest     walk   rest -> start pose, jaws shut
-#   jaws     opens the jaws at the start pose      client one episode
+#   serve    TORQUE ON: the arm holds its rest, and the client loads and waits for its call
+#   walk     rest -> start pose, jaws shut         jaws   opens the jaws at the start pose
+#   client   one episode, after a look at the boxes and the bricks
 #   up       any pose -> start pose                back   start pose -> rest, jaws shut
 #   release  torque off over 2 s, at the rest      stop   ends the released daemon
-#   go [N]   walk, jaws, look, client, and home after a normal end or a refusal.
+#   go [N]   walk, jaws, client, and home after a normal end or a refusal.
 #            After Ctrl-C, halt or a watchdog the arm HOLDS
 #   home     any pose -> start pose -> rest, also with warm motors (up to 58 C)
 #   look [N] the boxes and N bricks (no N: one or more) in one picture, moves nothing
@@ -45,6 +46,8 @@ HOME_MAX_C=58   # the way home is less load than holding: the client's 45 C must
 LOG=$ARM_DATA/runs
 SOCKET=$LOG/$ARM_IF.sock
 HALT=$LOG/$ARM_IF.halt
+CALL=$LOG/$ARM_IF.call    # once it exists the waiting client opens the cameras, with $CALL.arm the episode
+WAITS=$LOG/$ARM_IF.waits  # that client's PID and the stem of its files
 RIG_RUN=$LOG/rig.$ARM_IF.json  # the rig file with the jaw_open of the gripper map
 AT_DAEMON=(--interface "$ARM_IF" --socket "$SOCKET")
 mkdir -p "$LOG"
@@ -117,6 +120,37 @@ lab_python() {
     PYTHONPATH="$LAB/source:$LAB/lerobot_stack" "$PYTHON" "$@"
 }
 
+# The client loads from `serve` on and opens its cameras when `go` starts to walk, so that the arm
+# does not hold its start pose, and warm up, while it does.
+stand_by() {
+  drop_client
+  rm -f "${CALL:?}" "$CALL.arm"
+  L=$LOG/$ARM_IF.$(stamp)
+  # setsid: a Ctrl-C reaches the client through this script alone, and so does a lost ssh session
+  FILM=$L.film setsid env -u LD_LIBRARY_PATH PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH="$LAB/source:$LAB/lerobot_stack" "$PYTHON" \
+    "${WRAP[@]}" "$LAB/scripts/real_eval_heap.py" --policy "$POLICY" --rig "$RIG_RUN" \
+    --socket "$SOCKET" --model "$DYNAMICS" --sheet "$SHEET" \
+    --server "tcp://127.0.0.1:$POLICY_PORT" --worker "tcp://127.0.0.1:$WORKER_PORT" \
+    --out "$L.client.json" "${CLIENT_FLAGS[@]}" --wait_for "$CALL" \
+    > "$L.client.log" 2>&1 < /dev/null &
+  echo "$! $L" > "$WAITS"
+}
+waiting() {
+  [ -f "$WAITS" ] && read -r PID L < "$WAITS" &&
+    grep -qa -- --wait_for "/proc/$PID/cmdline" 2> /dev/null
+}
+# The client ends its episode when the process of this PID is gone.
+call() {
+  waiting && [ ! -e "$CALL" ] || stand_by
+  echo "$$ $BRICKS" > "$CALL.new"
+  mv "$CALL.new" "$CALL"
+}
+drop_client() {
+  waiting && kill "$PID"
+  rm -f "${WAITS:?}"
+}
+
 case $STEP in
   serve | check | walk | jaws | back | client | go | home)
     # GMAP, OPEN, SHUT and STEPS
@@ -155,6 +189,7 @@ case $STEP in
     sleep 1
     setsid nohup python3 "$HERE/heat.py" "$CLI" "$ARM_IF" "$SOCKET" "$(tty)" \
       > "$L.heat.log" 2>&1 < /dev/null &
+    stand_by
     echo "GOOD serve: $(told)"
     ;;
 
@@ -211,18 +246,25 @@ case $STEP in
     chain
     holds
     [ "$AT" = start ] || no "the arm is not at the start pose (it is: $AT)"
-    L=$LOG/$ARM_IF.$(stamp)
-    export FILM=$L.film
+    [ -n "${CALLED:-}" ] || call  # by `go`, before the walk
+    read -r PID L < "$WAITS"
+    trap 'CUT=1; kill -INT "$PID" 2> /dev/null' INT HUP TERM
+    touch "$CALL.arm"
     # the client's own advice after its token is to release the arm: here that would drop it
-    lab_python "${WRAP[@]}" "$LAB/scripts/real_eval_heap.py" --policy "$POLICY" --rig "$RIG_RUN" \
-      --socket "$SOCKET" --model "$DYNAMICS" --sheet "$SHEET" \
-      --server "tcp://127.0.0.1:$POLICY_PORT" --worker "tcp://127.0.0.1:$WORKER_PORT" \
-      --out "$L.client.json" "${CLIENT_FLAGS[@]}" 2>&1 |
-      (
-        trap '' INT
-        tee "$L.client.log" |
-          grep --line-buffered -v "maker-arm-cli release\|Support the arm" | cut -c1-300
-      )
+    (
+      trap '' INT
+      tail --pid="$PID" -n +1 -f "$L.client.log" |
+        grep --line-buffered -v "maker-arm-cli release\|Support the arm" | cut -c1-300
+    ) &
+    SHOWS=$!
+    while kill -0 "$PID" 2> /dev/null; do
+      wait "$SHOWS"  # a signal ends the wait, not the client
+      sleep .05
+    done
+    wait "$SHOWS"
+    trap 'CUT=1' INT
+    trap - HUP TERM
+    rm -f "${WAITS:?}"
     echo "ENDED client: $(told)"
     now
     case $(grep -a "^EVAL_" "$L.client.log" | tail -1) in
@@ -248,6 +290,8 @@ case $STEP in
     chain
     holds
     [ "$AT" = rest ] || no "the arm is not at its rest (it is: $AT)"
+    call
+    export CALLED=1
     step walk || {
       now
       [ "$AT" = rest ] && ! halted && exit 1
@@ -263,20 +307,6 @@ case $STEP in
       exit 1
     }
     halted && stay
-    SEEN=
-    for _ in 1 2 3; do
-      step look "$BRICKS" && {
-        SEEN=1
-        break
-      }
-      halted && stay
-    done
-    halted && stay
-    [ -n "$SEEN" ] || {
-      echo ">>> look said NO three times. The arm goes home."
-      step home
-      exit 1
-    }
     step client
     ;;
 
@@ -286,6 +316,7 @@ case $STEP in
     [ "$MODE" != released ] || no "released already"
     [ "$AT" = rest ] || [ "${FORCE:-}" = 1 ] ||
       no "the arm would fall (it is: $AT). First the step home. Or hold the arm by hand and set FORCE=1"
+    drop_client
     "$CLI" release "${AT_DAEMON[@]}" --yes 2>&1 | grep -i "error\|refused\|failed"
     now
     [ "$MODE" = released ] || [ "$ARM_IF" = sim ] || no "NOT released: $(told)"
@@ -296,6 +327,7 @@ case $STEP in
     now
     [ "$AT" != none ] || no "no daemon runs"
     [ "$MODE" != holding ] || no "the arm still holds: release comes first"
+    drop_client
     "$CLI" stop "${AT_DAEMON[@]}" 2>&1 | grep -i "error"
     now
     [ "$AT" = none ] || no "the daemon still runs, $(told)"
@@ -313,7 +345,7 @@ case $STEP in
     ;;
 
   *)
-    sed -n 2,14p "$0"
+    sed -n 2,15p "$0"
     exit 2
     ;;
 esac
