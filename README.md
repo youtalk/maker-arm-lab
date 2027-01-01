@@ -455,6 +455,15 @@ uv run python scripts/real_calibrate_overhead.py --rig rig_lens.json \
 
 Without `overhead_device` the loop reads the overhead view and its depth from Conduit (MS5 design section 4.2, the Conduit design `2026-09-26-ar-aligned-depth` section 5): namespace `/conduit`, frame `camera_back_optical_frame`, and four topics, `camera/wide/image_raw/compressed` (JPEG), `camera/wide/camera_info`, `camera/wide/depth/image_raw` (16UC1 mm, 0 invalid) and `camera/wide/depth/camera_info`. `real/ros.py` is the only module that subscribes to them.
 
+`scripts/real_view.py` shows both USB cameras in Conduit, on the topics `/view/overhead/image_raw/compressed` and `/view/wrist/image_raw/compressed`, up to 5 pictures a second. For Conduit's 3D panel it sends the arm (`/robot_description`, `/tf`) and `/view/scene`, which holds the tray and the boxes and parts that the running program perceived last. The arm moves with `--cli`, the `maker-arm-cli` of the serve daemon's build. The viewer reads the daemon's status as a monitor, which cannot command the arm. For the arm's real shape, run the [mesh helper](https://conduit.direct/robot-shape/) of Conduit once on the same host. It can run all the time beside the loop. While a program reads a camera, the viewer sends the copies that the program leaves in memory (`real/view.py`). While no program reads it, the viewer opens the camera itself, and lets go of it within a second when a program asks for it. It runs only on idle CPU time. A script that opens a camera without `real/uvc.py` must hold the same lock: `flock /dev/shm/maker_arm_camera_<name>.lock python3 script.py`, where `<name>` is the last part of the device path. It starts its own Zenoh router on port 7448, and Conduit connects to that address with the same domain ID. A device on the interface `--net` can only read, but every device there can see the pictures.
+
+```bash
+source /opt/ros/jazzy/setup.bash
+ROS_DOMAIN_ID=123 PYTHONPATH=$PWD/source:$PYTHONPATH taskset -c 0-3,6-13 \
+    .venv/bin/python scripts/real_view.py --rig rig.json --net wlP1p1s0 \
+    --cli ~/opt/maker-arm-cli-pin/bin/maker-arm-cli   # Thor; VIEW_READY, at the end VIEW_OK
+```
+
 ```bash
 # The sheet: where the operator places the four desk boxes, and which class goes to which box.
 uv run python scripts/real_episode_sheet.py --seed 20265000 --episode 0 \
