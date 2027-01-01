@@ -239,15 +239,16 @@ def parse_args(argv=None):
 def open_sources(rig, namespace: str, closers: list, view):
     from maker_arm_lab.core.cameras import WRIST_FOV_DEG
     from maker_arm_lab.real.camera_model import Pinhole, Pose, quat_matrix, wrist_warp
-    from maker_arm_lab.real.ros import ConduitSubscriber
     from maker_arm_lab.real.sources import ConduitOverhead, UvcWrist
+    from maker_arm_lab.real.uvc import overhead_stream
 
     camera = (
         None if rig.overhead_k is None else Pinhole.from_ros_k(*rig.overhead_size, rig.overhead_k)
     )
     pose = Pose.from_pos_quat(rig.overhead_pos, rig.overhead_quat)
     overhead = ConduitOverhead(pose, camera, rig.desk_z, view)
-    subscriber = ConduitSubscriber(
+    subscriber = overhead_stream(
+        rig,
         namespace,
         on_jpeg=overhead.on_jpeg,
         on_info=overhead.on_info,

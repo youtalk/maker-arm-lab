@@ -98,8 +98,9 @@ def test_without_dist_there_are_no_maps_and_the_frame_is_untouched():
     assert src._maps is None
 
 
-def test_uvc_wrist_hands_dist_to_the_base_class(monkeypatch):
+def test_uvc_wrist_hands_dist_to_the_base_class_and_asks_for_mjpg(monkeypatch):
     cv2 = pytest.importorskip("cv2")
+    asked = {}
 
     class Cap:
         def __init__(self, *a):
@@ -108,13 +109,14 @@ def test_uvc_wrist_hands_dist_to_the_base_class(monkeypatch):
         def isOpened(self):
             return True
 
-        def set(self, *a):
-            pass
+        def set(self, key, value):
+            asked[key] = value
 
     monkeypatch.setattr(cv2, "VideoCapture", Cap)
     cam = Pinhole.from_ros_k(640, 480, K)
     assert UvcWrist("/dev/null", cam, None, DIST)._maps is not None
     assert UvcWrist("/dev/null", cam, None)._maps is None
+    assert asked[cv2.CAP_PROP_FOURCC] == cv2.VideoWriter.fourcc(*"MJPG")
 
 
 def _run(args):
@@ -422,3 +424,41 @@ def test_run_on_a_wrong_size_stream_returns_one_fail_line_and_writes_no_rig(tmp_
     token, code = script._run(args)
     assert token.startswith("WRIST_K_FAIL ") and "320x240" in token and "\n" not in token
     assert code != 0 and not out.exists()
+
+
+def test_the_overhead_camera_is_read_from_the_rigs_device_with_no_ros(tmp_path, monkeypatch):
+    cv2 = pytest.importorskip("cv2")
+    script = load_script(SCRIPT)
+    opened = []
+
+    class Cap:
+        def __init__(self, device, backend):
+            opened.append(device)
+
+        def isOpened(self):
+            return True
+
+        def set(self, *a):
+            pass
+
+        def read(self):
+            return True, np.zeros((240, 320, 3), np.uint8)
+
+        def release(self):
+            opened.append("released")
+
+    monkeypatch.setattr(cv2, "VideoCapture", Cap)
+    monkeypatch.setitem(sys.modules, "maker_arm_lab.real.ros", None)  # an import raises
+    rig, out = tmp_path / "rig.json", tmp_path / "out.json"
+    args = script.build_parser().parse_args(
+        ["--rig", str(rig), "--rig_out", str(out), "--timeout_s", "5", "--camera", "overhead",
+         "--size", "1920x1080"]
+    )  # fmt: skip
+    rig.write_text(RigConfig().to_json())
+    token, code = script._run(args)
+    assert code == 1 and "overhead_device" in token and not opened
+    rig.write_text(RigConfig(overhead_device="/dev/video9").to_json())
+    token, code = script._run(args)
+    assert code == 1 and "320x240" in token and "1920x1080" in token
+    assert opened == ["/dev/video9", "released"] and not out.exists()
+    assert (args.still_px, args.min_move_px) == (1.5, 60.0)

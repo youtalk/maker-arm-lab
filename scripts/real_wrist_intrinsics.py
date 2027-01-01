@@ -1,4 +1,4 @@
-"""Calibrate the wrist camera's intrinsics from its ROS topic (MS5 sensing plan task 11).
+"""Calibrate the lens of the wrist camera or of a USB overhead camera (MS5 sensing plan task 11).
 
     source ~/opt/env.sh  # ROS
     PYTHONPATH=$PWD/source:$PYTHONPATH .venv/bin/python scripts/real_wrist_intrinsics.py \
@@ -20,11 +20,17 @@ solves with ``cv2.calibrateCameraExtended``, drops the views whose own error is 
 It saves each view as ``view_NN.png`` and ``views.json`` (corners, error, ``dropped``) in
 ``--save_dir`` (default: ``--rig_out`` without its suffix plus ``_views``); that folder must
 not exist. ``--rig_out`` is the input rig with ``wrist_k`` (OpenCV's K, the ROS convention),
-``wrist_size`` and ``wrist_dist``; it must not exist, and the input rig is never written. The
-script opens no device. It prints progress lines to stderr and exactly one
+``wrist_size`` and ``wrist_dist``; it must not exist, and the input rig is never written.
+
+With ``--camera overhead`` the script opens the rig's ``overhead_device`` itself, needs no ROS and
+writes ``overhead_k``, ``overhead_size`` and ``overhead_dist`` instead. Give ``--size`` the size
+that the camera will run at. The limits ``--still_px`` and ``--min_move_px`` are for 640 pixels of
+width and grow with a larger size. Set the focus first and leave it: another focus is another K.
+
+The script prints progress lines to stderr and exactly one
 ``WRIST_K_OK {rms_px, fov_deg: [h, v], coverage, frames, dropped_views, std_px: {fx, fy, cx,
-cy}, save_dir}`` (``coverage`` is the share of the simulated wrist view that the camera covers
-through the lab's wrist warp; ``frames`` counts the views of the final solve) or
+cy}, save_dir}`` (``coverage``, for the wrist camera only, is the share of the simulated wrist view
+that the camera covers through the lab's wrist warp; ``frames`` counts the views of the final solve) or
 ``WRIST_K_FAIL {reason}`` line on every exit path and leaves through ``os._exit``.
 """
 
@@ -71,7 +77,8 @@ def _pair(text: str, sep: str) -> tuple[int, int]:
 def build_parser() -> argparse.ArgumentParser:
     p = TokenArgumentParser(description=__doc__)
     p.add_argument("--rig", required=True, help="rig JSON (real.rig.RigConfig)")
-    p.add_argument("--size", default="640x480", help="the wrist frame, WIDTHxHEIGHT")
+    p.add_argument("--camera", default="wrist", choices=("wrist", "overhead"))
+    p.add_argument("--size", default="640x480", help="the camera's frame, WIDTHxHEIGHT")
     p.add_argument("--board", default="9x6", help="inner corners, COLSxROWS")
     p.add_argument("--square", type=float, default=0.02001, help="square side, m")
     p.add_argument("--frames", type=int, default=25, help="kept frames (>= 5)")
@@ -278,17 +285,35 @@ def _run(args) -> tuple[str, int]:
     if save_dir.exists() or not save_dir.parent.is_dir():
         detail = f"{save_dir} exists" if save_dir.exists() else f"{save_dir.parent} is not a folder"
         return "WRIST_K_FAIL " + json.dumps({"reason": "save_dir", "detail": detail}), 1
+    rig = RigConfig.from_json(Path(args.rig).expanduser())
+    if args.camera == "overhead" and rig.overhead_device is None:
+        detail = "--camera overhead needs overhead_device in the rig"
+        return "WRIST_K_FAIL " + json.dumps({"reason": "rig", "detail": detail}), 1
     import cv2
 
-    from maker_arm_lab.real import ros
-
-    rig = RigConfig.from_json(Path(args.rig).expanduser())
     # The source reads only the size of this placeholder camera.
     src = WristFrames(
         Pinhole.from_ros_k(w, h, (1, 0, w / 2 - 0.5, 0, 1, h / 2 - 0.5, 0, 0, 1)), None
     )
-    sub = ros.ConduitSubscriber(on_wrist=src.on_jpeg).start()
-    kept, reason = wait_for_views(src, sub, cv2, board, args, ros.WRIST_TOPIC)
+    if args.camera == "overhead":
+        from maker_arm_lab.real.uvc import UvcReader
+
+        topic = rig.overhead_device
+        sub = UvcReader(
+            topic,
+            (w, h),
+            lambda bgr, at: src.on_frame(np.ascontiguousarray(bgr[..., ::-1]), at),
+            fourcc="MJPG",
+            name="overhead",
+        ).start()
+    else:
+        from maker_arm_lab.real import ros
+
+        topic = ros.WRIST_TOPIC
+        sub = ros.ConduitSubscriber(on_wrist=src.on_jpeg).start()
+    scale = max(1.0, w / 640)
+    args.still_px, args.min_move_px = args.still_px * scale, args.min_move_px * scale
+    kept, reason = wait_for_views(src, sub, cv2, board, args, topic)
     rgbs, corners = [v[0] for v in kept], [v[1] for v in kept]
     if reason:
         if kept:
@@ -302,12 +327,13 @@ def _run(args) -> tuple[str, int]:
         detail = f"{err}; K {json.dumps(k)}, dist {json.dumps(dist)}, rms_px {rms}"
         return "WRIST_K_FAIL " + json.dumps({"reason": "save_dir", "detail": detail}), 1
     cam = Pinhole.from_ros_k(w, h, k)
-    rig = dataclasses.replace(rig, wrist_k=k, wrist_size=(w, h), wrist_dist=dist)
-    warp = wrist_warp(cam, quat_matrix(rig.wrist_rot).T)
-    result = {
-        "rms_px": rms,
-        "fov_deg": list(cam.fov_deg()),
-        "coverage": warp.coverage,
+    result = {"rms_px": rms, "fov_deg": list(cam.fov_deg())}
+    if args.camera == "overhead":
+        rig = dataclasses.replace(rig, overhead_k=k, overhead_size=(w, h), overhead_dist=dist)
+    else:
+        rig = dataclasses.replace(rig, wrist_k=k, wrist_size=(w, h), wrist_dist=dist)
+        result["coverage"] = wrist_warp(cam, quat_matrix(rig.wrist_rot).T).coverage
+    result |= {
         "frames": len(kept) - len(calib.dropped),
         "dropped_views": list(calib.dropped),
         "std_px": calib.std_px,

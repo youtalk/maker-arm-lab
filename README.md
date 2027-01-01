@@ -437,7 +437,18 @@ uv sync --group dev --group real     # adds PyYAML (rclpy) and opencv-python-hea
 source /opt/ros/jazzy/setup.zsh      # zsh only; setup.bash silently drops PYTHONPATH there
 ```
 
-The loop reads the overhead view and its depth from Conduit (MS5 design section 4.2, the Conduit design `2026-09-26-ar-aligned-depth` section 5): namespace `/conduit`, frame `camera_back_optical_frame`, and four topics, `camera/wide/image_raw/compressed` (JPEG), `camera/wide/camera_info`, `camera/wide/depth/image_raw` (16UC1 mm, 0 invalid) and `camera/wide/depth/camera_info`. `real/ros.py` is the only module that subscribes to them.
+The overhead camera is a USB camera or a phone. With the rig key `overhead_device` the loop reads that V4L2 device itself (`real/uvc.py`), undistorts each frame with `overhead_dist` and has no depth. Two cameras of the kit have the same name and serial number, so name them by their USB port (`/dev/v4l/by-path/...`), in `wrist_device` too. Calibrate the lens first, then the pose:
+
+```bash
+# The iPad shows checker.png and is held in front of the camera. Writes overhead_k, _size and _dist.
+uv run python scripts/real_wrist_intrinsics.py --camera overhead --size 1920x1080 \
+    --rig rig.json --rig_out rig_lens.json                           # WRIST_K_OK
+# The iPad shows board.png and lies flat under the mounted camera. Writes overhead_pos and _quat.
+uv run python scripts/real_calibrate_overhead.py --rig rig_lens.json \
+    --rig_out rig_cal.json --report cal_report.json                  # CALIB_OK
+```
+
+Without `overhead_device` the loop reads the overhead view and its depth from Conduit (MS5 design section 4.2, the Conduit design `2026-09-26-ar-aligned-depth` section 5): namespace `/conduit`, frame `camera_back_optical_frame`, and four topics, `camera/wide/image_raw/compressed` (JPEG), `camera/wide/camera_info`, `camera/wide/depth/image_raw` (16UC1 mm, 0 invalid) and `camera/wide/depth/camera_info`. `real/ros.py` is the only module that subscribes to them.
 
 ```bash
 # The sheet: where the operator places the four desk boxes, and which class goes to which box.
@@ -476,7 +487,7 @@ uv run python scripts/conduit_latency.py photon --on_cmd '<light on>' --off_cmd 
     --roi 900,600,1020,720 --cycles 30 --out ~/data/maker-arm-ms5/p7/photon.json   # LATENCY_OK
 ```
 
-The rig's geometry and session settings are one JSON file, `real.rig.RigConfig` (`--rig`; the default is the nominal config). Five fields are placeholders a named step still measures: `overhead_pos`, `overhead_quat`, `wrist_rot` (the hand-eye rotation) and `wrist_device` wait on A2, and `tracking_params` waits on A1. `wrist_pos` is the wrist camera's position in `link_007`, of the same hand-eye fit, and `wrist_latency_s` the time from a wrist frame's exposure to its arrival. `overhead_k` and `overhead_size` may stay unset, because Conduit's camera info supplies them. `wrist_k` and `wrist_size` are not calibrated yet: unset, the wrist source expects the simulated 224x224 view, so a real UVC camera needs both set, or every frame of another size is dropped and the frame-age watchdog holds the arm. `PICK_FLOOR_MARGIN_M` in `real/env.py` and the gripper motor's linear angle-to-opening map in `real/arm.py` are placeholders the same way, on A0 and A1 respectively.
+The rig's geometry and session settings are one JSON file, `real.rig.RigConfig` (`--rig`; the default is the nominal config). Five fields are placeholders a named step still measures: `overhead_pos`, `overhead_quat`, `wrist_rot` (the hand-eye rotation) and `wrist_device` wait on A2, and `tracking_params` waits on A1. `wrist_pos` is the wrist camera's position in `link_007`, of the same hand-eye fit, and `wrist_latency_s` the time from a wrist frame's exposure to its arrival. `overhead_k` and `overhead_size` may stay unset for a phone, because Conduit's camera info supplies them. `wrist_k` and `wrist_size` are not calibrated yet: unset, the wrist source expects the simulated 224x224 view, so a real UVC camera needs both set, or every frame of another size is dropped and the frame-age watchdog holds the arm. `PICK_FLOOR_MARGIN_M` in `real/env.py` and the gripper motor's linear angle-to-opening map in `real/arm.py` are placeholders the same way, on A0 and A1 respectively.
 
 `real_eval_heap.py` never opens the CAN bus. It streams targets to the serve daemon (`real.arm.DaemonArm` over `maker_arm_rs.DaemonClient`), which must hold the arm already. The daemon has the joint signs, zeros, limits and caps of the arm in its profile, so the client and the policy speak URDF joint coordinates. The rig's `caps`, `calibration`, `gripper_map`, `rt` and `tracking_params` play no part there. Only one client at a time commands the daemon, so do not run the ROS 2 driver beside it. Before it sends a target the client refuses:
 
