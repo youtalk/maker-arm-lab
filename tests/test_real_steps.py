@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import pty
 import signal
 import subprocess
 import sys
@@ -230,6 +231,43 @@ def test_a_ctrl_c_reaches_the_client_and_the_arm_holds(arm, put, waits, tmp_path
     out, _ = step.communicate(timeout=20)
     assert 'EVAL_FAIL {"reason": "interrupted"}' in out and "THE ARM HOLDS" in out
     assert step.returncode == 3 and not client.exists()
+
+
+def _on_a_terminal(tmp_path, step):
+    """``arm.sh STEP`` on a terminal of its own: the process and the terminal's other end."""
+    ours, theirs = pty.openpty()
+    run = subprocess.Popen(
+        ["setsid", "--ctty", "bash", str(STEPS / "arm.sh"), step],
+        stdin=theirs,
+        stdout=theirs,
+        stderr=theirs,
+        env={**os.environ, "ARM_DATA": str(tmp_path), "ARM_IF": "sim"},
+    )
+    os.close(theirs)
+    return run, ours
+
+
+def test_a_closed_terminal_does_not_stop_the_way_home(arm, put, tmp_path):
+    put(f"START={WAKES}")
+    arm("serve", typed="yes\n")
+    run, terminal = _on_a_terminal(tmp_path, "home")
+    time.sleep(1.5)
+    os.close(terminal)
+    assert run.wait(timeout=40) == 0
+    assert "GOOD release" in (tmp_path / "runs" / "sim.home.log").read_text()
+    assert arm("status") == " no daemon\n"
+
+
+def test_a_ctrl_c_on_the_way_home_holds_the_arm_and_says_so(arm, put, tmp_path):
+    put(f"START={WAKES}")
+    arm("serve", typed="yes\n")
+    run, terminal = _on_a_terminal(tmp_path, "home")
+    time.sleep(1.5)
+    os.write(terminal, b"\x03")
+    assert run.wait(timeout=20) == 3
+    assert b"THE ARM HOLDS" in os.read(terminal, 1 << 16)
+    os.close(terminal)
+    assert "GOOD release" in arm("home")
 
 
 def test_a_step_out_of_its_order_moves_nothing(arm, waits):
