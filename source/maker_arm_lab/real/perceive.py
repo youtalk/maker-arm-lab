@@ -38,6 +38,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import sys
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -357,6 +358,17 @@ class RealMarker:
         return math.nan
 
 
+@dataclass(frozen=True)
+class LateLook:
+    """A wrist look on its way (``RealWrist.ask``)."""
+
+    call: Future
+    result: Callable[[], tuple | None]
+
+    def done(self) -> bool:
+        return self.call.done()
+
+
 class RealWrist:
     """``perception.WristCamera``'s surface: the target near the prior in the wrist frame.
 
@@ -372,13 +384,26 @@ class RealWrist:
     def look(self, xy, yaw: float, hidden: bool):
         """``xy`` is the prior's, and the backend has its z and the target's size
         (``RealPerception.wrist_look``, which the loop calls right before)."""
+        return self._read(self.backend.request("wrist", *self._picture(xy)))
+
+    def ask(self, xy, yaw: float, hidden: bool) -> LateLook:
+        """``look``, answered while the arm goes on. The picture and its camera's place are this
+        step's. In run 8 of the first arm (2026-12-31) a look of 0.1 to 0.16 s stopped the hand 32 mm
+        over the shelf."""
+        call = self.backend.submit("wrist", *self._picture(xy))
+        return LateLook(call, lambda: self._read(self.backend.answer(call)))
+
+    def _picture(self, xy) -> tuple[dict, dict]:
         env, (z, size) = self.backend.env, self.backend.wrist_target
         header = {
             "camera": env.wrist_camera_header(),
             "prior": [float(xy[0]), float(xy[1]), z],
             "size": list(size),
         }
-        reply, _ = self.backend.request("wrist", header, {"wrist_rgb": env.wrist_frame()})
+        return header, {"wrist_rgb": env.wrist_frame()}
+
+    def _read(self, answer):
+        env, (reply, _) = self.backend.env, answer
         look = reply.get("look")
         if look is None:
             return None
@@ -478,8 +503,8 @@ class RealPerception:
             return
         self._settle()
         look = self.overhead(env, rig, i)
-        self._call = self._pool.submit(self.client.call, "parts", look.header, look.arrays)
-        self._ahead = replace(look, arm=env.overhead_arm(), reply=self._call)
+        call = self.submit("parts", look.header, look.arrays)
+        self._ahead = replace(look, arm=env.overhead_arm(), reply=call)
 
     def drop_look(self) -> None:
         """Forget the look taken ahead: the carry lost its part, which now lies somewhere else."""
@@ -534,6 +559,12 @@ class RealPerception:
             return reply.result()
         except WorkerError as err:
             self.env.trip("perception", str(err))
+
+    def submit(self, kind: str, header: dict, arrays: dict) -> Future:
+        """``request`` on a thread of its own. The arrays are read there, so nothing may change them."""
+        self._settle()
+        self._call = self._pool.submit(self.client.call, kind, header, arrays)
+        return self._call
 
     def _settle(self) -> None:
         """Wait for a call that is still out: the worker answers one at a time."""

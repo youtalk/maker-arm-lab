@@ -378,11 +378,13 @@ LOOP_SWITCHES = (
     "pi05_prompt",
     "release_handoff",
     "snap_measured",
+    "glide",
 )
 """The heap loop's protocol switches (core.loop.rollout); the client records them in the
 payload's inference block under "loop", and the cache matches on them. ``carry_guard`` (MS7g),
-``pi05_prompt`` and ``release_handoff`` (MS7i) and ``snap_measured`` are recorded only when on, so
-a payload without one ran with it off. The last two reach the client through --client_flags."""
+``pi05_prompt`` and ``release_handoff`` (MS7i), ``snap_measured`` and ``glide`` are recorded only when
+on, so a payload without one ran with it off. The last three reach the client through
+--client_flags."""
 LOOP_SETTINGS = ("rake_cap", "retry_noise_at")
 """The heap loop's integer settings, recorded and matched like the switches; 0 is off.
 ``retry_noise_at`` (MS7h) reaches the client through --client_flags, as --replan_on_switch does,

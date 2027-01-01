@@ -5,6 +5,7 @@ import io
 import math
 import time
 import types
+from collections import Counter
 
 import numpy as np
 import pytest
@@ -283,6 +284,61 @@ def test_the_wrist_look_is_found_near_the_frozen_marker(rig_parts):
 def test_a_wrist_miss_is_none(rig_parts):
     _, _, backend = rig_parts(wrist=None)
     assert backend.wrist(1, 0, {}).look((0.2, 0.03), math.nan, False) is None
+
+
+def test_a_late_wrist_look_answers_while_the_arm_goes_on(rig_parts):
+    worker, env, backend = rig_parts(wrist=[0.203, 0.031, 0.4], delay_s=0.15)
+    late = backend.wrist(1, 0, {}).ask((0.2, 0.03), math.nan, False)
+    assert not late.done() and not env.ticks.close(0.1).perception
+    for _ in range(100):
+        if late.done():
+            break
+        time.sleep(0.01)
+    assert late.result() == pytest.approx((0.203, 0.031, 0.4))
+    # The next call waits for one that is still out, and its own answer stays its own.
+    late = backend.wrist(1, 0, {}).ask((0.2, 0.03), math.nan, False)
+    backend.request("parts", {}, {})
+    assert late.result() == pytest.approx((0.203, 0.031, 0.4))
+    worker.wrist = [0.2, 0.03]
+    late = backend.wrist(1, 0, {}).ask((0.2, 0.03), math.nan, False)
+    with pytest.raises(EvalFailure):
+        late.result()
+
+
+class _LateWrist:
+    """A wrist camera whose answer comes when the test says so."""
+
+    def __init__(self, look):
+        self.found, self.there, self.asked = look, False, 0
+
+    def ask(self, xy, yaw, hidden):
+        self.asked += 1
+        return types.SimpleNamespace(done=lambda: self.there, result=lambda: self.found)
+
+    def look(self, xy, yaw, hidden):
+        return self.found
+
+
+@pytest.mark.parametrize("found", [(0.203, 0.031, 0.4), None])
+def test_the_loop_takes_a_late_look_when_it_is_there(rig_parts, found):
+    _, env, backend = rig_parts(detections=[det(0.2, 0.03)])
+    backend.perceiver(1, 0, {}).perceive(backend.overhead(env, _Rig(), 0))
+    env.marker_points[0] = torch.tensor([0.2, 0.03, 0.0048])
+    env.perception_backend = backend
+    wrist = _LateWrist(found)
+    cycle = loop.Cycle(ordinal=1, target=0, start_step=0, stowed_before=set())
+    st = types.SimpleNamespace(cycle=cycle, wrist=wrist, counts=Counter())
+    row, pick = [0.2, 0.03, 0.0048, 1.0, 0.0, 0.0318, 0.0048], (0.2, 0.03, 0.03)
+    for _ in range(3):
+        loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
+        assert wrist.asked == 1 and cycle.asked is not None and cycle.serving_row is None
+    wrist.there = True
+    loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
+    assert cycle.asked is None and st.counts["wrist_looks"] == 1
+    assert (cycle.serving_row is None) == (found is None)
+    assert st.counts["wrist_misses"] == (found is None)
+    loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
+    assert wrist.asked == 1  # one look a stay
 
 
 @pytest.mark.parametrize("bad_look", [[0.2, math.nan, 0.4], [0.2, 0.03]])
