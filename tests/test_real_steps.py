@@ -104,6 +104,9 @@ pictures("go")
 print("CLIENT_SEES", bricks, Path(f"/proc/{caller}").exists(), flush=True)
 wait_for(Path(f"{call}.arm"))
 print("MOVES", flush=True)
+if os.environ.get("HOT"):
+    print('EVAL_FAIL {"reason": "watchdog_hot"}', flush=True)
+    sys.exit(1)
 time.sleep(0 if bricks == "1" else 60)
 print("EVAL_OK {}", flush=True)
 """
@@ -193,6 +196,21 @@ def test_a_dark_camera_is_refused_before_the_torque_and_again_before_the_walk(ar
     assert "GOOD release" in out and arm("status") == " no daemon\n"
 
 
+def test_a_hot_motor_ends_the_episode_and_the_arm_folds_itself(arm, put):
+    put(f"REST={WAKES}")
+    arm("serve", typed="yes\n", HOT="1")
+    out = arm("go", "2")
+    assert "A motor is at its limit" in out and "GOOD back" in out and "GOOD release" in out
+
+
+def test_the_steps_start_the_arm_up_to_the_client_s_limit():
+    from maker_arm_lab.real.arm import START_TEMP_C, STOP_TEMP_C
+
+    text = (STEPS / "arm.sh").read_text()
+    limit = {k: int(text.split(f"{k}_MAX_C=")[1].split()[0]) for k in ("SERVE", "START", "HOME")}
+    assert limit["SERVE"] < limit["START"] == START_TEMP_C < STOP_TEMP_C < limit["HOME"]
+
+
 def test_a_ctrl_c_reaches_the_client_and_the_arm_holds(arm, put, waits, tmp_path):
     """The signal goes to the step's process group, as from a terminal."""
     put(f"START={WAKES}")
@@ -216,7 +234,8 @@ def test_a_ctrl_c_reaches_the_client_and_the_arm_holds(arm, put, waits, tmp_path
 
 def test_a_step_out_of_its_order_moves_nothing(arm, waits):
     assert arm("walk") == "NO: no daemon runs, serve comes first\n"
-    assert "41 C" in arm("serve", typed="yes\n", SIM_TEMP_C="41")
+    out = arm("serve", typed="yes\n", SIM_TEMP_C="48")
+    assert "48 C, and 45 C is the limit: wait about 5 minutes" in out and "torque" not in out
     assert arm("serve", typed="no\n").endswith("NO: nothing started\n")
     with pytest.raises(FileNotFoundError):
         waits()  # the client does not keep the cameras

@@ -44,10 +44,11 @@ JAW_KNEE = 0.9
 """``arm_jaw``'s share of the arm's own jaw travel that keeps its metres. On an arm that opens to
 40 mm a jaw this is a gap of 72 mm, over the 69 mm to which the teacher opens for the widest part
 (``grasp.landing_half_gap`` at ``parts.MAX_GRASP_WIDTH``)."""
-START_TEMP_C = 45.0
-STOP_TEMP_C = 60.0
-"""C, the hottest motor: a ``DaemonArm`` does not start at the first or over it, and reads as
-"hot" from the second on. ``maker-arm-cli run``'s limits (``docs/ms5-foundations.md``, 7.2)."""
+START_TEMP_C = 50.0
+STOP_TEMP_C = 55.0
+"""C, the hottest winding: a ``DaemonArm`` does not start at the first or over it, and reads as
+"hot" from the second on. The printed housing softens at 57 C. Between `serve` and its peak an
+episode of 84 to 113 s under torque warmed the hottest motor by 5 to 7 C (2027-01-01)."""
 
 
 @dataclass(frozen=True)

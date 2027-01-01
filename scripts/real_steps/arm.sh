@@ -6,7 +6,7 @@
 #   client   one episode, after a look at the boxes and the bricks
 #   up       any pose -> start pose                back   start pose -> rest, jaws shut
 #   release  torque off over 2 s, at the rest      stop   ends the released daemon
-#   go [N]   walk, jaws, client, and home after a normal end or a refusal.
+#   go [N]   walk, jaws, client, and home after a normal end, a refusal or a hot motor.
 #            After Ctrl-C, halt or a watchdog the arm HOLDS
 #   home     any pose -> start pose -> rest, also with warm motors (up to 58 C), then release, stop
 #   look [N] the boxes and N bricks (no N: one or more) in one picture, moves nothing
@@ -41,8 +41,10 @@ WRAP=("$HERE/film.py")  # programs that run the client and add to it
 [ -f "$ARM_DATA/arm.env" ] && . "$ARM_DATA/arm.env"
 # ----
 
-SERVE_MAX_C=38  # the walk warms the shoulder, and the client starts only under 45 C
-HOME_MAX_C=58   # the way home is less load than holding: the client's 45 C must not lock it
+# C at the hottest winding. The client ends an episode at 55 C, 2 C before the printed housing softens
+SERVE_MAX_C=45
+START_MAX_C=50  # for the walk and the jaws, as real.arm.START_TEMP_C for the client
+HOME_MAX_C=58   # the way home is less load than holding: the limits above must not lock it
 LOG=$ARM_DATA/runs
 SOCKET=$LOG/$ARM_IF.sock
 HALT=$LOG/$ARM_IF.halt
@@ -112,8 +114,9 @@ hottest() {
       awk '$3 ~ /^RS0/ && $7 + 0 > m {m = $7 + 0} END {print m + 0}'
   fi
 }
-# The cooling measured on the first arm in a room of 26 C: a time constant of 16 minutes.
-minutes_to_cool() { awk "BEGIN {printf \"%d\", 1 + 16 * log(($1 - 32) / ($SERVE_MAX_C - 32))}"; }
+# The cooling of the first arm's motor 3 with power and no torque, 16 readings of 2027-01-01: to 33 C
+# with a time constant of 18 minutes, good to 1.4 C.
+minutes_to_cool() { awk "BEGIN {printf \"%d\", 1 + 18 * log(($1 - 33) / ($SERVE_MAX_C - 33))}"; }
 
 lab_python() {
   env -u LD_LIBRARY_PATH PYTHONDONTWRITEBYTECODE=1 \
@@ -216,7 +219,7 @@ case $STEP in
   walk)
     holds
     [ "$AT" = rest ] || no "the arm is not at its rest (it is: $AT)"
-    move walk start --home "$REST" --park "$START" --jaw="$SHUT"
+    move walk start --home "$REST" --park "$START" --jaw="$SHUT" --start-temp "$START_MAX_C"
     ;;
 
   jaws)
@@ -224,7 +227,7 @@ case $STEP in
     [ "$AT" = start ] || no "the arm is not at the start pose (it is: $AT)"
     # a cli before maker-arm-rs #65 opens them in one jump, which drove them into their stop with 7.5 N m
     "$CLI" run --help | grep -q -- "--jaw.*smoothly" || no "$CLI is older than the lab's pin"
-    move jaws start --jaw="$OPEN"
+    move jaws start --jaw="$OPEN" --start-temp "$START_MAX_C"
     ;;
 
   up)
@@ -250,7 +253,7 @@ case $STEP in
       halted && stay
     }
     echo "GOOD home: the arm is at its rest"
-    # with torque on, motor 3 warms by 3 C a minute here
+    # with torque on, motor 3 warms by 5 C a minute here
     step release || exit 1
     now
     [ "$AT" = none ] || step stop  # the simulated arm's daemon ends with its torque
@@ -294,6 +297,12 @@ case $STEP in
         sleep 3
         halted && stay
         step home
+        ;;
+      *'"watchdog_hot"'*)
+        halted && stay
+        echo ">>> A motor is at its limit. The arm goes home."
+        step home
+        exit 1
         ;;
       *'"watchdog'* | *'"interrupted"'* | "") stay ;;
       *)
