@@ -37,6 +37,7 @@ POLICY_PORT=${POLICY_PORT:-5555}
 POLICY=${POLICY:-pi05_right}
 CLIENT_FLAGS=(--heap_k 6 --dilation 0.5 --run_seed 20265100 --without lift,marker)
 WRAP=("$HERE/film.py")  # programs that run the client and add to it
+CORES=  # the client's, as taskset takes them, empty for all. `serve --rt` runs its loop on core 5
 # shellcheck source=/dev/null
 [ -f "$ARM_DATA/arm.env" ] && . "$ARM_DATA/arm.env"
 # ----
@@ -130,7 +131,7 @@ stand_by() {
   rm -f "${CALL:?}" "$CALL.arm"
   L=$LOG/$ARM_IF.$(stamp)
   # setsid: a Ctrl-C reaches the client through this script alone, and so does a lost ssh session
-  FILM=$L.film setsid env -u LD_LIBRARY_PATH PYTHONDONTWRITEBYTECODE=1 \
+  FILM=$L.film setsid ${CORES:+taskset -c "$CORES"} env -u LD_LIBRARY_PATH PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH="$LAB/source:$LAB/lerobot_stack" "$PYTHON" \
     "${WRAP[@]}" "$LAB/scripts/real_eval_heap.py" --policy "$POLICY" --rig "$RIG_RUN" \
     --socket "$SOCKET" --model "$DYNAMICS" --sheet "$SHEET" \
