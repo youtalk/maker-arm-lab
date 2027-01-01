@@ -401,14 +401,15 @@ def test_build_world_checks_and_warms_the_server_before_it_connects_the_arm():
     ]
 
 
-def test_the_client_takes_its_cameras_at_the_call_and_the_arm_after_it(
+def test_the_client_has_its_pictures_before_it_waits_and_takes_the_arm_at_the_call(
     tmp_path, capsys, monkeypatch
 ):
     tree = ast.parse(SCRIPT.read_text())
     build = next(n for n in tree.body if getattr(n, "name", None) == "build_world")
     body = [ast.unparse(statement) for statement in build.body]
-    words = ("server.warm_up()", "stand_by(", "open_sources(", "first_pictures(", ".arm')")
+    words = ("server.warm_up()", "open_sources(", "new_pictures(", "stand_by(", ".arm')")
     order = [next(i for i, text in enumerate(body) if word in text) for word in words]
+    assert "new_pictures(" in body[order[-1]].split(".arm')")[1]  # and again at the call
     assert order == sorted(order)
     assert order[-1] < next(i for i, text in enumerate(body) if "connect_arm(" in text)
     assert real_eval_heap.parse_args(ARGS).wait_for == ""  # as every run so far
@@ -441,10 +442,16 @@ def test_a_camera_without_a_picture_is_refused_before_the_arm_is_taken():
     def camera(frame):
         return SimpleNamespace(frames=SimpleNamespace(get=lambda: frame), error="no frame")
 
-    real_eval_heap.first_pictures(0.0, overhead=camera(1), wrist=camera(1))
-    with pytest.raises(EvalFailure) as err:
-        real_eval_heap.first_pictures(0.0, overhead=camera(1), wrist=camera(None))
-    assert err.value.reason == "camera" and "THE WRIST CAMERA" in err.value.detail
+    live = SimpleNamespace(
+        frames=SimpleNamespace(get=lambda: SimpleNamespace(arrival_mono_ns=time.monotonic_ns())),
+        error=None,
+    )
+    hung = SimpleNamespace(arrival_mono_ns=time.monotonic_ns())
+    real_eval_heap.new_pictures(1.0, overhead=live, wrist=live)
+    for frame in (None, hung):  # it opened and sent nothing, or stopped since its last picture
+        with pytest.raises(EvalFailure) as err:
+            real_eval_heap.new_pictures(0.0, overhead=live, wrist=camera(frame))
+        assert err.value.reason == "camera" and "THE WRIST CAMERA" in err.value.detail
 
 
 def test_the_client_looks_at_the_shelf_before_it_moves(capsys):

@@ -78,9 +78,41 @@ def test_look_says_when_the_camera_has_moved():
     assert shelf.verdict(["no brick"], [], []) == "NO look: no brick | boxes [] bricks [] mm"
 
 
+CLIENT = """import os, signal, sys, time
+from pathlib import Path
+
+def cut(*_):
+    print('EVAL_FAIL {"reason": "interrupted"}', flush=True)
+    sys.exit(1)
+
+def wait_for(file):
+    while not file.exists():
+        time.sleep(0.02)
+
+def pictures(when):
+    if os.environ.get("DARK") == when:
+        print('EVAL_FAIL {"reason": "camera", "detail": "THE WRIST CAMERA"}', flush=True)
+        sys.exit(1)
+
+signal.signal(signal.SIGINT, cut)
+call = Path(sys.argv[sys.argv.index("--wait_for") + 1])
+pictures("serve")
+print("CLIENT_WAITS", flush=True)
+wait_for(call)
+caller, bricks = call.read_text().split()
+pictures("go")
+print("CLIENT_SEES", bricks, Path(f"/proc/{caller}").exists(), flush=True)
+wait_for(Path(f"{call}.arm"))
+print("MOVES", flush=True)
+time.sleep(0 if bricks == "1" else 60)
+print("EVAL_OK {}", flush=True)
+"""
+"""A client that only says how far it was called."""
+
+
 @pytest.fixture
 def arm(tmp_path):
-    """``arm.sh STEP`` on the simulated arm. Its daemon is gone at the end."""
+    """``arm.sh STEP`` on the simulated arm, with the client above. Its daemon is gone at the end."""
     subprocess.run(
         [cli(), "export", "--sim", "--urdf", str(URDF), "--out_dir", str(tmp_path)], check=True
     )
@@ -88,8 +120,10 @@ def arm(tmp_path):
     profile["joints"][3]["q_lo"] = -1.6  # the start pose needs it
     (tmp_path / "profile.json").write_text(json.dumps(profile))
     (tmp_path / "rig.json").write_text("{}")
+    (tmp_path / "client.py").write_text(CLIENT)
     (tmp_path / "arm.env").write_text(
         f"CLI={cli()}\nDYNAMICS=$ARM_DATA/dynamics_urdf.json\nSERVE_FLAGS=()\n"
+        f"PYTHON={sys.executable}\nWRAP=($ARM_DATA/client.py)\n"
     )
     env = {**os.environ, "ARM_DATA": str(tmp_path), "ARM_IF": "sim"}
 
@@ -109,68 +143,59 @@ def arm(tmp_path):
     step("stop")
 
 
-CLIENT = """import signal, sys, time
-from pathlib import Path
-
-def cut(*_):
-    print('EVAL_FAIL {"reason": "interrupted"}', flush=True)
-    sys.exit(1)
-
-def wait_for(file):
-    while not file.exists():
-        time.sleep(0.02)
-
-signal.signal(signal.SIGINT, cut)
-call = Path(sys.argv[sys.argv.index("--wait_for") + 1])
-print("CLIENT_WAITS", flush=True)
-wait_for(call)
-caller, bricks = call.read_text().split()
-print("CAMERAS", bricks, Path(f"/proc/{caller}").exists(), flush=True)
-wait_for(Path(f"{call}.arm"))
-print("MOVES", flush=True)
-time.sleep(0 if bricks == "1" else 60)
-print("EVAL_OK {}", flush=True)
-"""
-
-
 @pytest.fixture
-def stand_in(arm, tmp_path):
-    """A client that only says how far it was called, for an arm.env with one line more.
-    ``waits`` gives its process and its log, from the steps' own file."""
-    fake = tmp_path / "client.py"
-    fake.write_text(CLIENT)
+def waits(tmp_path):
+    """The process of the client that waits and its log, from the steps' own file."""
 
-    def use(line):
-        with open(tmp_path / "arm.env", "a") as f:
-            f.write(f"PYTHON={sys.executable}\nWRAP=({fake})\n{line}\n")
-
-    def waits():
+    def read():
         pid, stem = (tmp_path / "runs" / "sim.waits").read_text().split()
         return Path(f"/proc/{pid}"), Path(f"{stem}.client.log")
 
-    return use, waits
+    return read
 
 
-def test_the_client_loads_at_serve_and_takes_the_cameras_when_go_starts_to_walk(
-    arm, stand_in, tmp_path
+@pytest.fixture
+def put(tmp_path):
+    """One line more in arm.env."""
+
+    def add(line):
+        with open(tmp_path / "arm.env", "a") as f:
+            f.write(f"{line}\n")
+
+    return add
+
+
+def test_the_client_loads_before_the_torque_and_the_torque_ends_at_the_rest(
+    arm, put, waits, tmp_path
 ):
-    use, waits = stand_in
-    use(f"REST={WAKES}")
+    put(f"REST={WAKES}")
     assert arm("serve", typed="yes\n").splitlines()[-1].startswith("GOOD serve")
     client, log = waits()
     assert client.exists()
     out = arm("go", "1")
-    assert log.read_text() == "CLIENT_WAITS\nCAMERAS 1 True\nMOVES\nEVAL_OK {}\n"
-    words = ["GOOD walk", "GOOD jaws", "MOVES", "EVAL_OK", "GOOD back", "GOOD home"]
+    assert log.read_text() == "CLIENT_WAITS\nCLIENT_SEES 1 True\nMOVES\nEVAL_OK {}\n"
+    words = ["walk", "jaws", "MOVES", "EVAL_OK", "back", "home", "release"]
+    words = [word if word.isupper() else f"GOOD {word}" for word in words]
     at = [out.find(word) for word in words]
     assert -1 not in at and at == sorted(at)
     assert not client.exists() and not (tmp_path / "runs" / "sim.waits").exists()
+    assert arm("status") == " no daemon\n"
 
 
-def test_a_ctrl_c_reaches_the_client_and_the_arm_holds(arm, stand_in, tmp_path):
+def test_a_dark_camera_is_refused_before_the_torque_and_again_before_the_walk(arm, put, tmp_path):
+    put(f"REST={WAKES}")
+    out = arm("serve", typed="yes\n", DARK="serve")
+    assert "THE WRIST CAMERA" in out and out.endswith("NO: nothing started, the torque is off\n")
+    assert not (tmp_path / "runs" / "sim.waits").exists() and arm("status") == " no daemon\n"
+    assert "GOOD serve" in arm("serve", typed="yes\n", DARK="go")
+    out = arm("go", "1")
+    assert "THE WRIST CAMERA" in out and "GOOD walk" not in out
+    assert "GOOD release" in out and arm("status") == " no daemon\n"
+
+
+def test_a_ctrl_c_reaches_the_client_and_the_arm_holds(arm, put, waits, tmp_path):
     """The signal goes to the step's process group, as from a terminal."""
-    use, waits = stand_in
-    use(f"START={WAKES}")
+    put(f"START={WAKES}")
     arm("serve", typed="yes\n")
     client, log = waits()
     step = subprocess.Popen(
@@ -189,10 +214,12 @@ def test_a_ctrl_c_reaches_the_client_and_the_arm_holds(arm, stand_in, tmp_path):
     assert step.returncode == 3 and not client.exists()
 
 
-def test_a_step_out_of_its_order_moves_nothing(arm):
+def test_a_step_out_of_its_order_moves_nothing(arm, waits):
     assert arm("walk") == "NO: no daemon runs, serve comes first\n"
     assert "41 C" in arm("serve", typed="yes\n", SIM_TEMP_C="41")
     assert arm("serve", typed="no\n").endswith("NO: nothing started\n")
+    with pytest.raises(FileNotFoundError):
+        waits()  # the client does not keep the cameras
     assert arm("serve", typed="yes\n").splitlines()[-1].endswith("refused: 0")
     assert "a daemon runs already" in arm("serve", typed="yes\n")
     # the simulated arm wakes up neither at its rest nor at the start pose

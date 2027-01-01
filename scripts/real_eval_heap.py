@@ -312,9 +312,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--wait_for",
         default="",
         metavar="FILE",
-        help="load everything that needs neither the arm nor a camera and print CLIENT_WAITS. Once "
-        "FILE exists, with the caller's PID and the number of bricks (0: one or more), open the "
-        "cameras. Once FILE.arm exists take the arm, and refuse a shelf that is not ready",
+        help="load everything that does not need the arm, see that both cameras give pictures and "
+        "print CLIENT_WAITS. Once FILE exists, with the caller's PID and the number of bricks (0: one "
+        "or more), see it again and print CLIENT_SEES. Once FILE.arm exists take the arm, and refuse "
+        "a shelf that is not ready",
     )
     parser.add_argument("--max_wall_minutes", type=float, default=None)
     parser.add_argument(
@@ -495,9 +496,9 @@ def check_start_pose(q) -> None:
 
 def stand_by(call: Path) -> int:
     """Load what the rest of the build imports, then wait for the file ``call``. Up to here the client
-    holds no camera and is no client of the daemon. ``call`` holds the caller's PID and the number of
-    bricks, which this returns."""
-    for name in ("core.loop", "core.perception", "real.sources", "real.stand", "real.uvc"):
+    is no client of the daemon, and nothing that it refuses has cost the arm its torque. ``call`` holds
+    the caller's PID and the number of bricks, which this returns."""
+    for name in ("core.loop", "core.perception"):
         importlib.import_module(f"maker_arm_lab.{name}")
     print(f"CLIENT_WAITS {call}", flush=True)
     wait_for(call)
@@ -519,16 +520,18 @@ def end_with(caller: int) -> None:
     os.kill(os.getpid(), signal.SIGINT)
 
 
-def first_pictures(timeout_s: float = CAMERA_WAIT_S, **sources) -> None:
-    """Refuse a camera that opened and gives no picture, before the arm is taken."""
+def new_pictures(timeout_s: float = CAMERA_WAIT_S, **sources) -> None:
+    """Wait for a picture of each camera that came in after this call, and refuse a camera that gives
+    none. A camera that hangs still opens (2026-12-31, 2027-01-01)."""
+    since = time.monotonic_ns()
     end = time.monotonic() + timeout_s
     for name, source in sources.items():
-        while source.frames.get() is None:
+        while (got := source.frames.get()) is None or got.arrival_mono_ns < since:
             if time.monotonic() > end:
                 raise EvalFailure(
                     "camera",
-                    f"THE {name.upper()} CAMERA GIVES NO PICTURE ({source.error}): pull its plug "
-                    "and put it back in",
+                    f"THE {name.upper()} CAMERA GIVES NO PICTURE ({source.error}): pull its own "
+                    "plug, not the one of a hub before it, and put it back in",
                 )
             time.sleep(0.02)
 
@@ -668,13 +671,17 @@ def build_world(args, world: dict) -> None:
     world["worker_id"] = client.worker_id
     check_worker_calls(client.serves, args.without)
     call = Path(args.wait_for).expanduser() if args.wait_for else None
-    bricks = None if call is None else stand_by(call)
     direct = args.camera_path == "direct"
     overhead, wrist = open_sources(config, args.namespace, world["closers"], view, direct)
     world["overhead"] = overhead
-    first_pictures(overhead=overhead, wrist=wrist)
+    new_pictures(overhead=overhead, wrist=wrist)
+    bricks = None
     if call is not None:
+        bricks = stand_by(call)
+        new_pictures(overhead=overhead, wrist=wrist)
+        print("CLIENT_SEES", flush=True)
         wait_for(call.with_name(call.name + ".arm"))
+        new_pictures(overhead=overhead, wrist=wrist)
     arm = world["arm"] = connect_arm(args, config, dynamics)
     start_arm(arm, config.zeros)
     env = RealEnv(
