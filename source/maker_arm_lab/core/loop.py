@@ -258,6 +258,12 @@ does not hover and often recovers in the cycle. A one-chunk noisy redraw does no
 the next zero-noise forward goes back to the hover. The census rows then carry ``retry_at``, the
 cycle step retry mode began (None when it never did).
 
+``carry_limit`` N (with ``carry_guard``; 0 is off) hands a part to the rig's perceived carry too once
+the detector held it for N steps of the cycle. No other rule ends such a cycle before its step budget:
+the stall needs an open command or a still hand, and ``lift_budget`` spares a cycle that read a lift.
+On the rig-view reads of 2027-01-01 about one cycle in 100 wandered so for 800 to 1200 steps, and its
+part stayed in the jaws for the next target. A good carry took 423 steps at most.
+
 ``guard_margin`` M (MS7h, with ``carry_guard``; default ``GUARD_BOX_MARGIN_M``) is the margin in
 meters the guard reads: it lets the jaws open on a lifted part only with the FK pick point M
 inside the served box's interior, and ``guard_rim_steps`` counts its steps inside the interior
@@ -2548,6 +2554,7 @@ def rollout(
     glide: bool = False,
     arm_error: float = 0.0,
     clear_enough: float = 0.0,
+    carry_limit: int = 0,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
 
@@ -2741,6 +2748,8 @@ def rollout(
         raise EvalFailure("retry_noise_at", "reads carry_guard's stall and asks by the replan flag")
     if not 0.0 <= guard_margin < math.inf:
         raise EvalFailure("guard_margin", "must be a finite margin of 0 m or more")
+    if carry_limit < 0 or (carry_limit and not carry_guard):
+        raise EvalFailure("carry_limit", "is 0 steps or more and hands over as carry_guard does")
     if guard_margin != GUARD_BOX_MARGIN_M and not carry_guard:
         raise EvalFailure("guard_margin", "is carry_guard's margin: it needs carry_guard")
     if not 0.0 < square_above < math.inf or (square_above != SQUARE_ABOVE and not square_wrist):
@@ -3006,6 +3015,8 @@ def rollout(
         switches["arm_error"] = float(arm_error)
     if clear_enough:
         switches["clear_enough"] = float(clear_enough)
+    if carry_limit:
+        switches["carry_limit"] = int(carry_limit)
     if clear_first:
         switches["clear_first"] = True
     if overhang_guard:
@@ -3441,6 +3452,8 @@ def rollout(
                     air = stalls[i].stalled and step - c.start_step >= AIR_STALL_STEPS
                     voting = c.vote is not None or c.lift_view is not None
                     due = air or c.guard_run >= GUARD_STALL_STEPS or c.rim_due
+                    if carry_limit and c.first_hold_at is not None:
+                        due |= step - c.start_step - c.first_hold_at >= carry_limit
                     if d.holding and due and not voting:
                         if c.rim_due:
                             c.release_handoff = True
