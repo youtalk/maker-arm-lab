@@ -36,7 +36,7 @@ import traceback
 
 os.environ.setdefault("MUJOCO_GL", "egl")
 
-from maker_arm_lab.core import perception
+from maker_arm_lab.core import desk_boxes, perception
 from maker_arm_lab.core.batch_loop import (
     MS7F_READY,
     add_batch_arguments,
@@ -169,6 +169,10 @@ def run(args: argparse.Namespace) -> tuple[bool, int, int]:
     draw, bl, noise = build_run(args)
     parts = heap_parts(args)
     stress = stress_from_args(args)
+    if stress.wide_area:
+        desk_boxes.use_wide_area()
+    if stress.flat_tray:
+        desk_boxes.use_flat_tray()
     episode_length_s = args.episode_length_s
     if episode_length_s is None:
         episode_length_s = (

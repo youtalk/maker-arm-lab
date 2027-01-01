@@ -14,6 +14,7 @@ import colorsys
 import math
 from dataclasses import dataclass, fields
 
+from maker_arm_lab.core import layout
 from maker_arm_lab.core.quat import quat_mul
 
 WARP_SOURCE_PX = 448
@@ -61,6 +62,21 @@ def draw_look(rng) -> tuple[float, float, float, float]:
         pale = colorsys.hsv_to_rgb(hue, rng.uniform(0.0, 0.5), rng.uniform(0.7, 1.0))
         return *pale, rng.uniform(0.3, 0.6)
     return *colorsys.hsv_to_rgb(hue, rng.uniform(0.35, 1.0), rng.uniform(0.12, 1.0)), 1.0
+
+
+FILAMENTS = ((1.0, 1.0, 1.0), (0.76, 0.18, 0.12), (0.04, 0.16, 0.54), (0.0, 0.68, 0.26))
+"""White, red, blue and green, the colours the flat tray can be printed in here."""
+
+
+def draw_tray_colour(rng) -> tuple[float, float, float]:
+    """The colour of the flat tray: half of the time one of FILAMENTS, else a grey from near black
+    on, or any other. The shade covers the room's light."""
+    u, hue, shade = rng.random(), rng.random(), rng.uniform(0.35, 1.0)
+    if u < 0.5:
+        return tuple(shade * c for c in FILAMENTS[int(hue * len(FILAMENTS))])
+    if u < 0.8:
+        return (rng.uniform(0.03, 0.8),) * 3
+    return colorsys.hsv_to_rgb(hue, rng.uniform(0.35, 1.0), shade)
 
 
 def draw_turn(rng, part, turned: float) -> tuple[float, float, float, float]:
@@ -125,6 +141,12 @@ class Stress:
     part_looks: bool = False
     # The share of the sparse scene's box bricks that do not lie on their base (``draw_turn``).
     sparse_turned: float = 0.0
+    # The sparse scene on the bare desk over about twice the tray's floor, with the boxes further
+    # out (``desk_boxes.use_wide_area``, which the client calls).
+    wide_area: bool = False
+    # The tray printed for the first real arm: a larger floor, low walls that lean out, and both in
+    # one colour drawn per episode (``desk_boxes.use_flat_tray``, which the client calls).
+    flat_tray: bool = False
 
     def draw_spread(self, rng) -> tuple[tuple[float, ...], tuple[float, ...]]:
         """One episode's (overhead, wrist) spread in the units of the offsets. With the knob off
@@ -239,6 +261,16 @@ def add_stress_arguments(parser) -> None:
         default=0.0,
         help="--sparse_gap: the share of bricks with the underside up or on the long side",
     )
+    parser.add_argument(
+        "--wide_area",
+        action="store_true",
+        help="--sparse_gap: no tray, bricks over twice its floor, the boxes further out",
+    )
+    parser.add_argument(
+        "--flat_tray",
+        action="store_true",
+        help="--tray --tray_lean 45: the printed tray's larger floor and low walls, in any colour",
+    )
 
 
 def _offset(text: str, name: str) -> tuple[float, ...]:
@@ -273,6 +305,8 @@ def stress_from_args(args) -> Stress:
                 ("desk_row", False),
                 ("part_looks", False),
                 ("sparse_turned", 0.0),
+                ("wide_area", False),
+                ("flat_tray", False),
             )
         },
         overhead_offset=_offset(getattr(args, "overhead_offset", ""), "overhead_offset"),
@@ -329,9 +363,20 @@ def stress_from_args(args) -> Stress:
         raise ValueError("--obs_delay refuses --dagger_dir and --record_all")
     if stress.overhead_camera_on() and getattr(args, "frame_jitter", False):
         raise ValueError("overhead camera knobs refuse --frame_jitter, which rewrites the pose")
+    if stress.wide_area:
+        if not stress.sparse_gap or getattr(args, "tray", False):
+            raise ValueError("--wide_area needs --sparse_gap and refuses --tray")
+        if getattr(args, "desk_boxes", 0) != 4 or getattr(args, "box_draw", 0):
+            raise ValueError("--wide_area has four boxes of its own: it needs --desk_boxes 4")
+    if stress.flat_tray:
+        lean = getattr(args, "tray_lean", 0.0) if getattr(args, "tray", False) else 0.0
+        if lean != layout.FLAT_TRAY_LEAN_DEG or getattr(args, "deep_tray", False):
+            raise ValueError("--flat_tray needs --tray --tray_lean 45 and refuses --deep_tray")
+        if getattr(args, "desk_boxes", 0) != 4 or getattr(args, "box_draw", 0):
+            raise ValueError("--flat_tray moves the four boxes: it needs --desk_boxes 4")
     if stress.sparse_gap:
-        if not getattr(args, "tray", False):
-            raise ValueError("--sparse_gap needs --tray")
+        if not getattr(args, "tray", False) and not stress.wide_area:
+            raise ValueError("--sparse_gap needs --tray or --wide_area")
         if getattr(args, "tray_refill", False):
             raise ValueError("--sparse_gap refuses --tray_refill")
     return stress

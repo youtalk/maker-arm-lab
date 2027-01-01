@@ -120,6 +120,7 @@ from maker_arm_lab.mj.stress import (
     Stress,
     degrade,
     draw_look,
+    draw_tray_colour,
     draw_turn,
     offset_rotation,
 )
@@ -487,7 +488,10 @@ class MjLegoSortEnv:
             tray_wall_height=self.tray_wall_height,
             base_z=self.base_z,
             underside=self.stress.part_looks,
+            tray_floor=self.stress.flat_tray,
         )
+        names = [base_model.geom(g).name for g in range(base_model.ngeom)]
+        self._tray_geoms = [g for g, name in enumerate(names) if name.startswith("tray_")]
         self._hollow_geoms = {
             g
             for geoms in self.handles.body_geoms
@@ -1075,6 +1079,8 @@ class MjLegoSortEnv:
         # data to it, so it has to run before the pose below is written.
         if self.cfg.desk_color:
             m.geom_rgba[h.desk_geom, :3] = [random.uniform(*DESK_COLOR_RANGE[c]) for c in "rgb"]
+        if self.stress.flat_tray:
+            m.geom_rgba[self._tray_geoms, :3] = draw_tray_colour(self._look_rng)
         if self.cfg.physics_dr:
             for b, body in enumerate(h.brick_bodies):
                 scale = random.uniform(*BRICK_MASS_SCALE)
@@ -1230,7 +1236,8 @@ class MjLegoSortEnv:
             (self.parts[b].size[0], self.parts[b].size[2 if side else 1])
             for b, side in zip(batch, sides)
         ]
-        poses = layout.sample_sparse_poses(self._rng, sizes, gap)
+        radius = layout.SCATTER_MAX_RADIUS if self.stress.wide_area else math.inf
+        poses = layout.sample_sparse_poses(self._rng, sizes, gap, radius)
         for b, lie in zip(batch, lies):
             adr = h.brick_qpos[b]
             d.qpos[adr : adr + 7] = (0.0, 0.0, 0.0, *lie)
