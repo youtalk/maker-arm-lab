@@ -349,6 +349,9 @@ def test_the_tool_is_clear_of_the_tray_40_mm_off_its_footprint_at_the_rim():
     assert loop.look_again(over, 0.0, 0) and loop.look_again(over, 0.0, cap - 1)
     assert not loop.look_again(over, 0.0, cap)  # the streak reached the cap
     assert not loop.look_again((x1 + radius + 0.01, 0.0), 0.0, 0)  # clear: end at once
+    clear = ((x1 + radius + 0.01, 0.0), 0.0)
+    assert loop.look_again(*clear, 0, covered=True)  # but the arm hides the area in the picture
+    assert not loop.look_again(*clear, cap, covered=True)
 
 
 def test_the_selector_skips_the_destination_grade_when_it_knows_no_destination():

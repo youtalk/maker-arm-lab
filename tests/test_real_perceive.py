@@ -43,6 +43,7 @@ class _StubEnv:
         self.marker_points = torch.full((1, 3), math.nan)
         self.rig = RigConfig(tag_id=7, tag_offset=(0.0, 0.05, 0.03))
         self.tag = np.array([0.22, 0.03, 0.09])
+        self.camera, self.arm = CAMERA, []
 
     def gripper_tag(self):
         return self.tag
@@ -53,7 +54,10 @@ class _StubEnv:
 
     def overhead_frame(self):
         jpeg = np.frombuffer(b"\xff\xd8\xff\xd9", dtype=np.uint8)
-        return FrameBundle({"camera": CAMERA, "depth_camera": None}, {"rgb_jpeg": jpeg})
+        return FrameBundle({"camera": self.camera, "depth_camera": None}, {"rgb_jpeg": jpeg})
+
+    def overhead_arm(self):
+        return self.arm
 
     def wrist_frame(self, latest=False):
         return np.full((224, 224, 3), 200 if latest else 0, dtype=np.uint8)
@@ -368,3 +372,75 @@ def test_an_unparseable_reply_frame_holds_the_arm(rig_parts):
     with pytest.raises(EvalFailure) as err:
         backend.perceiver(1, 0, {}).reset_episode(None)
     assert err.value.reason == "watchdog_perception" and env.holds == 1
+
+
+# The first full pick and place on the rig, 2026-12-31: its overhead camera, the arm at the start
+# pose and at the release over a box, and what the worker found in the picture of the release.
+RUN4_CAMERA = proto.camera_header(
+    (685.284, 0.0, 945.883, 0.0, 685.634, 563.689, 0.0, 0.0, 1.0),
+    (1920, 1080),
+    (0.289, -0.57826, 0.58415),
+    (0.376445, -0.926385, -0.005257, 0.00856),
+)
+RUN4_ZEROS = np.array([0.0, -0.0236, -0.0883, -0.0632, 0.0309, 0.0])
+START = [
+    *(np.array([-0.001, -1.7395, 2.1281, -1.2304, -0.2388, 0.0205]) + RUN4_ZEROS),
+    0.019,
+    0.019,
+]
+RELEASE = [
+    *(np.array([0.7789, -1.5197, 1.4967, -0.8276, -0.0224, -0.0251]) + RUN4_ZEROS),
+    0.02,
+    0.02,
+]
+BLUE, RED = (0.2136, -0.0373), (0.2583, 0.0124)
+ON_THE_ARM = [(0.1654, 0.0808), (0.1532, -0.062), (0.1796, -0.0138), (0.1271, -0.0826)]
+
+
+@pytest.fixture()
+def run4(rig_parts):
+    """The perceiver after its first look, the env and a function that takes the next look."""
+    worker, env, backend = rig_parts(slots=8, detections=[det(*BLUE), det(*RED)])
+    env.camera, env.arm, env.base_z = RUN4_CAMERA, [START], 0.0337
+    perceiver = backend.perceiver(1, 0, {})
+
+    def look(arm, places):
+        env.arm, worker.detections = [arm], [det(*p) for p in places]
+        for d in worker.detections:
+            d["centre"][2] -= env.base_z
+        return perceiver.perceive(backend.overhead(env, _Rig(), 0))
+
+    first = look(START, [BLUE, RED])
+    assert _places(first) == [BLUE, RED] and not first.covered
+    return perceiver, env, look
+
+
+def _places(state):
+    assert [d.sim_index for d in state.detections] == list(range(len(state.detections)))
+    return [d.centre[:2] for d in state.detections]
+
+
+def test_a_detection_on_the_arm_is_no_part(run4):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took = torch.tensor([[*BLUE, 0.005]]), True
+    state = look(RELEASE, [ON_THE_ARM[0], ON_THE_ARM[1], RED, *ON_THE_ARM[2:]])
+    assert _places(state) == [RED] and state.covered and perceiver.not_parts == 4
+    assert len(perceiver.sizes) == 1
+
+
+def test_a_part_under_the_arm_stays_and_one_missing_in_plain_view_is_gone(run4):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took = torch.tensor([[*RED, 0.005]]), True
+    under = look(RELEASE, [])  # the arm hides the blue part's place, and the red one is the target
+    assert _places(under) == [BLUE] and under.covered
+    assert _places(look(RELEASE, [])) == [BLUE]
+    gone = look(START, [])
+    assert _places(gone) == [] and not gone.covered
+
+
+@pytest.mark.parametrize("took", [True, False])
+def test_the_target_under_the_arm_stays_unless_the_arm_lifted_it(run4, took):
+    perceiver, env, look = run4
+    env.marker_points, perceiver.took = torch.tensor([[*BLUE, 0.005]]), took
+    state = look(RELEASE, [])
+    assert (BLUE in _places(state)) == (not took) and state.covered

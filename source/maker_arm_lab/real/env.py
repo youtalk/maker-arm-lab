@@ -133,6 +133,14 @@ TAG_STILL_M = 0.002
 TOOL_TRACK_S = 1.0
 """How long the tool's poses are kept for ``wrist_camera_header``: a frame may be as old as the age
 cap and its way from the camera, and the last step may be older than its period."""
+LOOK_AGAIN_EVERY = 10
+"""Control steps between two looks at an area that the arm hides (``core.loop``'s look again)."""
+LOOK_AGAIN_STEPS = 60
+"""How long the loop looks again before the run ends. The policy has no target then and hovers over
+the area. In a rehearsal the simulator's 300 steps held the arm up for a minute after the last brick.
+A brick that was seen once is remembered under the arm, so little is lost."""
+OVERHEAD_SPAN_S = 0.2
+"""How old an overhead frame can be when it arrives (``RealEnv.overhead_arm``)."""
 SLOT_PART = Part("rig_slot", "brick", 0, 0, (0.008, 0.008, 0.008), False, 0.0)
 """What every slot names: a rig knows no catalog part per slot. Only the blind metrics and the
 payload read it."""
@@ -343,11 +351,12 @@ class RealEnv:
         self.stale_pauses: list[float] = []
         self._clock, self._sleep = clock, sleep
         self.pacer = None
+        self.look_again_every, self.look_again_steps = LOOK_AGAIN_EVERY, LOOK_AGAIN_STEPS
         self._steps = 0
         self._targets: deque = deque(maxlen=3)
         self._gc_in_wrist = _grasp_center_in_wrist()
         self._tag_track: deque = deque()  # (s, the FK tag centre) over the last ``TAG_STILL_S``
-        self._tool_track: deque = deque()  # (monotonic ns, FK pos, FK rot), ``TOOL_TRACK_S``
+        self._tool_track: deque = deque()  # (monotonic ns, FK pos, FK rot, joints)
         self._wait_for_frames(clock, sleep)
         self._refresh(self.arm.read())
         self.pacer = pacing.Pacer(self.period, clock, sleep)
@@ -565,7 +574,8 @@ class RealEnv:
     def _track_tool(self) -> None:
         """Keep the tool pose of this step, on the clock of the frames' arrival."""
         now = time.monotonic_ns()
-        self._tool_track.append((now, *self._tool))
+        joints = self.scene["robot"].data.joint_pos[0].numpy().copy()
+        self._tool_track.append((now, *self._tool, joints))
         while now - self._tool_track[0][0] > TOOL_TRACK_S * 1e9:
             self._tool_track.popleft()
 
@@ -573,8 +583,8 @@ class RealEnv:
         """The tool pose at ``t_ns``, between the two steps around it; the nearest one outside."""
         track = self._tool_track
         after = next((j for j, step in enumerate(track) if step[0] >= t_ns), len(track) - 1)
-        t1, pos1, rot1 = track[after]
-        t0, pos0, rot0 = track[max(after - 1, 0)]
+        t1, pos1, rot1, _ = track[after]
+        t0, pos0, rot0, _ = track[max(after - 1, 0)]
         w = min(max((t_ns - t0) / (t1 - t0), 0.0), 1.0) if t1 > t0 else 1.0
         u, _, vt = np.linalg.svd((1.0 - w) * rot0 + w * rot1)  # the rotation nearest the mean
         return (1.0 - w) * pos0 + w * pos1, u @ vt
@@ -595,6 +605,16 @@ class RealEnv:
         """The worker's view of the overhead frame observed at the last step. The policy may
         have read a newer one (``stamp_markers``)."""
         return self.overhead_source.bundle(self._overhead_latest)
+
+    def overhead_arm(self) -> list[np.ndarray]:
+        """The arm's true joint angles and jaw positions at the steps that the overhead frame of the
+        last step can show: from ``OVERHEAD_SPAN_S`` before it arrived to its arrival, and the step
+        before those. Its own latency is not measured."""
+        end = self._overhead_latest.arrival_mono_ns
+        track = self._tool_track
+        first = sum(row[0] < end - 1e9 * OVERHEAD_SPAN_S for row in track)
+        last = sum(row[0] <= end for row in track)
+        return [row[3] for row in list(track)[max(first - 1, 0) : last + 1]]
 
     def wrist_frame(self, latest: bool = False) -> np.ndarray:
         """The wrist frame observed at the last step, the camera's own resolution. ``latest``

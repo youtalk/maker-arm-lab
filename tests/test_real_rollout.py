@@ -14,6 +14,7 @@ from maker_arm_lab.core.global_ik import GlobalIK
 from maker_arm_lab.core.heap_oracle import HeapOracle
 from maker_arm_lab.core.parts import BASE_CLASSES, make_part
 from maker_arm_lab.real import tags
+from maker_arm_lab.real.env import LOOK_AGAIN_EVERY, LOOK_AGAIN_STEPS
 from maker_arm_lab.real.perceive import RealPerception, WorkerClient
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
 from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import OracleRig
@@ -75,6 +76,7 @@ def _real_rollout(
     switches=SERVED,
     read_lift=True,
     phone_moved=(0.0, 0.0),
+    arm_in_view=False,
     **worker_kwargs,
 ):
     torch.manual_seed(0)
@@ -84,6 +86,9 @@ def _real_rollout(
         episode_length_s=loop.episode_length_s(BUDGET),
         rig=RigConfig(desk_z=desk_z, tag_id=7, tag_offset=(0.0, 0.05, 0.03)),
     )
+
+    if not arm_in_view:  # the nominal camera stands over the tray, and the start pose hides it
+        env.overhead_arm = list
 
     def show_tag(camera, data):
         """The gripper tag, seen ``phone_moved`` from where the arm holds it."""
@@ -289,3 +294,14 @@ def test_an_empty_scene_ends_the_episode_no_candidate(monkeypatch, workers):
     ep = payload["episodes"][0]
     assert ep["cycles"] == 0 and ep["done_reason"] == "no_candidate", ep
     assert "parts" in worker.kinds()
+
+
+def test_with_the_arm_over_every_part_the_loop_looks_again_now_and_then(monkeypatch, workers):
+    """No detection on the arm is a target. The loop asks again every ``LOOK_AGAIN_EVERY`` steps
+    for ``LOOK_AGAIN_STEPS``, and not at each step: a look holds the rig for a second."""
+    payload, _, env, _, worker = _real_rollout(monkeypatch, workers, arm_in_view=True)
+    assert payload["perception"]["selections"] == 0
+    assert payload["episodes"][0]["done_reason"] == "no_candidate"
+    assert env.perception_backend.last_perceiver.not_parts == 3 * worker.kinds().count("parts")
+    assert worker.kinds().count("parts") == LOOK_AGAIN_STEPS / LOOK_AGAIN_EVERY + 1
+    assert payload["steps_run"] == LOOK_AGAIN_STEPS + 1
