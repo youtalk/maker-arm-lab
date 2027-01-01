@@ -418,6 +418,13 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         "(loop.retry_noise_due); 0 is off",
     )
     parser.add_argument(
+        "--carry_limit",
+        type=int,
+        default=0,
+        help="with --carry_guard: a part held for N steps of its cycle goes to the rig's own carry; "
+        "0 off",
+    )
+    parser.add_argument(
         "--guard_margin",
         type=float,
         default=GUARD_BOX_MARGIN_M,
@@ -513,6 +520,8 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         parser.error("--retry_noise_at needs --carry_guard and --replan_on_switch")
     if not 0.0 <= args.guard_margin < math.inf:
         parser.error("--guard_margin must be a finite margin of 0 m or more")
+    if args.carry_limit < 0 or (args.carry_limit and not args.carry_guard):
+        parser.error("--carry_limit is 0 steps or more and needs --carry_guard")
     if args.guard_margin != GUARD_BOX_MARGIN_M and not args.carry_guard:
         parser.error("--guard_margin needs --carry_guard")
     if not 0.0 < args.square_above < math.inf or (
@@ -807,6 +816,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             glide=args.glide,
             arm_error=args.arm_error,
             clear_enough=args.clear_enough,
+            carry_limit=args.carry_limit,
             obs_delay=stress.obs_delay,
         )
         payload["parts_split"] = args.parts_split
