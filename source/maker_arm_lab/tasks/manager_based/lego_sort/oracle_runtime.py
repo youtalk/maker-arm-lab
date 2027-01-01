@@ -1411,6 +1411,9 @@ class OracleRig:
         once the brick has left the desk -- and those legs start from the heading last
         commanded and may end at a relaxed one; see ``_plan_carry``.
         """
+        ticks = getattr(self.env, "ticks", None)  # a rig's: a plan can outlast a plain tick's cap
+        if ticks is not None:
+            ticks.note_plan()
         self.plans[i] = []
         self.walk_steps[i] = 1
         self.walk_step[i] = 0

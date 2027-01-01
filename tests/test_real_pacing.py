@@ -152,6 +152,19 @@ def test_the_caps_split_by_perception():
     assert "perception" in pacing.over_cap(pacing.Tick(2.1, True, None))
 
 
+def test_a_tick_that_planned_a_leg_has_a_looks_time():
+    log = pacing.TickLog()
+    log.note_plan()
+    planned, plain = log.close(0.704), log.close(0.101)
+    assert planned.planned and not plain.planned
+    assert pacing.over_cap(planned) is None
+    assert pacing.over_cap(plain) == "tick of 101 ms over 100 ms"
+    over = pacing.over_cap(pacing.Tick(2.1, False, None, planned=True))
+    assert over == "plan tick of 2100 ms over 2000 ms"
+    out = pacing.tick_summary(log.ticks)
+    assert out["plan_ms"]["max"] == 704.0 and out["plain_ms"]["max"] == 101.0
+
+
 def test_a_forward_tick_gets_the_policys_allowance():
     forward, pop = 150.0, 0.01
     assert "tick of 200 ms over 100 ms" == pacing.over_cap(pacing.Tick(0.2, False, forward))
