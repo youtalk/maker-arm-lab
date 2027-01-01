@@ -20,7 +20,9 @@
 #
 # env: DRIVE_DIR and CORPUS (required), HEAPS (100), FEW (20), JOBS (the cores), SEED (20410000: heap
 #      i records on run seed SEED + i and layout seed SEED + 5000 + i), WORK (/content/rig_view),
-#      VIEW and WARP_VIEW (the stress knobs of the rig's cameras, below), SPREAD (1.5); for read
+#      OVERHEAD (phone, stand, left, right or shelf: where the overhead camera stands, below),
+#      VIEW and WARP_VIEW (the stress knobs of the rig's cameras in full, in its place), SPREAD
+#      (1.5), TEACHER (none: more flags of the teacher); for read
 #      ADAPTER, TOKENIZER (the paligemma tokenizer folder), TAG, ROWS ("sim rig warp"), DRAWS (4)
 # -> one RIG_VIEW_OK / RIG_VIEW_FAIL line.
 set -euo pipefail
@@ -50,14 +52,27 @@ HEAPS=${HEAPS:-100} FEW=${FEW:-20} JOBS=${JOBS:-$(nproc)} SEED=${SEED:-20410000}
 WORK=${WORK:-/content/rig_view}
 # INITIAL: the old arm's rig (2026-12-18). The wrist camera sat at (86.0, 3.3, -74.5) mm in
 # link_007, against (30, 0, -118) mm in the simulator; its half turn about the optical axis is
-# taken out in software, as a turn about the camera centre is exact. The overhead phone is planned
-# on a tripod at (0.65, 0, 0.95) m, looking at x = 0.15 m on the desk, its frame turned so that the
-# base is at the bottom and cropped to 42 degrees. The calibration of the assembled arm replaces
-# both.
+# taken out in software, as a turn about the camera centre is exact. The overhead camera looks at
+# x = 0.15 m on the desk, its frame turned so that the base is at the bottom: a phone on a tripod at
+# (0.65, 0, 0.95) m, cropped to 42 degrees, or the kit's USB camera on the kit's camera stand at
+# (0.65, 0, 0.597) m, cropped to 54 degrees, or that stand beside the arm (left is +y) at
+# (0.25, +-0.55, 0.6) m, cropped to 40 degrees, or (shelf) the right one where it was measured on
+# 2026-12-30.
+OVERHEAD=${OVERHEAD:-phone}
 CAMERAS="--wrist_offset=0,0,0,0.0033,0.0268,-0.0657"
-CAMERAS+=" --overhead_offset=-27.76,0,0,0.4879,0,0.2371 --overhead_fov_delta=-18"
+case "$OVERHEAD" in
+    phone) CAMERAS+=" --overhead_offset=-27.76,0,0,0.4879,0,0.2371 --overhead_fov_delta=-18" ;;
+    stand) CAMERAS+=" --overhead_offset=-39.95,0,0,0.4879,0,-0.1159 --overhead_fov_delta=-6" ;;
+    left) CAMERAS+=" --overhead_offset=-6.65,39.62,4.25,0.0879,0.55,-0.1129 --overhead_fov_delta=-20" ;;
+    right) CAMERAS+=" --overhead_offset=-6.65,-39.62,-4.25,0.0879,-0.55,-0.1129 --overhead_fov_delta=-20" ;;
+    shelf) CAMERAS+=" --overhead_offset=-10.05,-40.03,-6.5,0.1274,-0.5775,-0.0946 --overhead_fov_delta=-20" ;;
+    *) fail "OVERHEAD is phone, stand, left, right or shelf, not '$OVERHEAD'" ;;
+esac
 VIEW=${VIEW:-$CAMERAS --native_view}
 WARP_VIEW=${WARP_VIEW:-$CAMERAS --warp_back}
+# more flags of the teacher, over the ones below: "--flow --descend_speed 2.5 --wrist_max_deg 45" is
+# the one that stops only where the jaws close and open, with the wrist on one side
+TEACHER=${TEACHER:-}
 SPREAD=${SPREAD:-1.5} # each episode's calibration error, on the demonstrations alone
 export MUJOCO_GL=${MUJOCO_GL:-egl} PYTHONPATH=$REPO/source
 LAB=${LAB_PYTHON:-$REPO/.venv/bin/python}
@@ -90,7 +105,7 @@ record() { # heap $1: the scene of the readiness suite, on the train split, at t
     local name
     name=$(printf 'rig_%04d' "$1")
     [ ! -f "$WORK/shards/$name.meta.json" ] || return 0
-    # shellcheck disable=SC2086 # VIEW is a list of flags
+    # shellcheck disable=SC2086 # TEACHER and VIEW are lists of flags
     "$LAB" scripts/mj_generate_batch.py --out_dir "$WORK/shards" --shard_name "$name" \
         --attempts 1 --num_envs 1 --run_seed $((SEED + $1)) --layout_seed $((SEED + 5000 + $1)) \
         --heap_k "${HEAP_K:-10}" --sparse_gap 0.035 --parts_split train --episode_draws \
@@ -98,7 +113,7 @@ record() { # heap $1: the scene of the readiness suite, on the train split, at t
         --deep_box_floor --release_lean --carry_via --passenger_check --wall_band_cont \
         --descend_speed 3.0 --lift_hold_steps 10 --release_steps 10 --landing_steps 15 \
         --close_steps 25 --close_guard --abandon_cycle --end_at_done \
-        $VIEW --camera_spread "$SPREAD" > "$WORK/shards/$name.log" 2>&1 \
+        $TEACHER $VIEW --camera_spread "$SPREAD" > "$WORK/shards/$name.log" 2>&1 \
         || rm -f "$WORK/shards/$name.hdf5" "$WORK/shards/$name.meta.json"
     tail -n 1 "$WORK/shards/$name.log" | sed "s/^/$name /"
 }
@@ -138,7 +153,7 @@ data() {
     [ "$FEW" -ge 1 ] && [ "$FEW" -lt "$HEAPS" ] || fail "want 1 <= FEW < HEAPS"
     [ -x "$CONVERT" ] || bash lerobot_stack/setup_lerobot_env.sh || fail "no conversion venv"
     export -f record
-    export LAB WORK SEED VIEW SPREAD HEAP_K
+    export LAB WORK SEED TEACHER VIEW SPREAD HEAP_K
     seq 0 $((HEAPS - 1)) | OMP_NUM_THREADS=1 xargs -P "$JOBS" -I{} bash -c 'record {}'
     local shards=() few=() rest=() i shard
     for ((i = 0; i < HEAPS; i++)); do

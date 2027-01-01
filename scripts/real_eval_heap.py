@@ -19,7 +19,11 @@ other settings before it connects the arm:
 
 - ``act_s`` (the default): policy S, in the simulator's nominal overhead view;
 - ``pi05_rig``: a pi0.5 policy adapted to the rig's own cameras
-  (``lerobot_stack/colab_rig_view.sh``), in the overhead view that it learned.
+  (``lerobot_stack/colab_rig_view.sh``), in the overhead view that it learned, a phone's on a
+  tripod;
+- ``pi05_stand``: the same with the kit's USB camera on the kit's camera stand in front of the arm
+  (``OVERHEAD=stand``);
+- ``pi05_left`` and ``pi05_right``: the same with that stand beside the arm (left is +y).
 
 Every policy so far learned over a desk level with the arm's base, so the loop serves it with
 ``level_desk`` at the drop of the rig's desk (``desk_z`` in the rig JSON). Measure that height: a
@@ -121,7 +125,7 @@ SERVED_PI05_INFERENCE = {
     "retry_noise_scale": 1.0,
     "jaw_latch": 15,
 }
-"""The same for ``pi05_rig``, as ``lerobot_stack/colab_rig_view.sh`` read it: a merged checkpoint
+"""The same for the pi0.5 policies, as ``colab_rig_view.sh`` read them: a merged checkpoint
 whose ``config.json`` has ``n_action_steps`` 25, behind ``pi05_server.py --noise_scale 0
 --still_noise_scale 1.0 --jaw_noise_abs 1 --jaw_latch 15 --retry_noise_scale 1.0``."""
 SERVED_PI05_SWITCHES = {**SERVED_SWITCHES, "retry_noise_at": 20, "guard_margin": 0.020}
@@ -148,31 +152,35 @@ class Served:
 
     inference: dict
     switches: dict
-    rig_view: bool = False
-    """It learned the overhead view of the rig (``camera_model.rig_view``), not the simulator's."""
+    view: str = ""
+    """The function of ``camera_model`` that gives the overhead view it learned from the rig's own
+    camera. Empty: it learned the simulator's."""
     forward_s: float = 0.0
     """What its forward may add to a tick's cap (``pacing.over_cap``)."""
 
 
 POLICIES = {
     "act_s": Served(SERVED_INFERENCE, SERVED_SWITCHES),
-    "pi05_rig": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, True, PI05_FORWARD_S),
+    "pi05_rig": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "rig_view", PI05_FORWARD_S),
+    "pi05_stand": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "stand_view", PI05_FORWARD_S),
+    "pi05_left": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "left_view", PI05_FORWARD_S),
+    "pi05_right": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "right_view", PI05_FORWARD_S),
 }
 
 DESK_DROP_MAX_M = 0.10
 """The deepest desk under the arm's base that ``check_desk`` takes. It catches a value in mm. The
 reads of ``level_desk`` cover 0.044 m."""
 OVERHEAD_OFF_MAX_M = 0.06
-"""How far from the learned place the overhead camera may stand for ``pi05_rig``, per axis. The
-reads at ``--camera_spread 3`` moved it by up to this. The warp corrects the turn and the desk
-plane, so what is left is the parallax of what stands over the desk."""
+"""How far from the learned place the overhead camera may stand for a policy with a ``Served.view``,
+per axis. The reads at ``--camera_spread 3`` moved it by up to this. The warp corrects the turn and
+the desk plane, so what is left is the parallax of what stands over the desk."""
 START_OFF_MAX_RAD = 0.35  # INITIAL: the arm's own J4 stops 0.16 rad short of the start pose
 """How far each joint may stand from the pose where every demonstration began
 (``robots.frames.HOME_JOINT_POS``). From the folded rest the policy has seen nothing, and its first
 targets are far away."""
 OVERHEAD_COVERAGE_MIN = 0.99
-"""The least share of the ``pi05_rig`` view that the camera's frame must cover. The rest is black,
-which the policy never saw."""
+"""The least share of a ``Served.view`` that the camera's frame must cover. The rest is black, which
+the policy never saw."""
 
 
 class TokenArgumentParser(argparse.ArgumentParser):
@@ -441,8 +449,8 @@ def build_world(args, world: dict) -> None:
     check_tag(config, args.without)
     check_wrist(config, args.without)
     dynamics = load_model(args)
-    if served.rig_view:
-        view = camera_model.rig_view()
+    if served.view:
+        view = getattr(camera_model, served.view)()
         check_overhead_place(config, view)
     else:
         view = camera_model.sim_view(config.overhead_back_m)
@@ -475,7 +483,7 @@ def build_world(args, world: dict) -> None:
         forward_s=served.forward_s,
     )
     world["env"] = env
-    if served.rig_view:
+    if served.view:
         check_overhead_coverage(env.overhead_coverage)
     env.perception_backend = RealPerception(
         env, client, env.cfg.num_bricks, read_lift="lift" not in args.without
