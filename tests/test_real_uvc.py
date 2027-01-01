@@ -111,6 +111,59 @@ def test_a_usb_frame_becomes_the_overhead_view_through_the_unchanged_source(devi
     assert dev.opened == [("/dev/video9", cv2.CAP_V4L2)]
 
 
+def test_a_usb_frame_reaches_the_source_with_no_jpeg_on_its_way(device, monkeypatch):
+    dev = device([_picture()])
+    monkeypatch.setattr(uvc, "encode_jpeg", lambda bgr: pytest.fail("a JPEG was made"))
+    rig = dataclasses.replace(RIG, overhead_dist=None)
+    src = ConduitOverhead(Pose.from_pos_quat(rig.overhead_pos, rig.overhead_quat))
+    stream = uvc.overhead_stream(
+        rig, on_image=src.on_image, on_info=src.on_info, on_error=src.on_error
+    ).start()
+    _until(lambda: src.frames.get() is not None)
+    stream.close()
+    latest = src.frames.get()
+    assert src.dropped == 0 and latest.stamp_ns is None and dev.released.is_set()
+    assert latest.view.shape == (224, 224, 3) and src.camera == Pinhole.from_ros_k(*SIZE, K)
+    # The look's JPEG is made from the frame as it was read.
+    rgb, size = decode_jpeg(bytes(latest.raw))
+    assert size == SIZE and np.abs(rgb.astype(int) - _picture()[..., ::-1]).max() <= 6
+
+
+def test_the_direct_view_is_the_jpeg_paths_within_the_jpegs_error(device):
+    views = {}
+    for path in ("jpeg", "image"):
+        device([_picture()])
+        src = ConduitOverhead(Pose.from_pos_quat(RIG.overhead_pos, RIG.overhead_quat))
+        stream = uvc.overhead_stream(
+            RIG, **{f"on_{path}": getattr(src, f"on_{path}")}, on_info=src.on_info
+        ).start()
+        _until(lambda src=src: src.frames.get() is not None)
+        stream.close()
+        views[path] = src.frames.get().view.astype(int)
+        # The look's JPEG is the undistorted frame on either path.
+        assert decode_jpeg(bytes(src.frames.get().raw))[1] == SIZE
+    diff = np.abs(views["image"] - views["jpeg"])
+    assert diff.mean() < 1.0 and diff.max() <= 6, (diff.mean(), diff.max())
+
+
+def test_both_callbacks_hear_the_same_undistorted_frame(device):
+    device([_picture()])
+    jpegs, images = [], []
+    stream = uvc.overhead_stream(RIG, on_jpeg=jpegs.append, on_image=images.append).start()
+    _until(lambda: jpegs and images)
+    stream.close()
+    assert images[0].at is jpegs[0].at and images[0].frame_id == uvc.FRAME_ID
+    assert images[0].bgr.shape == (SIZE[1], SIZE[0], 3)
+    rgb = decode_jpeg(jpegs[0].data)[0]
+    assert np.abs(rgb.astype(int) - images[0].bgr[..., ::-1]).max() <= 6
+    assert np.abs(images[0].bgr.astype(int) - _picture()).max() > 6  # undistorted, so moved
+
+
+def test_the_conduit_stream_has_no_direct_path():
+    with pytest.raises(ValueError, match="no direct path"):
+        uvc.overhead_stream(RigConfig(), on_image=len)
+
+
 def test_the_camera_runs_compressed_at_its_calibrated_size_with_one_buffer(device):
     dev = device()
     uvc.overhead_stream(RIG).close()  # never started

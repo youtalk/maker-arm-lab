@@ -4,8 +4,10 @@
 ``UvcOverhead`` puts such a camera in the place of the Conduit stream: it has the callbacks of
 ``real.ros.ConduitSubscriber``, so ``real.sources.ConduitOverhead`` and the calibration scripts
 read either camera without a change. It undistorts each frame to the calibrated K and hands it on
-as a JPEG. It has no depth and no capture stamp. ``overhead_stream`` picks the stream that the rig
-names: the device ``overhead_device``, or Conduit when that is None.
+as a JPEG (``on_jpeg``), or as it is (``on_image``): the JPEG of a 1080p frame and its decoding
+cost the loop more than the warp that follows. It has no depth and no capture stamp.
+``overhead_stream`` picks the stream that the rig names: the device ``overhead_device``, or Conduit
+when that is None.
 
 OpenCV comes from the ``real`` group and is imported only inside the functions. ``real.ros`` is
 imported only for Conduit, so a rig with a USB camera needs no ROS.
@@ -22,7 +24,7 @@ import numpy as np
 
 from maker_arm_lab.real import view
 from maker_arm_lab.real.camera_model import Pinhole
-from maker_arm_lab.real.frames import Arrival, CameraInfo, JpegFrame
+from maker_arm_lab.real.frames import Arrival, CameraInfo, ImageFrame, JpegFrame
 
 BUFFERS = 2
 """Of the V4L2 driver. With one buffer the camera has nowhere to put a frame while the last one is
@@ -43,6 +45,27 @@ OPEN_TIMEOUT_S = 3.0
 JPEG_QUALITY = 95
 """Of the undistorted overhead frames, OpenCV's scale."""
 FRAME_ID = "overhead_camera"
+
+
+def undistort_maps(camera: Pinhole, dist: Sequence[float]) -> tuple:
+    """``cv2.remap``'s two maps that take the lens's distortion out of a frame of ``camera``, to
+    the same K."""
+    import cv2
+
+    k = np.array(camera.ros_k()).reshape(3, 3)
+    size = (camera.width, camera.height)
+    return cv2.initUndistortRectifyMap(k, np.asarray(dist, np.float64), None, k, size, cv2.CV_16SC2)
+
+
+def encode_jpeg(bgr: np.ndarray) -> bytes:
+    """The JPEG of a frame in OpenCV's channel order, at ``JPEG_QUALITY``. ValueError when
+    OpenCV does not encode it."""
+    import cv2
+
+    ok, jpeg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+    if not ok:
+        raise ValueError("OpenCV did not encode the frame")
+    return jpeg.tobytes()
 
 
 class UvcReader:
@@ -152,8 +175,10 @@ class UvcReader:
 class UvcOverhead:
     """The overhead stream of a USB camera. ``camera`` is the calibrated pinhole of its raw frame
     and ``dist`` OpenCV's distortion coefficients for it. ``on_info`` hears the camera once, at the
-    start, and ``on_jpeg`` every frame, undistorted. A frame of another size, or one whose callback
-    raised, is dropped: ``failures``, ``error`` and ``on_error(key, err)``, as for Conduit."""
+    start, and every frame, undistorted, goes to ``on_image`` as an ``ImageFrame`` and to
+    ``on_jpeg`` as a ``JpegFrame``; the JPEG is made only for a caller that gave ``on_jpeg``. A
+    frame of another size, or one whose callback raised, is dropped: ``failures``, ``error`` and
+    ``on_error(key, err)``, as for Conduit."""
 
     def __init__(
         self,
@@ -162,6 +187,7 @@ class UvcOverhead:
         dist: Sequence[float] | None = None,
         *,
         on_jpeg=None,
+        on_image=None,
         on_info=None,
         on_error=None,
     ):
@@ -171,13 +197,8 @@ class UvcOverhead:
         self.failures = 0
         self._last_failure: str | None = None
         self._on_jpeg, self._on_info, self._on_error = on_jpeg, on_info, on_error
-        self._maps = None
-        if dist is not None:
-            k = np.array(camera.ros_k()).reshape(3, 3)
-            size = (camera.width, camera.height)
-            self._maps = cv2.initUndistortRectifyMap(
-                k, np.asarray(dist, np.float64), None, k, size, cv2.CV_16SC2
-            )
+        self._on_image = on_image
+        self._maps = None if dist is None else undistort_maps(camera, dist)
         self._reader = UvcReader(
             device,
             (camera.width, camera.height),
@@ -205,12 +226,11 @@ class UvcOverhead:
             raise ValueError(f"a {w}x{h} frame for a {camera.width}x{camera.height} camera")
         if self._maps is not None:
             bgr = cv2.remap(bgr, *self._maps, cv2.INTER_LINEAR)
-        ok, jpeg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
-        if not ok:
-            raise ValueError("OpenCV did not encode the frame")
+        at = Arrival(None, time.time_ns(), arrival_mono_ns)
+        if self._on_image is not None:
+            self._on_image(ImageFrame(at, bgr, FRAME_ID))
         if self._on_jpeg is not None:
-            at = Arrival(None, time.time_ns(), arrival_mono_ns)
-            self._on_jpeg(JpegFrame(at, jpeg.tobytes(), FRAME_ID))
+            self._on_jpeg(JpegFrame(at, encode_jpeg(bgr), FRAME_ID))
 
     def start(self) -> UvcOverhead:
         if self._on_info is not None:
@@ -229,14 +249,21 @@ def overhead_stream(
     namespace: str | None = None,
     *,
     on_jpeg=None,
+    on_image=None,
     on_info=None,
     on_depth=None,
     on_depth_info=None,
     on_error=None,
 ):
     """The rig's overhead stream, not started: ``start``, ``close``, ``error`` and ``failures``.
-    ValueError for a rig whose USB camera has no calibrated lens."""
+    ValueError for a rig whose USB camera has no calibrated lens, and for ``on_image`` on a rig
+    with the Conduit stream, whose frames arrive as JPEGs."""
     if rig.overhead_device is None:
+        if on_image is not None:
+            raise ValueError(
+                "the rig has no overhead_device: the Conduit stream's frames arrive as JPEGs, "
+                "with no direct path"
+            )
         from maker_arm_lab.real import ros
 
         return ros.ConduitSubscriber(
@@ -257,6 +284,7 @@ def overhead_stream(
         Pinhole.from_ros_k(*rig.overhead_size, rig.overhead_k),
         rig.overhead_dist,
         on_jpeg=on_jpeg,
+        on_image=on_image,
         on_info=on_info,
         on_error=on_error,
     )

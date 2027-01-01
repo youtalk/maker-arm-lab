@@ -269,6 +269,7 @@ class ViewWarp:
         )
         """The view's extent in source pixels, the larger axis."""
         self._samples: dict[tuple[int, int], tuple] = {}  # per frame (height, width)
+        self._cv_maps: dict[tuple[int, int], tuple] = {}  # ``apply_cv``'s, per frame size
 
     def jpeg_reduce(self) -> int:
         """The largest JPEG DCT reduction (1, 2, 4 or 8) that keeps at least one source pixel
@@ -282,15 +283,7 @@ class ViewWarp:
         with its width. Raises ValueError on a frame that is not 3-channel or whose height
         does not follow its width by the source's aspect ratio (within the one pixel a
         reduced decode rounds), which would otherwise sample the wrong pixels silently."""
-        if image.ndim != 3 or image.shape[2] != 3:
-            raise ValueError(f"expected an (H, W, 3) frame, got shape {image.shape}")
-        h_img, w_img = image.shape[:2]
-        scale = w_img / self.source_size[0]
-        if abs(h_img - self.source_size[1] * scale) >= 1.0:
-            raise ValueError(
-                f"a {w_img}x{h_img} frame is not a uniform scale of the "
-                f"{self.source_size[0]}x{self.source_size[1]} source"
-            )
+        h_img, w_img, scale = self._scale_of(image)
         if (h_img, w_img) not in self._samples:
             self._samples[h_img, w_img] = self._sample_points(h_img, w_img, scale)
         corners, fx, gx, fy, gy, invalid = self._samples[h_img, w_img]
@@ -301,6 +294,53 @@ class ViewWarp:
         s, n = self.supersample, self.size
         out = out.reshape(n, s, n, s, -1).mean(axis=(1, 3))
         return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+    def _scale_of(self, image: np.ndarray) -> tuple[int, int, float]:
+        """The frame's height and width and its scale against the source; ``apply``'s
+        ValueError."""
+        if image.ndim != 3 or image.shape[2] != 3:
+            raise ValueError(f"expected an (H, W, 3) frame, got shape {image.shape}")
+        h_img, w_img = image.shape[:2]
+        scale = w_img / self.source_size[0]
+        if abs(h_img - self.source_size[1] * scale) >= 1.0:
+            raise ValueError(
+                f"a {w_img}x{h_img} frame is not a uniform scale of the "
+                f"{self.source_size[0]}x{self.source_size[1]} source"
+            )
+        return h_img, w_img, scale
+
+    def apply_cv(self, image: np.ndarray) -> np.ndarray:
+        """``apply`` through OpenCV (the ``real`` group), for the cameras' threads: the same
+        sample points and the same rule at the frame's edge, blended by OpenCV's bilinear remap
+        and averaged per output pixel, in under a millisecond where ``apply`` takes 20 ms and
+        more. OpenCV reads a sample at a point rounded to 1/32 of a pixel and rounds every
+        sample to a level. On a camera's picture a pixel so differs from ``apply``'s by one
+        level at most; where neighbouring pixels differ widely it differs by up to about 2 % of
+        their contrast (4 levels on noise). ``image`` is uint8, and the ValueError is
+        ``apply``'s."""
+        import cv2
+
+        h_img, w_img, scale = self._scale_of(image)
+        if (h_img, w_img) not in self._cv_maps:
+            # ``_sample_points`` takes a sample up to half a pixel outside the frame from the
+            # edge pixel and blacks out the rest. A coordinate held at the edge reads the
+            # edge pixel too, and ``keep`` blacks out the same samples.
+            x, y = self._su * scale - 0.5, self._sv * scale - 0.5
+            valid = (x >= -0.5) & (x <= w_img - 0.5) & (y >= -0.5) & (y <= h_img - 0.5)
+            maps = cv2.convertMaps(
+                np.clip(x, 0.0, w_img - 1.0).astype(np.float32),
+                np.clip(y, 0.0, h_img - 1.0).astype(np.float32),
+                cv2.CV_16SC2,
+            )
+            keep = None if valid.all() else np.repeat(255 * valid.astype(np.uint8)[..., None], 3, 2)
+            self._cv_maps[h_img, w_img] = (*maps, keep)
+        map_xy, map_frac, keep = self._cv_maps[h_img, w_img]
+        out = cv2.remap(np.ascontiguousarray(image), map_xy, map_frac, cv2.INTER_LINEAR)
+        if keep is not None:
+            cv2.bitwise_and(out, keep, dst=out)
+        if self.supersample == 1:
+            return out
+        return cv2.resize(out, (self.size, self.size), interpolation=cv2.INTER_AREA)
 
     def _sample_points(self, h_img: int, w_img: int, scale: float) -> tuple:
         """``apply``'s gathers in an (h_img, w_img) frame, which depend only on the homography

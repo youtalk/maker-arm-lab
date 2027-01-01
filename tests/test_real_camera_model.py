@@ -374,6 +374,44 @@ def test_the_cached_warp_is_byte_identical_to_the_uncached_one():
         assert np.array_equal(warp.apply(image), _uncached_apply(warp, image))
 
 
+def _waves(shape):
+    """A picture whose neighbouring pixels are alike, as a camera's are."""
+    rows, cols = np.mgrid[0 : shape[0], 0 : shape[1]]
+    waves = [np.sin(cols / p) * np.cos(rows / q) for p, q in ((40, 31), (23, 57), (61, 19))]
+    return (120 + 90 * np.stack(waves, axis=-1)).astype(np.uint8)
+
+
+def test_the_opencv_warp_is_the_numpy_warp_within_a_level_on_a_picture():
+    """And within 2 % of the contrast on noise, the worst case for a blend: every neighbour
+    differs. Where samples fall outside the frame, the two black out the same pixels."""
+    pytest.importorskip("cv2")
+    rng = np.random.default_rng(11)
+    for camera_pose in (_real_camera(), _real_camera(roll_deg=20.0, f=REAL_F * 2)):
+        warp = overhead_warp(*camera_pose)
+        for shape in ((480, 640, 3), (240, 320, 3), (480, 640, 3), (60, 80, 3)):
+            for image, most, mean in (
+                (_waves(shape), 1, 0.3),
+                (rng.integers(0, 256, shape, dtype=np.uint8), 6, 0.8),
+            ):
+                want, got = warp.apply(image), warp.apply_cv(image)
+                assert got.shape == (224, 224, 3) and got.dtype == np.uint8
+                diff = np.abs(got.astype(int) - want.astype(int))
+                assert diff.max() <= most and diff.mean() < mean, (shape, diff.max(), diff.mean())
+                assert np.array_equal(got.any(axis=2), want.any(axis=2))
+    assert 0.0 < warp.coverage < 1.0  # the second warp left the frame
+
+
+def test_the_opencv_warp_takes_what_the_numpy_warp_takes():
+    pytest.importorskip("cv2")
+    warp = ViewWarp(np.diag([2.0, 2.0, 1.0]), (640, 480), size=32, supersample=1)
+    frame = np.random.default_rng(3).integers(0, 256, (480, 640, 3), dtype=np.uint8)
+    view = frame[:, ::-1]  # not contiguous
+    assert np.abs(warp.apply_cv(view).astype(int) - warp.apply(view).astype(int)).max() <= 6
+    for shape in ((480, 640), (480, 640, 4), (480, 600, 3)):
+        with pytest.raises(ValueError):
+            warp.apply_cv(np.zeros(shape, dtype=np.uint8))
+
+
 def test_jpeg_reduce_keeps_a_source_pixel_per_sample_point():
     real, real_pose = _real_camera()
     assert overhead_warp(real, real_pose).jpeg_reduce() == 1  # about 360 px across the view

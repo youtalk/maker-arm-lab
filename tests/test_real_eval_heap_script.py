@@ -416,6 +416,53 @@ def test_build_world_checks_the_desk_before_it_connects_the_arm():
     assert body.index("dynamics = load_model(args)") < connect
 
 
+def test_the_direct_camera_path_needs_a_usb_overhead_camera():
+    parse = real_eval_heap.parse_args
+    usb = RigConfig(overhead_device="/dev/video9")
+    assert parse(ARGS).camera_path == "jpeg"  # as every run so far
+    real_eval_heap.check_camera_path(parse(ARGS), RigConfig())
+    real_eval_heap.check_camera_path(parse([*ARGS, "--camera_path", "direct"]), usb)
+    with pytest.raises(EvalFailure) as err:
+        real_eval_heap.check_camera_path(parse([*ARGS, "--camera_path", "direct"]), RigConfig())
+    assert err.value.reason == "camera_path" and "overhead_device" in err.value.detail
+    tree = ast.parse(SCRIPT.read_text())
+    build = next(n for n in tree.body if getattr(n, "name", None) == "build_world")
+    body = [ast.unparse(statement) for statement in build.body]
+    connect = next(i for i, text in enumerate(body) if "connect_arm(" in text)
+    assert body.index("check_camera_path(args, config)") < connect
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_the_camera_path_picks_the_overhead_callback_and_both_warps(monkeypatch, direct):
+    from maker_arm_lab.real import sources, uvc
+
+    heard = {}
+
+    class Stream:
+        def start(self):
+            return self
+
+        def close(self):
+            pass
+
+    def stream(rig, namespace, **callbacks):
+        heard["overhead"] = sorted(name for name, call in callbacks.items() if call is not None)
+        return Stream()
+
+    def wrist(device, camera, warp, dist, fast=False):
+        heard["wrist_fast"] = fast
+        return Stream()
+
+    monkeypatch.setattr(uvc, "overhead_stream", stream)
+    monkeypatch.setattr(sources, "UvcWrist", wrist)
+    closers = []
+    rig = RigConfig(overhead_device="/dev/video9", wrist_device="/dev/video8")
+    real_eval_heap.open_sources(rig, "/conduit", closers, None, direct)
+    frames = "on_image" if direct else "on_jpeg"
+    assert heard["overhead"] == sorted([frames, "on_info", "on_depth", "on_depth_info", "on_error"])
+    assert heard["wrist_fast"] is direct and len(closers) == 2
+
+
 def test_a_daemons_arm_needs_its_jaw_opening():
     args = real_eval_heap.parse_args(ARGS)
     for jaw_open in (None, 0.0, 39.8, math.nan):
@@ -559,6 +606,7 @@ def test_a_finished_episode_prints_ok_with_the_real_block_and_releases(
     assert code == 0 and len(tokens) == 1 and tokens[0].startswith("EVAL_OK ")
     payload = json.loads(tokens[0][len("EVAL_OK ") :])
     assert payload["real"]["graded"] is False and "plain_ms" in payload["real"]["ticks"]
+    assert payload["real"]["camera_path"] == "jpeg"
     written = json.loads(out.read_text())
     assert math.isnan(payload["perception"].pop("marker_error_mm"))
     assert math.isnan(written["perception"].pop("marker_error_mm"))

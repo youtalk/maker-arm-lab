@@ -285,6 +285,13 @@ def build_parser() -> argparse.ArgumentParser:
         "release, where the arm waits for it",
     )
     parser.add_argument("--namespace", default="/conduit")
+    parser.add_argument(
+        "--camera_path",
+        choices=("jpeg", "direct"),
+        default="jpeg",
+        help="jpeg: each overhead frame goes through a JPEG, and the views are warped in numpy. "
+        "direct (a USB overhead camera only): no JPEG on the way, both warps through OpenCV",
+    )
     parser.add_argument("--max_wall_minutes", type=float, default=None)
     parser.add_argument(
         "--release",
@@ -315,7 +322,9 @@ def parse_args(argv=None):
     return args
 
 
-def open_sources(rig, namespace: str, closers: list, view):
+def open_sources(rig, namespace: str, closers: list, view, direct: bool = False):
+    """The rig's two image sources, started. ``direct`` (``--camera_path direct``) takes the
+    overhead frames with no JPEG on their way and warps both cameras through OpenCV."""
     from maker_arm_lab.core.cameras import WRIST_FOV_DEG
     from maker_arm_lab.real.camera_model import Pinhole, Pose, quat_matrix, wrist_warp
     from maker_arm_lab.real.sources import ConduitOverhead, UvcWrist
@@ -335,7 +344,7 @@ def open_sources(rig, namespace: str, closers: list, view):
     subscriber = overhead_stream(
         rig,
         namespace,
-        on_jpeg=overhead.on_jpeg,
+        **({"on_image": overhead.on_image} if direct else {"on_jpeg": overhead.on_jpeg}),
         on_info=overhead.on_info,
         on_depth=overhead.on_depth,
         on_depth_info=overhead.on_depth_info,
@@ -347,7 +356,7 @@ def open_sources(rig, namespace: str, closers: list, view):
     else:
         wrist_camera = Pinhole.from_ros_k(*rig.wrist_size, rig.wrist_k)
         warp = wrist_warp(wrist_camera, quat_matrix(rig.wrist_rot).T)
-    wrist = UvcWrist(rig.wrist_device, wrist_camera, warp, rig.wrist_dist).start()
+    wrist = UvcWrist(rig.wrist_device, wrist_camera, warp, rig.wrist_dist, fast=direct).start()
     closers.append(wrist.close)
     return overhead, wrist
 
@@ -392,6 +401,15 @@ def check_desk(rig) -> None:
             "desk_z",
             f"the rig's desk_z is {rig.desk_z}; it is the desk top's z in the arm's base frame in "
             f"m, from -{DESK_DROP_MAX_M} to 0",
+        )
+
+
+def check_camera_path(args, config) -> None:
+    """Only a USB overhead camera has frames to take with no JPEG on their way."""
+    if args.camera_path == "direct" and config.overhead_device is None:
+        raise EvalFailure(
+            "camera_path",
+            "--camera_path direct needs a USB overhead camera, and the rig has no overhead_device",
         )
 
 
@@ -542,6 +560,7 @@ def build_world(args, world: dict) -> None:
     served = POLICIES[args.policy]
     config = RigConfig.from_json(Path(args.rig).expanduser()) if args.rig else RigConfig()
     check_desk(config)
+    check_camera_path(args, config)
     check_jaw(args, config)
     check_tag(config, args.without)
     check_wrist(config, args.without)
@@ -564,7 +583,8 @@ def build_world(args, world: dict) -> None:
     check_worker_calls(client.serves, args.without)
     arm = world["arm"] = connect_arm(args, config, dynamics)
     start_arm(arm, config.zeros)
-    overhead, wrist = open_sources(config, args.namespace, world["closers"], view)
+    direct = args.camera_path == "direct"
+    overhead, wrist = open_sources(config, args.namespace, world["closers"], view, direct)
     world["overhead"] = overhead
     env = RealEnv(
         arm,
@@ -631,6 +651,7 @@ def real_block(args, world: dict) -> dict:
         "worker_id": world.get("worker_id"),
         "without": args.without,
         "look_ahead": args.look_ahead,
+        "camera_path": args.camera_path,
         "marker": marker_block(env),
         "ticks": tick_summary(env.ticks.ticks),
         "stale_pauses": {
