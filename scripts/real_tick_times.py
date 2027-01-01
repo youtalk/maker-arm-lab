@@ -15,7 +15,9 @@ For every period over ``--late_ms`` the script says which of two things happened
 
 - ``ran long``: the tick before it ended after the deadline. The replies of that tick that took
   ``--slow_ms`` longer than the motor's usual time (its median over the file), or did not
-  come, are named.
+  come, are named. So is the rest of the tick when it took that much longer than usual: the
+  time that is in ``work`` and in no reply. Some ticks also ask one motor for its faults and
+  wait for that reply (each motor about four times a second): that wait is part of the rest.
 - ``woke late``: the tick before it ended in time, and the loop's thread started this one late
   all the same. Something kept the thread from its core; ``real_core_probe.py`` reads what.
 
@@ -29,8 +31,9 @@ each slow reply as held up on the host's side, between the adapter and the loop:
 answered in its usual time, and no reply of that tick could be seen before the slow one was.
 With a wait of W the tick goes on to the next motor after W, and the motors behind the hold-up
 wait in turn. It says how many ticks would still have taken longer than a period, and the
-longest. A motor that itself answers late is not in this model: its reply would meet the next
-motor's on the bus, so W must stay well over every motor's own time.
+longest. The rest of the tick stays as measured, a slow reply to a fault query too. A motor
+that itself answers late is not in this model: its reply would meet the next motor's on the
+bus, so W must stay well over every motor's own time.
 
 It judges nothing but its own reading: TICKS_FAIL means that a file could not be read or holds
 fewer than two loop rows. Standard library only, for the system's python3. Prints TICKS_OK or
@@ -140,11 +143,27 @@ def slow_replies(reply: list | None, usual: list, slow_ms: float) -> list[dict]:
     return out
 
 
-def read_late(before: dict, row: dict, period_ms: float, usual: list, slow_ms: float) -> dict:
+def rest_of(row: dict, reply_wait_ms: float) -> float | None:
+    """The part of a tick's time that is in no reply: the state it read, the controller, and
+    the fault query of the ticks that send one. None where the row does not say."""
+    if row["work"] is None or not row["reply"]:
+        return None
+    return row["work"] - sum(reply_wait_ms if x is None else x for x in row["reply"])
+
+
+def read_late(
+    before: dict,
+    row: dict,
+    period_ms: float,
+    usual: list,
+    slow_ms: float,
+    rest: tuple[float | None, float | None] = (None, None),
+) -> dict:
     """What the two rows around a late period say. ``ran_past_ms`` is how long after this
     tick's deadline the tick before it ended, ``late_ms`` how long after the deadline this tick
-    started."""
-    out: dict = {"late_ms": row["late"], "work_before_ms": before["work"]}
+    started. ``rest`` is the rest of the tick before and the usual rest: it is kept, as
+    ``rest``, where it took ``slow_ms`` longer than usual."""
+    out: dict = {"late_ms": row["late"], "work_before_ms": before["work"], "rest": None}
     if row["late"] is None or before["work"] is None or before["late"] is None:
         return {**out, "reading": ["not said"], "ran_past_ms": None, "slow": []}
     ran_past = before["late"] + before["work"] - period_ms
@@ -155,6 +174,9 @@ def read_late(before: dict, row: dict, period_ms: float, usual: list, slow_ms: f
         reading.append("woke late")
     out.update(ran_past_ms=round(ran_past, 3), reading=reading or ["no trace"])
     out["slow"] = slow_replies(before["reply"], usual, slow_ms) if ran_past > TOL_MS else []
+    took, base = rest
+    if ran_past > TOL_MS and took is not None and base is not None and took > base + slow_ms:
+        out["rest"] = {"ms": round(took, 3), "usual_ms": round(base, 3)}
     return out
 
 
@@ -187,6 +209,8 @@ def read_file(path: Path, args) -> dict:
         raise ValueError(f"{path}: fewer than two loop rows")
     usual = usual_replies(rows)
     timed = [r for r in rows if r["work"] is not None]
+    rests = [x for x in (rest_of(r, args.reply_wait_ms) for r in timed) if x is not None]
+    usual_rest = statistics.median(rests) if rests else None
     out: dict = {"file": str(path), "rows": len(rows), "dropped": dropped, "timed": len(timed)}
     out["seconds"] = round(rows[-1]["t"] - rows[0]["t"], 3)
     periods, late = [], []
@@ -198,7 +222,8 @@ def read_file(path: Path, args) -> dict:
         if period > args.late_ms:
             event = {"tick": row["tick"], "t": row["t"], "period_ms": round(period, 3)}
             event["unix"] = None if offset is None else round(offset + row["t"], 6)
-            event.update(read_late(before, row, args.period_ms, usual, args.slow_ms))
+            rest = (rest_of(before, args.reply_wait_ms), usual_rest)
+            event.update(read_late(before, row, args.period_ms, usual, args.slow_ms, rest))
             late.append(event)
     if not periods:
         raise ValueError(f"{path}: no two rows of neighbouring ticks")
@@ -251,13 +276,15 @@ def clock(unix: float | None, t: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(whole // 1000)) + f".{whole % 1000:03d}"
 
 
-def motors(slow: list[dict]) -> str:
+def motors(slow: list[dict], rest: dict | None = None) -> str:
     parts = []
     for row in slow:
         if row["ms"] is None:
             parts.append(f"J{row['motor']} none")
         else:
             parts.append(f"J{row['motor']} {row['ms']:.2f} ms (usual {row['usual_ms']:.2f})")
+    if rest:
+        parts.append(f"the rest of the tick {rest['ms']:.2f} ms (usual {rest['usual_ms']:.2f})")
     return ", ".join(parts) or "no reply stands out"
 
 
@@ -298,7 +325,7 @@ def show(one: dict, args) -> None:
             text += f" (started {event['late_ms']:.2f} ms late; the tick before took "
             text += f"{event['work_before_ms']:.2f} ms"
             if "ran long" in event["reading"]:
-                text += f": {motors(event['slow'])}"
+                text += f": {motors(event['slow'], event['rest'])}"
             text += ")"
         print(text)
     if len(one["late"]) > SHOWN:

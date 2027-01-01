@@ -19,8 +19,9 @@ T0 = 1_798_000_000.0
 
 def daemon_file(path, events=None, n=400, timed=True, pairs=True):
     """A file of ``n`` ticks at 5 ms. ``events`` maps a tick to what happens in it: ``reply``
-    (motor from 1 -> ms, or None for a reply that never comes) makes that tick longer, and
-    ``wake`` (ms) makes the loop's thread start that tick late. The loop behaves as the
+    (motor from 1 -> ms, or None for a reply that never comes) makes that tick longer, ``poll``
+    (ms) is the time of a fault query's reply in that tick, which is in no motor's ``reply``,
+    and ``wake`` (ms) makes the loop's thread start that tick late. The loop behaves as the
     daemon's: a tick starts at its deadline or when the tick before ended, whichever is later,
     and is back on the grid after it. With ``timed`` False the rows are a daemon's before the
     three times."""
@@ -33,7 +34,7 @@ def daemon_file(path, events=None, n=400, timed=True, pairs=True):
         reply = list(USUAL)
         for motor, took in event.get("reply", {}).items():
             reply[motor - 1] = took
-        spent = sum(3.0 if x is None else x for x in reply)
+        spent = sum(3.0 if x is None else x for x in reply) + event.get("poll", 0.0)
         row = {"k": "l", "t": start, "tick": tick, "clamped": False}
         if timed:
             row.update(late=start - deadline, work=(spent + 0.03) * 1e-3)
@@ -85,6 +86,7 @@ def test_a_late_period_is_read_as_a_long_tick_or_a_late_wake_up(tmp_path):
     assert long_tick["reading"] == ["ran long"] and long_tick["period_ms"] == pytest.approx(6.63)
     assert long_tick["late_ms"] == pytest.approx(1.63) and long_tick["ran_past_ms"] == 1.63
     assert long_tick["slow"] == [{"motor": 6, "ms": 3.9, "usual_ms": 0.4}]
+    assert long_tick["rest"] is None  # the 0.03 ms beside the replies are as always
     assert long_tick["unix"] == pytest.approx(T0 + 0.002 + long_tick["t"])
     assert woke["reading"] == ["woke late"] and woke["slow"] == []
     assert woke["late_ms"] == pytest.approx(2.0) and woke["ran_past_ms"] == pytest.approx(-1.87)
@@ -96,6 +98,20 @@ def test_a_late_period_is_read_as_a_long_tick_or_a_late_wake_up(tmp_path):
     assert sixth["motor"] == 6 and sixth["slow"] == 2 and sixth["none"] == 0
     assert sixth["median"] == 0.4 and sixth["most"] == 3.9
     assert one["replies"][2]["none"] == 1 and one["replies"][2]["slow"] == 0
+
+
+def test_a_long_tick_with_no_slow_reply_names_the_rest_of_the_tick(tmp_path):
+    events = {50: {"poll": 0.4}, 100: {"poll": 3.0}}  # a fault query's reply: usual, then slow
+    path = daemon_file(tmp_path / "arm.jsonl", events, n=200)
+    one = ticks.read_file(path, _args())
+    assert [e["tick"] for e in one["late"]] == [101]
+    event = one["late"][0]
+    assert event["reading"] == ["ran long"] and event["slow"] == []
+    assert event["rest"] == {"ms": pytest.approx(3.03), "usual_ms": pytest.approx(0.03)}
+    code, lines, shown = _run("--telemetry", str(path))
+    assert code == 0 and _token(lines[0])["readings"] == {"ran long": 1}
+    said = "the tick before took 6.13 ms: the rest of the tick 3.03 ms (usual 0.03))"
+    assert said in shown.stdout
 
 
 def test_a_shorter_wait_is_modelled_as_a_hold_up_on_the_hosts_side():
