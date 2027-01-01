@@ -1409,6 +1409,7 @@ class Cycle:
     lift_logp: list | None = None
     carry_logp: list | None = None
     swept: int | None = None  # the swept count of the grasp the selector chose (grasp.Grasp)
+    not_there: bool = False  # ``_wrist_look``: a rig's wrist camera saw that the target is gone
     flat_hold: int = 0  # ``lift_limit``: steps in a row held with no rise begun
     shut_low: float = math.inf  # m, the pick point's lowest height since the jaws closed
     lift_seen: bool = False  # the census read the cycle's first lift (detector or carry)
@@ -2317,7 +2318,8 @@ def backend_of(env):
 def _wrist_look(st: EnvState, env, rig, i: int, pick, row, late: bool = False) -> None:
     """``wrist_fix``: take a wrist look at the cycle's target if ``look_due`` says so, and set
     the serving row from it (``wrist_row``). ``row`` is the target row served at selection. A
-    miss or a covered target keeps the serving row as it is. ``late`` lets a wrist camera with
+    miss or a covered target keeps the serving row as it is, and a rig's perceiver says whether
+    the part is gone (``forget``), which ends the cycle on the next step. ``late`` lets a wrist camera with
     ``ask`` answer on a later step, and the hand goes on meanwhile."""
     c = st.cycle
     due = look_due(c, pick, row if c.serving_row is None else c.serving_row)
@@ -2338,6 +2340,9 @@ def _wrist_look(st: EnvState, env, rig, i: int, pick, row, late: bool = False) -
     st.counts["wrist_covered"] += covered
     st.counts["wrist_misses"] += look is None and not covered
     if look is None:
+        forget = getattr(st.perceiver, "forget", None)
+        if forget is not None and not covered:
+            c.not_there = forget(c.first_close_at is not None)
         return
     c.serving_row = wrist_row(row, look, c.seen_yaw)
     st.counts["wrist_shift_mm"] += 1e3 * math.hypot(look[0] - row[0], look[1] - row[1])
@@ -3202,6 +3207,8 @@ def rollout(
                     step - c.start_step, lifted, d.holding, lift_budget
                 ):
                     reason = "lift_budget"
+                if reason is None and c.not_there and not d.holding:
+                    reason = "not_there"
                 if reason is None and stall_end and stall_ends(c.closed_empty, lifted, d.holding):
                     reason = "stall_end"  # booked as a budget end
                 if reason is None and look_ahead is not None and lifted and d.holding:

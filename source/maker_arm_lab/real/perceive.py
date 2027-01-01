@@ -232,6 +232,8 @@ class RealPerceiver:
         """The size in each slot of the last perceive call. The loop perceives only to select, so
         through a cycle these are the ones its target was selected from."""
         self._seen: list[Detection] = []
+        self._kept: list[Detection] = []
+        """Those of ``_seen`` that the last look did not show, because the arm hid their places."""
         self._unseen = np.True_
         """The points of the area (``Hidden.area``) that no look has seen since something may have come
         to lie there. A place that a look saw empty stays empty while the last cycle let go of its part
@@ -275,6 +277,20 @@ class RealPerceiver:
             self.backend.env.trip("boxes", str(err))
         view.put_scene((), self._box_poses)
 
+    def forget(self, tried: bool) -> bool:
+        """The wrist camera found nothing at the target's place. True: the part is taken for gone, and
+        the next look reads every place again. So it is when that place came from memory, because the
+        arm hid it in the last look, or when the jaws closed there before (``tried``). A part in plain
+        view stays: the wrist look misses one in 25. On 2027-01-01 the hand pushed a brick aside and
+        then went down at its old place five times in two tries, while the wrist camera found nothing
+        six times."""
+        place = self.backend.env.marker_points[0].tolist()
+        if not tried and not any(_near(d, [place]) for d in self._kept):
+            return False
+        self._seen = [d for d in self._seen if not _near(d, [place])]
+        self._unseen = np.True_
+        return True
+
     def put_off(self) -> bool:
         """Put the next look off if the arm still hides most of what no look of the streak saw. It
         takes the arm's place of this step and the camera's of the last look, and no picture."""
@@ -316,9 +332,10 @@ class RealPerceiver:
         # A part under the arm is unknown, not gone: it stays where the last look saw it, unless
         # it was the target (the frozen marker) of a cycle that lifted it.
         gone = [self.backend.env.marker_points[0].tolist()] if self.took else []
-        seen += [
+        self._kept = [
             d for d in self._seen if hidden(d) and not _near(d, [*gone, *(s.centre for s in seen)])
         ]
+        seen += self._kept
         self.not_parts += sum(hidden(d) for d in named)
         detections = [replace(d, sim_index=j) for j, d in enumerate(seen[: self.backend.num_slots])]
         empty = not detections and not self._seen
