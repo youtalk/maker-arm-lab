@@ -43,6 +43,9 @@ def test_the_tip_is_over_the_part_before_the_hand_goes_down(off, lag):
     assert low and max(abs(p[0] - ROW[0]) for p in low) < trim.IN_PLACE
     assert counts["trim_waits"] == 1 and not counts["trim_timeouts"] and not counts["trim_limited"]
     assert abs(hand.x + off) < trim.IN_PLACE
+    (row,) = hand.descents
+    assert row["x"] == pytest.approx(1e3 * hand.x, abs=0.06) and abs(row["left_x"]) < 2.0
+    assert row["y"] == row["left_y"] == 0.0 and 1 < row["steps"] <= trim.WAIT_STEPS
     assert min(hand.open_at) < 0.011 and not hand.busy  # open until it is down, and not longer
 
 
@@ -61,13 +64,23 @@ def test_the_wait_ends_and_the_trim_stays_in_its_limit():
     assert trim.WAIT_STEPS - 1 <= waited <= trim.WAIT_STEPS + 1
 
 
-@pytest.mark.parametrize(("lowest", "depth"), [(0.005, ROW[2]), (0.004, 0.004)])
-def test_an_arm_that_stands_high_still_reaches_the_policys_depth(lowest, depth):
+@pytest.mark.parametrize("lowest", [0.005, 0.002, -0.004])
+def test_the_tip_goes_to_the_parts_middle_and_no_lower(lowest):
     path, hand, _ = _descend(0.005, up=0.004, lowest=lowest)
-    assert hand.z == pytest.approx(-0.004) and min(p[2] for p in path) == pytest.approx(depth)
+    assert hand.z == pytest.approx(-0.004) and min(p[2] for p in path) == pytest.approx(ROW[2])
 
 
-@pytest.mark.parametrize(("wanted", "sent"), [(0.005, -0.001), (0.002, -0.001), (-0.003, -0.003)])
+def test_the_command_stays_up_while_the_part_is_held_until_the_hand_left():
+    _, hand, _ = _descend(0.0, lowest=-0.004)
+    sent = []
+    for z in (-0.004, -0.004, -0.002, 0.010, 0.030, 0.100, 0.001):  # a hold, a lift, a low place
+        want = (ROW[0], ROW[1], z)
+        sent.append(z + hand(want, (ROW[0], ROW[1], z), ROW, False)[2])
+    assert min(sent[:3]) >= ROW[2] - 1e-9 and sent[5] == pytest.approx(0.100, abs=0.003)
+    assert sent[6] < ROW[2] - 0.002
+
+
+@pytest.mark.parametrize(("wanted", "sent"), [(0.005, -0.001), (0.002, -0.001), (-0.003, -0.001)])
 def test_the_trim_takes_the_command_no_lower_than_its_floor(wanted, sent):
     # An arm that stood 6 mm high in the wait, and follows its command on the way down.
     hand, heights = trim.Trim(Counter()), []
@@ -121,7 +134,7 @@ def test_the_rollout_records_the_switches_and_its_arm_stands_beside_its_command(
     env.close()
     block = payload["inference"]["loop"]
     assert block["snap_measured"] is True and block["arm_error"] == 1.0
-    assert set(trim.COUNTS) <= set(payload["perception"])
+    assert set(trim.COUNTS) <= set(payload["perception"]) and payload["trims"] == [[]]
     # A hand in the air: 3 mm outward and 3 mm up, and nothing from the rule.
     assert seen and all(math.hypot(x, y) < 0.0165 and z == trim.OFF_UP for x, y, z in seen)
 

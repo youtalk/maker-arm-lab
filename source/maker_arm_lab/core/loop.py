@@ -4126,6 +4126,8 @@ def rollout(
         }
     if level is not None:
         payload["level_desk_unsolved"] = level.unsolved
+    if snap_measured:
+        payload["trims"] = [t.descents for t in trims]
     return payload
 
 
