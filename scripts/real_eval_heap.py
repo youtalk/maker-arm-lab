@@ -294,6 +294,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="take the next selection's overhead picture while the arm carries, and not at the "
         "release, where the arm waits for it",
     )
+    parser.add_argument(
+        "--late_look",
+        action="store_true",
+        help="let the hand go on while the picture of the release is read, and not stand for it",
+    )
     parser.add_argument("--namespace", default="/conduit")
     parser.add_argument(
         "--camera_path",
@@ -707,6 +712,7 @@ def build_world(args, world: dict) -> None:
         env.cfg.num_bricks,
         read_lift="lift" not in args.without,
         ahead=args.look_ahead,
+        late=args.late_look,
     )
     if bricks is None:
         env.perception_backend.warm_up()
@@ -753,6 +759,7 @@ def real_block(args, world: dict) -> dict:
         "worker_id": world.get("worker_id"),
         "without": args.without,
         "look_ahead": args.look_ahead,
+        "late_look": args.late_look,
         "camera_path": args.camera_path,
         "row_grid": args.row_grid,
         "marker": marker_block(env),

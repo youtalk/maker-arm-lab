@@ -622,6 +622,78 @@ def test_a_backend_that_looks_ahead_is_asked_at_each_step_of_a_carry(monkeypatch
     assert len(asked) > 20 and set(asked) == {(True, True)} and not dropped
 
 
+class _PlaysOn(_Teacher):
+    """The teacher as the policy, and the flags that it got on each step."""
+
+    def __init__(self, env, factory):
+        super().__init__(env, factory)
+        self.flags = []
+
+    def step(self, state, wrist, overhead, context=None, anchor=None, replan=None, play_on=None):
+        self.flags.append((bool(replan[0]), play_on is not None and bool(play_on[0])))
+        return super().step(state, wrist, overhead, context, anchor)
+
+
+LATE = {"perceived": True, "select_at_release": True, "release_gap": True, "replan_on_switch": True}
+
+
+def _late_rollout(backend=None, **kwargs):
+    env, rig = _env_and_rig()
+    _place(env, SPREAD)
+    if backend is not None:
+        env.perception_backend = backend
+    policy = _PlaysOn(env, rig.oracle_factory)
+    payload = _rollout(env, rig, policy, **LATE, **kwargs)
+    env.close()
+    return payload, "".join("r" if r else "p" if p else "." for r, p in policy.flags)
+
+
+def test_the_hand_goes_on_while_the_look_after_a_stow_is_read():
+    """``late_look``: from each stow on the policy plays its last chunk for N steps, and the new
+    target comes right after them. A new chunk is asked for at the same step."""
+    payload, flags = _late_rollout(late_look=12)
+    ep = payload["episodes"][0]
+    assert ep["cycle_reasons"] == ["placed", "placed", "stowed"] and ep["bricks_stowed"] == 3
+    assert payload["inference"]["loop"]["late_look"] == 12
+    assert flags[0] == "r" and flags.count("p" * 12 + "r") == 2 and flags.count("p") == 2 * 12
+    plain, flags = _late_rollout()
+    assert "late_look" not in plain["inference"]["loop"] and "p" not in flags
+
+
+def test_a_look_after_the_rigs_own_release_is_waited_for():
+    """A carry that went over to the rig ends at its retreat. What the policy has left then is a plan
+    from before the handoff, and it shut the jaws and sank by 28 mm over nothing (2027-01-01)."""
+    handoff = {"carry_guard": True, "guard_margin": 0.2, "release_handoff": True}
+    payload, flags = _late_rollout(late_look=12, **handoff)
+    rows = payload["episodes"][0]["cycle_census"]
+    assert [row["handoff"] for row in rows[:2]] == ["placed", "placed"], rows
+    assert "p" not in flags
+
+
+def test_a_rigs_backend_says_itself_when_its_look_is_in():
+    """``real.perceive.RealPerception.ask_look``: the loop asks at each step after a stow until the
+    answer is in, and at no other step."""
+
+    class Rig(loop.SimPerception):
+        left = 5
+
+        def ask_look(self, env, rig, i):
+            self.left = self.left - 1 if self.left else 5
+            return not self.left
+
+    payload, flags = _late_rollout(Rig((0.0, 0.0, 0.0)))
+    assert payload["episodes"][0]["bricks_stowed"] == 3
+    assert flags.count("p" * 4 + "r") == 2 and "late_look" not in payload["inference"]["loop"]
+
+
+@pytest.mark.parametrize("off", [{"late_look": -1}, {"late_look": 5, "replan_on_switch": False}])
+def test_a_late_look_needs_the_replan_flag(off):
+    env, rig = _env_and_rig()
+    with pytest.raises(loop.EvalFailure, match="late_look"):
+        _rollout(env, rig, _PlaysOn(env, rig.oracle_factory), **(LATE | off))
+    env.close()
+
+
 class _ScriptedHold:
     """A hold detector that reads nothing: it holds on the rollout's steps 10 to 14 and never
     lifts, so its hold ends with no lift on step 15."""

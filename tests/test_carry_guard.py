@@ -675,6 +675,7 @@ def test_the_supervisor_forwards_the_switch_and_its_cache_key_records_it(tmp_pat
         "rake_cap": 0,
         "retry_noise_at": 0,
         "carry_limit": 0,
+        "late_look": 0,
         **ge.LOOP_MARGINS,
     }
     served = {"n_action_steps": 50, "temporal_ensemble_coeff": None}

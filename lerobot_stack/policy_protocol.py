@@ -94,12 +94,14 @@ CONTEXT_DTYPE = "float32"
 ANCHOR_KEY = "anchor"
 REPLAN_KEY = "replan"
 RETRY_KEY = "retry"
+PLAY_ON_KEY = "play_on"
 PROMPT_KEY = "prompt"
 # The optional fixed-shape arrays beside the observation, per sample like OBS_SCHEMA.
 OPTIONAL_SCHEMA = {
     ANCHOR_KEY: ((6,), "float32"),  # the previous clamped arm command
     REPLAN_KEY: ((), "bool"),  # which envs replan from this observation
     RETRY_KEY: ((), "bool"),  # which envs are in retry mode
+    PLAY_ON_KEY: ((), "bool"),  # which envs play what they have, with no new forward
     PROMPT_KEY: ((), "int16"),  # each env's subtask id
 }
 

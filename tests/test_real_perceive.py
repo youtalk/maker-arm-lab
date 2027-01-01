@@ -722,6 +722,22 @@ def test_a_look_ahead_that_fails_holds_the_arm_at_the_selection(rig_parts):
     assert env.holds == 1
 
 
+def test_the_hand_goes_on_while_the_look_after_a_stow_is_read(rig_parts):
+    worker, env, backend, rig = _ahead(rig_parts, delay_s=0.2)
+    assert backend.ask_look(env, rig, 0) and _looks(worker) == 0  # off: the selection takes it
+    perceiver, backend.late, rig.at = backend.perceiver(1, 0, {}), True, "box"
+    env.arm, started = ["the arm at the release"], time.monotonic()
+    assert not backend.ask_look(env, rig, 0) and time.monotonic() - started < 0.1
+    env.arm = ["the arm on its way"]
+    while not backend.ask_look(env, rig, 0):
+        time.sleep(0.01)
+    assert time.monotonic() - started > 0.15 and env.holds == 0
+    look = backend.overhead(env, rig, 0)
+    assert look.arm == ["the arm at the release"] and _looks(worker) == 1
+    assert _places(perceiver.perceive(dataclasses.replace(look, arm=[]))) == [(0.2, 0.0)]
+    assert _looks(worker) == 1 and backend._ahead is None
+
+
 def test_without_the_switch_no_look_is_taken_ahead(rig_parts):
     worker, env, backend, rig = _ahead(rig_parts)
     backend.ahead, rig.at = False, "box"

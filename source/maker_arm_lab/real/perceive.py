@@ -482,11 +482,14 @@ class RealPerception:
         num_slots: int,
         read_lift: bool = True,
         ahead: bool = False,
+        late: bool = False,
     ):
         self.env, self.client, self.num_slots = env, client, int(num_slots)
         self.read_lift = read_lift
         self.ahead = ahead
         """Whether the next selection's picture is taken while the arm carries (``look_ahead``)."""
+        self.late = late
+        """Whether the arm goes on while the look after a stow is read (``ask_look``)."""
         self._pool = ThreadPoolExecutor(1)
         self._ahead: OverheadLook | None = None
         self._call: Future | None = None
@@ -553,10 +556,24 @@ class RealPerception:
             for p, c, side in zip(pick, env.rig.tray_centre, env.rig.tray_interior)
         ):
             return
+        self._send(env, rig, i)
+
+    def _send(self, env, rig, i: int) -> None:
+        """Take the picture of the next look now, with the arm's place in it, and let the worker read
+        it while the arm goes on."""
         self._settle()
         look = self._picture(env, rig, i)
         call = self.submit("parts", look.header, look.arrays)
         self._ahead = replace(look, arm=env.overhead_arm(), reply=call)
+
+    def ask_look(self, env, rig, i: int) -> bool:
+        """Whether the next look can be taken without a wait. The loop asks at each step from the
+        release on. The first time the picture goes out, and then the hand goes on until the answer is
+        in. In run 12 of the first arm (2027-01-01) the hand stood over the box for it, 1.2 s."""
+        if self.late and self._ahead is None:
+            self.env.ticks.note_perception()
+            self._send(env, rig, i)
+        return self._ahead is None or self._ahead.reply.done()
 
     def drop_look(self) -> None:
         """Forget the look taken ahead: the carry lost its part, which now lies somewhere else."""

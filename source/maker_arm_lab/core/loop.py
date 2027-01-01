@@ -317,6 +317,13 @@ server reads a row's id only when it refills that row's queue, so the switch nev
 flag and the chunk in play keeps its latched jaw (MS7i review C6). A policy that ignores the key
 is served the same steps; the ``inference`` block records the switch only when on.
 
+``late_look`` N (under ``perceived`` with a policy and ``replan_on_switch``; 0 is off) lets the hand go
+on while the look after a stow is read. A rig's look takes a second, and the arm stood over the box for
+it. Now the picture is taken at the release as before, and the policy plays the rows of its last chunk
+until the answer is in (``play_on``: it starts no forward, which would share the GPU with the look).
+Only then the next target is chosen. In the simulator the answer takes N steps. A rig's backend
+(``RealPerception.ask_look``) says itself when it is in, and needs no N.
+
 ``obs_delay`` O (MS7j readiness suite; 0 is off) hands the policy each env's camera frames
 from O control steps before, the real overhead frames' 91 to 114 ms. At each
 policy call the loop keeps the unstamped wrist and overhead frames, writes the frame from O calls
@@ -1467,6 +1474,8 @@ class EnvState:
     look_since: int | None = None  # the step a streak of empty selections began (look_again)
     took: bool = False  # ``perceived``: the last cycle lifted something
     put: bool = False  # and let go of it over a box
+    plays_on: bool = False  # ``late_look``: the policy's own chunk reaches past that release
+    early: tuple | None = None  # ``late_look``: the step its answer is in at, and the answer
     wrist: perception.WristCamera | None = None  # ``wrist_fix``: this env's wrist look
     forces: list[float] = field(default_factory=list)  # MS7d: N, each approach step's force
     events: Counter = field(default_factory=Counter)  # MS7f: EVENT_NAMES this episode ran
@@ -2412,11 +2421,8 @@ def _count_blocked(st: EnvState) -> None:
         st.counts["hold_blocked_cycles"] += st.cycle.hold_blocked == 1
 
 
-def _perceived_scene(st: EnvState, env, rig, i: int, k: int):
-    """``perceived``: perceive env ``i`` and hand the selector the detections: the scene with
-    one slot per part (``PerceivedState.scene``), the perceived sizes and closing axes, and the
-    failure and rake counts by position. Returns the state and the scene. Under
-    ``marker_bias`` every centre is first corrected by the gripper marker's estimate."""
+def _look(st: EnvState, env, rig, i: int):
+    """``perceived``: what env ``i``'s perceiver sees now."""
     # a rig's perceiver keeps the parts that the arm hides, and the places that it saw empty
     st.perceiver.took, st.perceiver.put = st.took, st.put
     state = st.perceiver.perceive(backend_of(env).overhead(env, rig, i))
@@ -2424,6 +2430,16 @@ def _perceived_scene(st: EnvState, env, rig, i: int, k: int):
         st.marker.look(rig.pick_point(i).tolist())
         state = st.marker.correct(state)
         st.counts["marker_looks"] += 1
+    return state
+
+
+def _perceived_scene(st: EnvState, env, rig, i: int, k: int):
+    """``perceived``: perceive env ``i`` and hand the selector the detections: the scene with
+    one slot per part (``PerceivedState.scene``), the perceived sizes and closing axes, and the
+    failure and rake counts by position. Returns the state and the scene. Under
+    ``marker_bias`` every centre is first corrected by the gripper marker's estimate."""
+    state = _look(st, env, rig, i) if st.early is None else st.early[1]
+    st.early = None
     sel = st.selector
     sel.parts = state.parts(k)
     sel.sizes = torch.tensor([p.size for p in sel.parts], dtype=torch.float32)
@@ -2485,6 +2501,7 @@ def _close_cycle(
     _book_census(st, cycle, reason)
     st.took = cycle.lift_detected or cycle.carried
     st.put = st.took and reason in PUT_REASONS
+    st.plays_on = st.put and cycle.handoff is None
     if books_failure(ok, cycle.target, stowed, book_miss) and scene is not None:
         st.selector._mark_failure(scene, cycle.target)
     st.cycle = None
@@ -2565,6 +2582,7 @@ def rollout(
     arm_error: float = 0.0,
     clear_enough: float = 0.0,
     carry_limit: int = 0,
+    late_look: int = 0,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
 
@@ -2760,6 +2778,12 @@ def rollout(
         raise EvalFailure("guard_margin", "must be a finite margin of 0 m or more")
     if carry_limit < 0 or (carry_limit and not carry_guard):
         raise EvalFailure("carry_limit", "is 0 steps or more and hands over as carry_guard does")
+    if late_look < 0 or (late_look and not (perceived and replan_on_switch and policy is not None)):
+        raise EvalFailure(
+            "late_look", "is 0 steps or more and needs perceived, a policy and replan_on_switch"
+        )
+    if late_look and (box_empty or stretch or getattr(env, "tray_refill", False)):
+        raise EvalFailure("late_look", "looks before an event between two cycles moves parts")
     if guard_margin != GUARD_BOX_MARGIN_M and not carry_guard:
         raise EvalFailure("guard_margin", "is carry_guard's margin: it needs carry_guard")
     if not 0.0 < square_above < math.inf or (square_above != SQUARE_ABOVE and not square_wrist):
@@ -3027,6 +3051,8 @@ def rollout(
         switches["clear_enough"] = float(clear_enough)
     if carry_limit:
         switches["carry_limit"] = int(carry_limit)
+    if late_look:
+        switches["late_look"] = int(late_look)
     if clear_first:
         switches["clear_first"] = True
     if overhang_guard:
@@ -3036,6 +3062,7 @@ def rollout(
         if final:
             switches["vote_weights"]["stage"] = "final"
     replan = torch.zeros(num_envs, dtype=torch.bool)  # envs whose row changed since the last step
+    play_on = torch.zeros(num_envs, dtype=torch.bool)  # ``late_look``: envs whose look is out
     smooth = Blend(blend, lambda q: commanded_pick(rig.ik, q)[2]) if blend else None
     trims = [trim.Trim(st.counts, glide) for st in states]
     # The pick point's last GATE_WINDOW + 1 heights per env, the gate's descent read.
@@ -3069,6 +3096,16 @@ def rollout(
     max_steps = int(env.max_episode_length)
     # A rig takes the next selection's picture during the carry, where a selection costs a stop.
     look_ahead = getattr(backend_of(env), "look_ahead", None) if perceived else None
+    ask_look = getattr(backend_of(env), "ask_look", None) if perceived else None
+
+    def look_is_out(st: EnvState, i: int) -> bool:
+        """``late_look``: whether env ``i`` still waits for the look that it took at the release."""
+        if ask_look is not None:
+            return not ask_look(env, rig, i)
+        if late_look and st.early is None:
+            st.early = (step + late_look, _look(st, env, rig, i))
+        return st.early is not None and step < st.early[0]
+
     step = 0
     while step < max_steps and not tracker.all_done:
         if (time.monotonic() - started) / 60.0 > max_wall_minutes:
@@ -3208,6 +3245,10 @@ def rollout(
                 if not ready:
                     st.select_wait_steps += 1
                     continue
+            if st.plays_on and st.look_since is None and look_is_out(st, i):
+                st.counts["late_look_steps"] += 1
+                play_on[i] = True
+                continue
             # A rig's look takes a second and holds the arm, which must move on to uncover the area.
             every = getattr(env, "look_again_every", 1)
             if st.look_since is not None and (step - st.look_since) % every:
@@ -3409,6 +3450,8 @@ def rollout(
                 state = level.state(torch.from_numpy(state)).numpy()
                 context = None if context is None else level.rows(context)
             extra = {"replan": replan.numpy().copy()} if replan_on_switch else {}
+            if late_look or bool(play_on.any()):
+                extra["play_on"] = play_on.numpy().copy()
             if retry_noise_at:  # each env's retry mode, which lasts to its cycle's end
                 retrying = [st.cycle is not None and st.cycle.retry_at is not None for st in states]
                 extra["retry"] = torch.tensor(retrying, dtype=torch.bool).numpy()
@@ -3424,6 +3467,7 @@ def rollout(
             if level is not None:
                 policy_action = level.command(policy_action)
             replan.zero_()
+            play_on.zero_()
             if triggers is not None:
                 grip_open = grip_open_flags(policy_action[:, 6], gripper_mode, close_below)
                 triggers.offer(env, rig, states, tracker, grip_open, held, pos, ordinal, step)

@@ -425,6 +425,13 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         "0 off",
     )
     parser.add_argument(
+        "--late_look",
+        type=int,
+        default=0,
+        help="with --perceived and --replan_on_switch: the look after a stow is read for N steps "
+        "while the policy plays its last chunk on, as on a rig (core.loop); 0 off",
+    )
+    parser.add_argument(
         "--guard_margin",
         type=float,
         default=GUARD_BOX_MARGIN_M,
@@ -817,6 +824,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             arm_error=args.arm_error,
             clear_enough=args.clear_enough,
             carry_limit=args.carry_limit,
+            late_look=args.late_look,
             obs_delay=stress.obs_delay,
         )
         payload["parts_split"] = args.parts_split

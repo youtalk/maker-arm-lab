@@ -385,10 +385,10 @@ payload's inference block under "loop", and the cache matches on them. ``carry_g
 ``pi05_prompt`` and ``release_handoff`` (MS7i), ``snap_measured`` and ``glide`` are recorded only when
 on, so a payload without one ran with it off. The last three reach the client through
 --client_flags."""
-LOOP_SETTINGS = ("rake_cap", "retry_noise_at", "carry_limit")
+LOOP_SETTINGS = ("rake_cap", "retry_noise_at", "carry_limit", "late_look")
 """The heap loop's integer settings, recorded and matched like the switches; 0 is off.
-``retry_noise_at`` (MS7h) and ``carry_limit`` reach the client through --client_flags, as
---replan_on_switch does, and are recorded only when on."""
+``retry_noise_at`` (MS7h), ``carry_limit`` and ``late_look`` reach the client through
+--client_flags, as --replan_on_switch does, and are recorded only when on."""
 LOOP_MARGINS = {
     "guard_margin": 0.010,
     "level_desk": 0.0,
