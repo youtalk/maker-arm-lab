@@ -119,6 +119,23 @@ def test_the_overhang_band_skips_the_interior_parts_over_the_top_and_box_walls()
     assert not grasp.under_overhang(torch.tensor([x, -0.135, 0.0048]), w, ())
 
 
+def test_enough_free_space_lets_the_narrow_side_win():
+    # Run 7 of the first arm: 35 mm free on the long side of the blue 2x4, 30 mm on the short one.
+    def turned(deg):
+        half = math.radians(deg) / 2
+        return torch.tensor([math.cos(half), 0.0, 0.0, math.sin(half)])
+
+    rows = ((BRICK, 0.215, -0.029, 0.0048, turned(39)), (BRICK, 0.220, 0.030, 0.0048, turned(-19)))
+    sizes, pos, quat = _heap(*rows)
+    both = torch.tensor([True, True])
+    off = grasp.rank_grasps(sizes, pos, quat, both)
+    on = grasp.rank_grasps(sizes, pos, quat, both, clear_enough=0.020)
+    assert off[0].part == 1 and off[0].width > 0.030
+    assert on[0].width < 0.017 and grasp.select_grasp(on) == on[0]
+    assert min(g.clearance for g in on[:1]) > 0.020  # under it the freer side still wins
+    assert [g for g in on if g.clearance < 0.020] == [g for g in off if g.clearance < 0.020]
+
+
 def test_the_grace_holds_only_a_lifted_cycle_under_the_guard():
     for holding in (True, False):
         for lifted in (True, False):

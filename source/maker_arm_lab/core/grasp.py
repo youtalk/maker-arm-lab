@@ -561,6 +561,7 @@ def rank_grasps(
     walls: Sequence[Wall] = (),
     hold_band: float = JAW_HOLD_BAND,
     clear_first: bool = False,
+    clear_enough: float = 0.0,
 ) -> list[Grasp]:
     """Every grasp of every candidate part with its clearance, best first.
 
@@ -578,6 +579,10 @@ def rank_grasps(
     only 3 of 83 had a clear option in the ranked top 8, all of them in the top band. The rank
     picks the target part, so the switch changes the part, not only its grasp. Off, the order
     is the one above: the key's first item is False on every grasp.
+
+    ``clear_enough`` (the heap loop's ``--clear_enough``, m; 0 is off) counts every clearance over it as
+    equal. In run 7 of the first arm (2026-12-31) a lone 2x4 had 35 mm free on its long side and 30
+    mm on its short one, and the long side won.
     """
     _, hz = neighbor_extents(sizes, quat)
     prints = [footprint(sizes[b], pos[b], quat[b]) for b in range(sizes.shape[0])]
@@ -598,7 +603,7 @@ def rank_grasps(
             clear_first and g.swept > 0,
             -math.floor(g.height / HEIGHT_BAND),
             g.swept,
-            -g.clearance,
+            -min(g.clearance, clear_enough or math.inf),
             g.width,
         )
     )

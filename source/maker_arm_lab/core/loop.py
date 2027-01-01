@@ -283,6 +283,15 @@ targets. So the policy sees and commands the tool as over its own desk, and the 
 view of the parts is the one it knows. M is the height that the rig believes. The ``inference``
 block records it only when on.
 
+``snap_measured`` (with ``pick_snap``; off by default) trims the command near the desk until the
+MEASURED pick point is over the part, and keeps the hand up and the jaws open until then
+(``core.trim.Trim``): an arm that stands beside its command lands a finger on the part otherwise.
+It reads the joint angles that the arm reports, no contact and no part pose but the served row.
+``arm_error`` S (0 is off) gives the simulated arm that error, S times the first arm's
+(``core.trim.stand_off``). ``clear_enough`` M (m; 0 is off) ranks every free space over M as equal
+in the perceived selector, so that the narrower side of a part wins (``grasp.rank_grasps``). The
+``inference`` block records each only when on.
+
 ``record_all`` (MS7i, with a policy, desk boxes, the continuous gripper, a served target row
 and an env built with ``record_all``) records every frame of the episode, the policy's, a
 handoff's and a rake's too, not only a takeover's. On each step it computes each live env's
@@ -328,7 +337,7 @@ from functools import partial
 
 import torch
 
-from maker_arm_lab.core import checker, desk_boxes, grasp, layout, oracle, perception
+from maker_arm_lab.core import checker, desk_boxes, grasp, layout, oracle, perception, trim
 from maker_arm_lab.core.blend import Blend
 from maker_arm_lab.core.checker import HELD_MIN_FORCE, held_brick_from_forces
 from maker_arm_lab.core.dagger_loop import CLOSED_NO_PINCH_STEPS, DECLINE_COOLDOWN, trigger_reason
@@ -2520,6 +2529,9 @@ def rollout(
     level_desk: float = 0.0,
     square_above: float = SQUARE_ABOVE,
     blend: float = 0.0,
+    snap_measured: bool = False,
+    arm_error: float = 0.0,
+    clear_enough: float = 0.0,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
 
@@ -2593,6 +2605,8 @@ def rollout(
     it needs ``square_wrist``.
     ``blend`` smooths the policy's arm rows (``core.blend``), a Gaussian's sigma in control steps. It
     needs a policy whose ``step`` takes ``ahead`` and leaves the rows after its own in ``ahead``.
+    ``snap_measured``, ``arm_error`` and ``clear_enough`` are the module docstring's: the first
+    needs ``pick_snap``, the last ``perceived``, and the two numbers are 0 or more.
     ``record_all`` (MS7i) is the module docstring's; it needs a policy, desk boxes, the
     continuous gripper, a served target row and the env's recorder with ``record_all``.
     ``pi05_prompt`` (MS7i) is the module docstring's; it needs a policy and a served target row,
@@ -2716,6 +2730,12 @@ def rollout(
         raise EvalFailure("square_above", "is a height over 0 m for square_wrist and needs it")
     if not 0.0 <= blend < math.inf or (blend and policy is None):
         raise EvalFailure("blend", "is a sigma of 0 or more control steps and needs a policy")
+    if snap_measured and not pick_snap:
+        raise EvalFailure("snap_measured", "trims pick_snap's command: it needs pick_snap")
+    if not 0.0 <= arm_error < math.inf:
+        raise EvalFailure("arm_error", "is a scale of 0 or more")
+    if not 0.0 <= clear_enough < math.inf or (clear_enough and not perceived):
+        raise EvalFailure("clear_enough", "is a space of 0 m or more and needs perceived")
     if release_handoff and not carry_guard:
         raise EvalFailure(
             "release_handoff", "hands carry_guard's rim steps to the rig: it needs carry_guard"
@@ -2889,6 +2909,7 @@ def rollout(
             st.selector.knows_destinations = False
             st.selector.box_filter_xy = box_filter_xy
             st.selector.clear_first = clear_first
+            st.selector.clear_enough = clear_enough
             st.selector.overhang_guard = overhang_guard
             if box_walls:
                 # L9: the grasp model and the rake also read the perceived boxes' walls.
@@ -2958,6 +2979,12 @@ def rollout(
         switches["square_above"] = float(square_above)
     if blend:
         switches["blend"] = float(blend)
+    if snap_measured:
+        switches["snap_measured"] = True
+    if arm_error:
+        switches["arm_error"] = float(arm_error)
+    if clear_enough:
+        switches["clear_enough"] = float(clear_enough)
     if clear_first:
         switches["clear_first"] = True
     if overhang_guard:
@@ -2968,6 +2995,7 @@ def rollout(
             switches["vote_weights"]["stage"] = "final"
     replan = torch.zeros(num_envs, dtype=torch.bool)  # envs whose row changed since the last step
     smooth = Blend(blend, lambda q: commanded_pick(rig.ik, q)[2]) if blend else None
+    trims = [trim.Trim(st.counts) for st in states]
     # The pick point's last GATE_WINDOW + 1 heights per env, the gate's descent read.
     pick_z_hist = [deque(maxlen=GATE_WINDOW + 1) for _ in range(num_envs)]
     # The roll command each env received on the last step, ``square_wrist``'s rate read.
@@ -3472,8 +3500,15 @@ def rollout(
                             thin=thin_snap,
                             jaw_gap=measured_gap if snap_closed else None,
                         )
-                        if any(c.snap):
-                            snapped = snapped_arm(rig.ik, action_cpu[i, :6], c.snap)
+                        shift = c.snap
+                        if snap_measured:
+                            want = [float(a) + b for a, b in zip(cmd, c.snap)]
+                            live = snap_window(picks[i], row) and not held_so_far
+                            more = trims[i](want, picks[i], row, live)
+                            shift = tuple(a + b for a, b in zip(c.snap, more))
+                            hold_open = hold_open or trims[i].busy
+                        if any(shift):
+                            snapped = snapped_arm(rig.ik, action_cpu[i, :6], shift)
                             if snapped is not None:
                                 action_cpu[i, :6] = snapped.to(action_cpu.dtype)
                                 c.snapped_steps += 1
@@ -3829,6 +3864,13 @@ def rollout(
                     recorder.negate_actor(i, ordinal[i])
                     states[i].takeovers_failed += 1
                     env.oracle_actor[i] = 0
+        if arm_error:  # the arm stands beside what it was told, and no rule above knows
+            for i in range(num_envs):
+                x, y, z = commanded_pick(rig.ik, clamped[i, :6]).tolist()
+                off = trim.stand_off((x, y, z + level_desk), arm_error)
+                beside = snapped_arm(rig.ik, clamped[i, :6], off)
+                if beside is not None:
+                    clamped[i, :6] = beside.to(clamped.dtype)
         _, _, terminated, truncated, _ = env.step(clamped.to(env.device))
         if record_all or pi05_prompt:  # the width each frame recorded (a takeover's: the rig's)
             sub_width = [float(w) for w in ctx_target[:, 5]]
@@ -4062,6 +4104,7 @@ def rollout(
                 + (MISSED_LIFT_COUNTS if missed_lift else ())
                 + (CARRY_VOTE_COUNTS if carry_votes else ())
                 + (OVERHANG_COUNTS if overhang_guard else ())
+                + (trim.COUNTS if snap_measured else ())
             },
             # The MS7g census: the category order of the cycle rows' log probabilities.
             **({"logp_order": list(class_names)} if classifier is not None else {}),

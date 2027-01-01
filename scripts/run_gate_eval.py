@@ -377,20 +377,28 @@ LOOP_SWITCHES = (
     *MS7G_SWITCHES,
     "pi05_prompt",
     "release_handoff",
+    "snap_measured",
 )
 """The heap loop's protocol switches (core.loop.rollout); the client records them in the
 payload's inference block under "loop", and the cache matches on them. ``carry_guard`` (MS7g),
-``pi05_prompt`` and ``release_handoff`` (MS7i) are recorded only when on, so a payload without
-one ran with it off. ``release_handoff`` reaches the client through --client_flags."""
+``pi05_prompt`` and ``release_handoff`` (MS7i) and ``snap_measured`` are recorded only when on, so
+a payload without one ran with it off. The last two reach the client through --client_flags."""
 LOOP_SETTINGS = ("rake_cap", "retry_noise_at")
 """The heap loop's integer settings, recorded and matched like the switches; 0 is off.
 ``retry_noise_at`` (MS7h) reaches the client through --client_flags, as --replan_on_switch does,
 and is recorded only when on."""
-LOOP_MARGINS = {"guard_margin": 0.010, "level_desk": 0.0, "square_above": 0.040, "blend": 0.0}
+LOOP_MARGINS = {
+    "guard_margin": 0.010,
+    "level_desk": 0.0,
+    "square_above": 0.040,
+    "blend": 0.0,
+    "arm_error": 0.0,
+    "clear_enough": 0.0,
+}
 """The heap loop's float settings and their defaults, recorded only off the default and matched
 like the switches. ``guard_margin`` (MS7h) reaches the client through --client_flags; its default
-is ``core.loop.GUARD_BOX_MARGIN_M``, copied and pinned by the test. ``level_desk`` and
-``blend`` are 0 when off. The default of ``square_above`` is a copy of
+is ``core.loop.GUARD_BOX_MARGIN_M``, copied and pinned by the test. ``level_desk``, ``blend``,
+``arm_error`` and ``clear_enough`` are 0 when off. The default of ``square_above`` is a copy of
 ``core.loop.SQUARE_ABOVE``, pinned by the test."""
 PERCEPTION_KNOBS = (
     "pos",

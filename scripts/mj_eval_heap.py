@@ -241,6 +241,26 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         "sigma in control steps, 0 off; needs the pi0.5 server",
     )
     parser.add_argument(
+        "--snap_measured",
+        action="store_true",
+        help="with --pick_snap: trim the command near the desk until the measured pick point is "
+        "over the part, and keep the hand up until then (core.trim)",
+    )
+    parser.add_argument(
+        "--arm_error",
+        type=float,
+        default=0.0,
+        help="the simulated arm stands beside its command, this many times as far as the first real "
+        "arm (core.trim.stand_off); 0 off",
+    )
+    parser.add_argument(
+        "--clear_enough",
+        type=float,
+        default=0.0,
+        help="with --perceived: the free space in meters over which every grasp counts as equally "
+        "free, so that the narrower side wins; 0 off",
+    )
+    parser.add_argument(
         "--scripted_place",
         action="store_true",
         help="MS7a fallback: at the cycle's first hold plus a 5 cm lift the teacher resumes at "
@@ -496,6 +516,12 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         parser.error("--square_above is a height over 0 m for --square_wrist and needs it")
     if not 0.0 <= args.blend < math.inf or (args.blend and args.oracle_driver):
         parser.error("--blend is a sigma of 0 or more control steps and needs --server")
+    if args.snap_measured and not args.pick_snap:
+        parser.error("--snap_measured trims --pick_snap's command and needs it")
+    if not 0.0 <= args.arm_error < math.inf:
+        parser.error("--arm_error is a scale of 0 or more")
+    if not 0.0 <= args.clear_enough < math.inf or (args.clear_enough and not args.perceived):
+        parser.error("--clear_enough is a space of 0 m or more and needs --perceived")
     if not 0.0 <= args.level_desk < math.inf or (args.level_desk and args.oracle_driver):
         parser.error("--level_desk is a drop of 0 m or more and serves a policy, not the oracle")
     if args.release_handoff and not args.carry_guard:
@@ -770,6 +796,9 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             level_desk=args.level_desk,
             square_above=args.square_above,
             blend=args.blend,
+            snap_measured=args.snap_measured,
+            arm_error=args.arm_error,
+            clear_enough=args.clear_enough,
             obs_delay=stress.obs_delay,
         )
         payload["parts_split"] = args.parts_split

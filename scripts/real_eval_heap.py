@@ -175,6 +175,16 @@ class Served:
     """What its forward may add to a tick's cap (``pacing.over_cap``)."""
 
 
+SERVED_MOVING_SWITCHES = {
+    **SERVED_PI05_SWITCHES,
+    "blend": 1.5,
+    "snap_measured": True,
+    "close_gate": True,
+    "clear_enough": 0.020,
+}
+"""What the moving forward adds: the smoothed rows, and since run 7 of the first arm (2026-12-31) the
+three rules against a finger on top of the brick. There the arm stood 5 to 9 mm beside its command, the
+jaws closed in the air in four of nine descents, and the long side of a lone 2x4 was the target."""
 POLICIES = {
     "act_s": Served(SERVED_INFERENCE, SERVED_SWITCHES),
     "pi05_rig": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "rig_view", PI05_FORWARD_S),
@@ -182,7 +192,7 @@ POLICIES = {
     "pi05_left": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "left_view", PI05_FORWARD_S),
     "pi05_right": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "right_view", PI05_FORWARD_S),
     "pi05_right_moving": Served(
-        SERVED_PI05_MOVING, {**SERVED_PI05_SWITCHES, "blend": 1.5}, "right_view", PI05_FORWARD_S
+        SERVED_PI05_MOVING, SERVED_MOVING_SWITCHES, "right_view", PI05_FORWARD_S
     ),
 }
 

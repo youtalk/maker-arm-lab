@@ -257,6 +257,7 @@ class HeapOracle(oracle.EnvOracle):
         # selectors (``grasp.rank_grasps``'s ``clear_first``, ``grasp.under_overhang``); the
         # teacher keeps both off. ``overhang_refused`` counts the parts the last scan refused.
         self.clear_first = False
+        self.clear_enough = 0.0
         self.overhang_guard = False
         self.overhang_refused = 0
         self.cycle_parts: list[int] = []
@@ -394,6 +395,7 @@ class HeapOracle(oracle.EnvOracle):
             self.walls,
             self.hold_band,
             self.clear_first,
+            self.clear_enough,
         )
 
     def _push_heading(self, center: tuple[float, float]) -> float:
