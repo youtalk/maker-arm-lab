@@ -246,6 +246,11 @@ The heap contexts are wider:
 
 Heap shards also carry `obs/images/overhead_depth` (uint16 millimeters, 0 is a hole), `obs/target_part`, `obs/context_box`, a `parts` attribute and `initial_state/destination_bin`. The overhead image carries a white marker on the target part.
 
+Two flags of `mj_generate_batch.py` change how the teacher moves. Both are off by default.
+
+- `--flow` lets a leg start before the one before it has ended, so the arm stops only where the jaws close and open. Without it each leg runs from rest to rest. LIFT then walks at `--descend_speed` too.
+- `--wrist_max_deg D` picks with the wrist roll at or under D degrees where a branch of the arm allows it. The jaws are the same after a half turn, so 45 loses no heading. Use it where the cable on the wrist has slack to one side only.
+
 `scripts/heap_yield_read.py` sums a set of `*.meta.json` sidecars into the phase A read.
 
 ```bash

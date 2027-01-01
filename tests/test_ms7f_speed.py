@@ -77,7 +77,7 @@ def test_the_descend_pace_scales_descend_alone_and_bad_values_are_refused(capsys
     assert mj_eval_heap.parse_args([]).descend_speed == 1.0
     default = inspect.signature(oracle_runtime.OracleRig).parameters["descend_speed"].default
     assert default == 1.0
-    rig = SimpleNamespace(transport_speed=4.0, descend_speed=2.0, oracles=[None])
+    rig = SimpleNamespace(transport_speed=4.0, descend_speed=2.0, oracles=[None], flow=False)
     rig.oracles[0] = SimpleNamespace(draw=SimpleNamespace(gain_scale=1.0))
     for phase, pace in ((oracle.Phase.DESCEND, 2.0), (oracle.Phase.HOVER, 4.0)):
         goal = SimpleNamespace(phase=phase, max_steps=300)
@@ -194,6 +194,7 @@ def test_the_landing_budget_ends_a_noisy_descend_after_its_walk():
             unplanned=[False], holding=[False], plans=[[]], quiet=[0], device="cpu",
             previous_pick_point=[torch.tensor([0.2, 0.0, 0.05])], walk_steps=[40],
             steps_in_phase=[40 + since_walk], landing_steps=landing, net_stall=False,
+            flow=False,
             pick_point=lambda i: torch.tensor([0.2, 0.001, 0.05]),  # 1 mm a step: never quiet
         )  # fmt: skip
         return oracle_runtime.OracleRig._phase_result(rig, 0, goal)
@@ -262,6 +263,7 @@ def test_the_net_stall_ends_a_jittering_landing_and_not_a_slow_descent():
         rig = SimpleNamespace(
             unplanned=[False], holding=[False], plans=[[]], quiet=[0], device="cpu",
             previous_pick_point=[start], stall_window=[[start]], net_stall=net,
+            flow=False,
             landing_steps=0, steps_in_phase=[0],
         )  # fmt: skip
         rig.pick_point = lambda i: start + path[rig.steps_in_phase[0]]

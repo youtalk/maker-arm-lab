@@ -60,6 +60,7 @@ for the goals core.oracle builds from constants that are the same for every env 
 centers, RETREAT_POINT) to mean the same physical pose in every env.
 """
 
+import itertools
 import math
 import random
 
@@ -235,6 +236,26 @@ TRANSPORT_PHASES = frozenset(
         oracle.Phase.RETREAT,
     }
 )
+
+# The transport legs whose end is a point on the way: under `OracleRig.flow` the next leg starts
+# before they end. EXTEND is not one of them, the jaws open at its end.
+FLOW_PHASES = TRANSPORT_PHASES - {oracle.Phase.EXTEND}
+
+# The largest share of its walk a leg leaves to overlap the next.
+FLOW_MAX_SHARE = 0.5
+
+# HOVER leaves no more than this share of the DESCEND's walk. The DESCEND has then covered 68 % of
+# its way down from 0.10 to 0.13 m, so the jaws stand square over the part, 30 to 40 mm above the
+# grasp, before they come beside it.
+FLOW_DESCEND_SHARE = 0.6
+
+# m: LIFT hands over this far above its start at the earliest, over the walls and neighbours of the
+# tray and over LIFT_MIN_RISE, which the gate at its end reads.
+FLOW_LIFT_CLEAR_M = 0.065
+
+# m: how far the arm may trail its command where a leg hands over to the next. At the peak speed
+# of a transport leg it trails by about 15 mm; a jammed arm trails by more and the leg stays whole.
+FLOW_MAX_LAG_M = 0.03
 
 # Jaw-heading offsets a CARRY leg may end at when the held heading gives no walkable path,
 # tried in this order (see `OracleRig._plan_carry` for the measurement and for why moving the
@@ -523,8 +544,13 @@ class OracleRig:
         landing_steps: int = 0,
         net_stall: bool = False,
         near_tracking: bool = False,
+        flow: bool = False,
+        wrist_max: float | None = None,
     ):
         self.env = env
+        # The next leg starts before a FLOW_PHASES leg has ended, and what is left of that one is
+        # added to it (`_flows_on`). Off: every leg ends at rest.
+        self.flow = flow
         # MS7e rung B2: EXTEND leans toward its box (LEAN_AZIMUTH's note, `_leg_lean`).
         self.release_lean = release_lean
         # MS7e R12 T1: an EXTEND that would pass the base axis walks an arc (CARRY_MIN_RADIUS_M).
@@ -573,6 +599,11 @@ class OracleRig:
         self.tool_axis = torch.tensor(TOOL_AXIS_BODY, device=self.device)
         self.tool_axis_body = torch.tensor(TOOL_AXIS_BODY, dtype=torch.float64)
         self.ik = GlobalIK(base_z=getattr(env, "base_z", 0.0))
+        # The solvers HOVER asks in turn for the wrist's branch (`_plan_hover_ladder`). Under
+        # `wrist_max` the first keeps the wrist roll at or under that angle, rad.
+        self.hover_iks = [self.ik]
+        if wrist_max is not None:
+            self.hover_iks.insert(0, GlobalIK(base_z=self.ik.base_z, wrist_max=wrist_max))
         # Joint limits read once: identical for every env (same robot asset replicated), so
         # env 0's row is every env's row. The articulation's, not the URDF's, so the command
         # clamp and the watchdog agree with what the simulator will accept.
@@ -594,6 +625,11 @@ class OracleRig:
         self.plans: list[list[torch.Tensor]] = [[] for _ in range(self.num_envs)]
         self.walk_steps = [1] * self.num_envs
         self.walk_step = [0] * self.num_envs
+        # The offsets, one per coming control step, that the legs which ended early still have to
+        # walk (`_flows_on`), and the place in the plan without them: `q_cmd` while there are any
+        # is `q_plan` plus the first.
+        self.tails: list[list[torch.Tensor]] = [[] for _ in range(self.num_envs)]
+        self.q_plan = [q.clone() for q in self.q_cmd]
         self.unroll: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * self.num_envs
         # Where a desk-resting brick sits in `grasp_center` coordinates. Per env because the
         # descend ladder picks its own offset per rung (the offset balancing desk clearance
@@ -747,6 +783,8 @@ class OracleRig:
             if goal is None:
                 # DONE/ABANDON/idle envs coast: jaws open, arm holding its last joint target.
                 action[i, 6] = self._gripper_command(i, None)
+                if self.tails[i]:
+                    self._advance_plan(i)  # the last leg walks to its end
             else:
                 action[i, 6] = self._gripper_command(i, goal)
                 self._advance_plan(i)
@@ -868,17 +906,64 @@ class OracleRig:
     def _advance_plan(self, i: int) -> None:
         """Move the commanded joint target one control step along this phase's plan: the
         polyline point at the minimum-jerk fraction of the walk, the last waypoint exactly
-        on the final step, after which the plan is exhausted and the target holds there."""
+        on the final step, after which the plan is exhausted and the target holds there. The
+        tail of the legs before it is added (``_flows_on``)."""
+        plan, tail = self.plans[i], self.tails[i]
+        if not plan and not tail:
+            return
+        if plan:
+            self.walk_step[i] += 1
+            self.q_plan[i] = self._plan_point(i, self.walk_step[i])
+            if self.walk_step[i] >= self.walk_steps[i]:
+                self.plans[i] = []
+        self.q_cmd[i] = self.q_plan[i] + tail.pop(0) if tail else self.q_plan[i]
+
+    def _plan_point(self, i: int, step: int) -> torch.Tensor:
+        """The joint target of this phase's plan at control step ``step`` of its walk."""
         plan = self.plans[i]
-        if not plan:
-            return
-        self.walk_step[i] += 1
-        if self.walk_step[i] >= self.walk_steps[i]:
-            self.q_cmd[i] = plan[-1]
-            self.plans[i] = []
-            return
-        fraction = trajectory.min_jerk(self.walk_step[i] / self.walk_steps[i])
-        self.q_cmd[i] = trajectory.polyline_point(plan, fraction)
+        if step >= self.walk_steps[i]:
+            return plan[-1]
+        return trajectory.polyline_point(plan, trajectory.min_jerk(step / self.walk_steps[i]))
+
+    def _flows_on(self, i: int, goal: oracle.Goal) -> bool:
+        """Does this leg end now, its last steps still to walk, so that the next one overlaps it?
+
+        Each leg is a minimum-jerk walk from rest to rest, so a chain of them stops at every
+        joint. Here the next leg starts while this one still has some of its walk to go, planned
+        from where this one ends, and the command is the sum of the two: the next leg's point plus
+        what this one has left. Both terms are smooth, so the sum is, the arm no longer stops
+        between them, and the next leg still ends exactly on its own target once the tail is
+        walked.
+        """
+        if goal.phase not in FLOW_PHASES or not self.plans[i]:
+            return False
+        left = self.walk_steps[i] - self.walk_step[i]
+        most = FLOW_MAX_SHARE * self.walk_steps[i]
+        if goal.phase == oracle.Phase.HOVER:
+            down = goal.target_pos[2] - self.brick_start[i][2]
+            descend = self.oracles[i].descend_goal(goal.yaw)
+            most = min(
+                most,
+                FLOW_DESCEND_SHARE * self._leg_resolution(i, descend, distance=float(down))[1],
+            )
+        if left > most:
+            return False
+        commanded, _ = self._commanded_pick_pose(i, self.q_cmd[i])
+        to_go = goal.target_pos.double().cpu() - commanded
+        if goal.phase == oracle.Phase.LIFT and to_go[2] > oracle.LIFT_HEIGHT - FLOW_LIFT_CLEAR_M:
+            return False
+        if (commanded - self.pick_point(i).double().cpu()).norm().item() > FLOW_MAX_LAG_M:
+            return False
+        end = self.plans[i][-1]
+        rest = [self._plan_point(i, self.walk_step[i] + k) - end for k in range(1, left + 1)]
+        before = self.tails[i]
+        self.tails[i] = [
+            sum(t[k] for t in (rest, before) if k < len(t))
+            for k in range(max(len(rest), len(before)))
+        ]
+        self.q_plan[i] = end
+        self.plans[i] = []
+        return True
 
     def _command_noise(self, i: int) -> torch.Tensor | float:
         """Per-step joint jitter for this env's episode draw (spec section 2.3, Datagen-v0 DR).
@@ -1137,6 +1222,11 @@ class OracleRig:
                 return self._lift_result(i, outcome)
             return oracle.PhaseResult(outcome=outcome)
 
+        if self.flow and self._flows_on(i, goal):
+            if goal.phase == oracle.Phase.LIFT:
+                return self._lift_result(i, "converged")
+            return oracle.PhaseResult(outcome="converged")
+
         pos_err = (goal.target_pos.to(self.device) - self.pick_point(i)).norm().item()
         # Arrival means the whole planned leg was walked AND the arm is inside the phase's
         # own position tolerance. Requiring the plan to be exhausted is what makes
@@ -1336,7 +1426,7 @@ class OracleRig:
             )
         if goal.target_pos is None:
             return  # hold phase: keep commanding the joint target the last leg left
-        start = self.q_cmd[i]
+        start = self.q_plan[i] if self.tails[i] else self.q_cmd[i]
         if goal.phase is not oracle.Phase.RETREAT:
             self.unroll[i] = None
         elif self.unroll[i] is not None:
@@ -1665,14 +1755,18 @@ class OracleRig:
         taken, ``goal.target_pos[2]`` is moved down to it, because `_phase_result` grades
         HOVER's arrival against the goal and a hover walked to 0.10 m can never converge on a
         target at 0.13 m.
+
+        Under ``wrist_max`` the whole ladder is tried inside the wrist's window first. A pick near
+        the edge of the reach can have a hover there and no descend, and only the other half turn
+        takes it.
         """
         brick_z = float(self.brick_start[i][2].item())
         drawn = float(pick_to[2])
         heights = [drawn] + [brick_z + h for h in HOVER_HEIGHT_LADDER_M if brick_z + h < drawn]
-        for rung, z in enumerate(heights):
+        for ik, (rung, z) in itertools.product(self.hover_iks, enumerate(heights)):
             target = pick_to.clone()
             target[2] = z
-            plan = self._plan_hover(i, goal, start, target, heading)
+            plan = self._plan_hover(i, goal, start, target, heading, ik)
             if plan is None or not self._descend_plannable_from(i, plan[-1], goal, heading):
                 continue
             if rung > 0:
@@ -1702,7 +1796,7 @@ class OracleRig:
         self.commanded_tilt[i], self.walk_steps[i] = tilt, walk_steps
         return plan is not None
 
-    def _plan_hover(self, i, goal, start, pick_to, heading) -> list[torch.Tensor] | None:
+    def _plan_hover(self, i, goal, start, pick_to, heading, ik) -> list[torch.Tensor] | None:
         """The approach: solve the endpoint GLOBALLY, then interpolate in joint space.
 
         This is the one solve per pick attempt that CHOOSES a branch rather than following
@@ -1712,7 +1806,7 @@ class OracleRig:
         """
         self.pick_offset[i] = torch.tensor(PICK_OFFSET_MEASURED, device=self.device)
         target = self._target_for(pick_to, GRASP_TILT_RAD, heading, PICK_OFFSET_MEASURED[2])
-        solution = self.ik.solve(target, seed=start, restarts=HOVER_RESTARTS)
+        solution = ik.solve(target, seed=start, restarts=HOVER_RESTARTS)
         if solution is None:
             return None
         self.commanded_tilt[i] = GRASP_TILT_RAD
@@ -1773,8 +1867,13 @@ class OracleRig:
         """
         if heading_to is None:
             heading_to = heading_from
+        offset_from = float(self.pick_offset[i, 2].item())
         if offset_z is None:
-            offset_z = float(self.pick_offset[i, 2].item())
+            offset_z = offset_from
+        if not self.flow:
+            # A DESCEND on a rung with its own offset then starts with a step of that difference,
+            # up to 9 mm at the tip.
+            offset_from = offset_z
         arc = (
             self.carry_via
             and goal.phase == oracle.Phase.EXTEND
@@ -1797,7 +1896,7 @@ class OracleRig:
                 else pick_from + (pick_to - pick_from) * t,
                 float(tilt_from + (tilt_to - tilt_from) * float(t)),
                 float(heading_from + (heading_to - heading_from) * float(t)),
-                offset_z,
+                float(offset_from + (offset_z - offset_from) * float(t)),
                 float(lean_from + (lean_to - lean_from) * float(t)),
             )
             for t in torch.linspace(0.0, 1.0, count, dtype=torch.float64)
@@ -1830,16 +1929,20 @@ class OracleRig:
 
     def _interpolate(self, i, goal, start, end) -> list[torch.Tensor]:
         """Joint-space waypoints from ``start`` to ``end``, cut to this phase's budget."""
-        count, steps = self._leg_resolution(
-            i, goal, joint_change=float(torch.max(torch.abs(end - start)))
-        )
+        geometry = {"joint_change": float(torch.max(torch.abs(end - start)))}
+        if self.flow:
+            # Small joint changes can still carry the tip far: 140 mm in 10 steps, the sharpest
+            # leg of a flowing cycle. The tip's own pace then sets the walk.
+            ends = [self._commanded_pick_pose(i, q)[0] for q in (start, end)]
+            geometry["distance"] = float((ends[1] - ends[0]).norm())
+        count, steps = self._leg_resolution(i, goal, **geometry)
         self.walk_steps[i] = steps
         return [start + (end - start) * t for t in torch.linspace(0.0, 1.0, count).double()]
 
     def _leg_resolution(self, i: int, goal: oracle.Goal, **geometry: float) -> tuple[int, int]:
         """``leg_resolution`` for this env's episode draw, this phase's budget and pace."""
         speed_scale = self.transport_speed if goal.phase in TRANSPORT_PHASES else 1.0
-        if goal.phase == oracle.Phase.DESCEND:
+        if goal.phase == oracle.Phase.DESCEND or self.flow and goal.phase == oracle.Phase.LIFT:
             speed_scale = self.descend_speed
         return leg_resolution(
             goal.max_steps, self.oracles[i].draw.gain_scale, speed_scale=speed_scale, **geometry
@@ -1907,6 +2010,7 @@ class OracleRig:
             # anywhere. The trim starts clean: its accumulated bias belongs to the previous
             # episode's poses.
             self.q_cmd[i] = self.q_arm(i)
+            self.tails[i] = []
             self.trims[i].reset()
             self.plans[i] = []
             self.walk_steps[i] = 1
@@ -2006,6 +2110,7 @@ class OracleRig:
         self.commanded_lean[i] = LEAN_AZIMUTH
         self.pick_offset[i] = torch.tensor(PICK_OFFSET_MEASURED, device=self.device)
         self.q_cmd[i] = self.q_arm(i)
+        self.tails[i] = []
         self.trims[i].reset()
         self.plans[i] = []
         self.walk_steps[i] = 1
@@ -2150,6 +2255,7 @@ class OracleRig:
         self.goals[i] = None
         self.takeover_result[i] = stowed
         self.carries[i] = None
+        self.tails[i] = []
 
     def episode_stats(self, env_id: int) -> dict:
         """Everything a metadata sidecar needs about the finished episode.
@@ -2293,6 +2399,7 @@ class OracleRig:
         34 of its 50 parts."""
         self.abandoned[i] = True
         self.goals[i] = None
+        self.tails[i] = []
         if self.stats[i]["abandon"] is None:
             self.stats[i]["abandon"] = reason
         if self.single_cycle[i]:

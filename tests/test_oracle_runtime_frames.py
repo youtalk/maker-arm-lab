@@ -327,13 +327,14 @@ class _StubEnv:
         return (None, None, self.terminated.clone(), torch.zeros_like(self.terminated), None)
 
 
-def _stub_rig(num_envs: int = 1, num_bricks: int = 4):
+def _stub_rig(num_envs: int = 1, num_bricks: int = 4, **switches):
     env = _StubEnv(num_envs, num_bricks)
     rig = _rt.OracleRig(
         env,
         layout.DEFAULT_BIN_LAYOUT,
         oracle.OracleNoise(),
         random.Random(0),
+        **switches,
     )
     return env, rig
 
@@ -750,6 +751,29 @@ def test_hover_is_lowered_when_the_drawn_height_has_no_ik_solution():
     descend = rig.oracles[0].descend_goal(yaw)
     rig._plan_leg(0, descend)
     assert not rig.unplanned[0]
+
+
+def test_the_wrist_leaves_its_window_when_no_descend_can_follow_inside_it(monkeypatch):
+    """Under ``wrist_max`` the hover of the same pick solves inside the window, and where no
+    descend can follow it the other half turn takes the pick, at the drawn height. Measured on
+    240 parts: two parts at the edge of the reach had a hover inside the window and no descend,
+    and the jaws closed 30 to 40 mm short of them until the episode ran out."""
+    limit = math.radians(45.0)
+
+    def hover(descend_follows):
+        _env, rig = _stub_rig(num_envs=1, num_bricks=6, wrist_max=limit)
+        _pick_setup(rig, [0.143, -0.55, 0.957, -0.401, -0.141, 0.0], (0.22, 0.05), 1)
+        monkeypatch.setattr(rig, "_descend_plannable_from", lambda i, q, *_: descend_follows(q))
+        goal = _hover_goal([0.22, 0.05, 0.0048 + 0.12], math.radians(-60.0))
+        rig._plan_leg(0, goal)
+        assert rig.stats[0]["hover_lowered"] == 0
+        return None if rig.unplanned[0] else float(rig.plans[0][-1][-1])
+
+    inside = hover(lambda q: True)
+    outside = hover(lambda q: float(q[-1]) > limit)
+    assert inside <= limit < outside
+    assert outside - inside == pytest.approx(math.pi, abs=0.02)
+    assert hover(lambda q: False) is None
 
 
 def test_hover_is_lowered_when_no_descend_can_follow_it():
