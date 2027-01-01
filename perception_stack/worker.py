@@ -3,7 +3,8 @@
 It serves ``perception_protocol``'s wire on a REP socket. ``parts`` finds the parts in the RGB frame
 alone, for the phone's depth does not show them. It prompts SAM 2.1, in batches on a crop of the
 frame, with one point per ``rules.PROMPT_GRID_M`` square of the tray floor, so touching parts each
-get a prompt. It keeps the distinct masks that the model is sure of (``rules.distinct_masks``), turns
+get a prompt. A rig that names its ``parts`` gets a wider grid if they are all wide. It keeps the
+distinct masks that the model is sure of (``rules.distinct_masks``), turns
 each into a detection with ``rules`` and drops a mask that is no base-class part's size (a prompt in
 a gap returns the background), that does not fill its own outline (the shadow beside a part) or that
 lies outside the tray's interior (a tall box shows its wall there). ``boxes`` prompts the model over
@@ -62,7 +63,7 @@ SERVES = ("parts", "boxes", "wrist")
 class Segmenter:
     """Prompted SAM 2.1: one mask per point prompt, in batches, bfloat16 autocast."""
 
-    BATCH = 64
+    BATCH = 128
 
     def __init__(self, model_id: str = "facebook/sam2.1-hiera-small", device: str = "cuda"):
         import torch
@@ -73,11 +74,12 @@ class Segmenter:
         self._device = device
 
     def masks(
-        self, rgb: np.ndarray, points: np.ndarray, each: int = 1
+        self, rgb: np.ndarray, points: np.ndarray, each: int = 1, min_score: float = 0.0
     ) -> tuple[np.ndarray, np.ndarray]:
         """(N, H, W) bool masks of an (H, W, 3) uint8 image and the (N,) IoU that the model predicts
         for each: one mask per (x, y) point, or with ``each`` 3 the model's three (the whole thing,
-        a part of it, a part of that)."""
+        a part of it, a part of that). A mask that scores under ``min_score`` is not returned, and it
+        stays on the GPU: the copy of a mask costs more than its making."""
         coords = np.asarray(points, np.float32).reshape(-1, 1, 2)
         masks, scores = [np.zeros((0, *rgb.shape[:2]), bool)], [np.zeros(0)]
         with (
@@ -88,13 +90,15 @@ class Segmenter:
                 self._predictor.set_image(rgb)
             for i in range(0, len(coords), self.BATCH):
                 some = coords[i : i + self.BATCH]
-                m, iou, _ = self._predictor.predict(
-                    point_coords=some,
-                    point_labels=np.ones((len(some), 1), np.int32),
-                    multimask_output=each > 1,
+                # the two halves of ``predict``, which copies every mask before one can look at its score
+                _, xy, labels, _ = self._predictor._prep_prompts(
+                    some, np.ones((len(some), 1), np.int32), None, None, True
                 )
-                masks.append(np.asarray(m).reshape(-1, *rgb.shape[:2]).astype(bool))
-                scores.append(np.asarray(iou, np.float64).reshape(-1))
+                m, iou, _ = self._predictor._predict(xy, labels, multimask_output=each > 1)
+                m, iou = m.flatten(0, 1), iou.flatten().float()
+                good = iou >= min_score
+                masks.append(m[good].cpu().numpy())
+                scores.append(iou[good].cpu().numpy().astype(np.float64))
         return np.concatenate(masks), np.concatenate(scores)
 
 
@@ -206,14 +210,17 @@ class Worker:
         x0, y0 = np.maximum(np.floor(px.min(0)) - CROP_MARGIN_PX, 0).astype(int)
         x1 = min(int(np.ceil(px[:, 0].max())) + CROP_MARGIN_PX, w)
         y1 = min(int(np.ceil(px[:, 1].max())) + CROP_MARGIN_PX, h)
-        prompts = rules.floor_prompts(wide, floor_z + rules.BRICK_HEIGHT_M / 2)
+        # a brick of width w holds a point of a grid of w / sqrt(2) at every angle
+        width = min((w for _, w in rig.get("parts") or ()), default=0.0)
+        cell = max(rules.PROMPT_GRID_M, width / 2**0.5)
+        prompts = rules.floor_prompts(wide, floor_z + rules.BRICK_HEIGHT_M / 2, cell)
         points = rules.project(prompts, k, rot, pos) - [x0, y0]
         points = points[((points >= 0) & (points < [x1 - x0, y1 - y0])).all(axis=1)]
         if not len(points):
             return _error("no_tray", "the frame does not show the tray")
-        masks, scores = self.segmenter.masks(rgb[y0:y1, x0:x1], points)
-        sure = scores >= rules.MASK_SCORE_MIN
-        masks, scores = masks[sure], scores[sure]
+        masks, scores = self.segmenter.masks(
+            rgb[y0:y1, x0:x1], points, min_score=rules.MASK_SCORE_MIN
+        )
         detections, outside = [], []
         distinct = rules.distinct_masks(masks, scores)
         # the shadow beside a part, or a part that another one covers. A brick's own mask often takes
