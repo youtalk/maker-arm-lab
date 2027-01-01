@@ -209,6 +209,11 @@ class Part:
     """An LDraw part's visual studs: (base on the face, outward unit axis) each."""
 
     @property
+    def boxy(self) -> bool:
+        """Whether one box is the part's shape, as for bricks, plates and tiles."""
+        return self.family != "round" and self.hull is None and not self.hulls
+
+    @property
     def half_diagonal(self) -> float:
         return 0.5 * math.sqrt(sum(s * s for s in self.size))
 

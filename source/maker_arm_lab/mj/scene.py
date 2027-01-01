@@ -243,7 +243,13 @@ def _add_position_actuator(spec, joint: str, kp: float, kd: float, force_limit: 
 
 
 def _add_part_geoms(
-    spec, body, index: int, part: _parts.Part, rgba, round_physics: bool = False
+    spec,
+    body,
+    index: int,
+    part: _parts.Part,
+    rgba,
+    round_physics: bool = False,
+    underside: bool = False,
 ) -> list[mujoco.MjsGeom]:
     """The colliders (a box, a cylinder, a slope hull or an LDraw part's hulls) plus visual-only
     studs (design H3).
@@ -326,7 +332,44 @@ def _add_part_geoms(
         )
         stud.contype, stud.conaffinity = 0, 0
         stud.mass = 0.0
+    if underside and part.boxy:
+        _add_underside(body, index, part, rgba)
     return colliders
+
+
+UNDERSIDE_WALL = 0.0015
+"""m: the wall of a brick's hollow (``_add_underside``)."""
+TUBE_RADIUS, TUBE_HOLE = 0.00325, 0.0024
+"""m: the tube between four studs' places in that hollow, and its hole."""
+HOLLOW_GEOMS = ("_hollow", "_hole")
+"""The name endings of the geoms that a brick's hollow shades (``MjLegoSortEnv`` colours them)."""
+
+
+def _add_underside(body, index: int, part: _parts.Part, rgba) -> None:
+    """Draw the hollow of a brick's underside on the flat face of its box: a shaded field inside the
+    walls, and a tube between each four studs. Pictures alone: no geom collides or weighs."""
+    (sx, sy, sz), pitch = part.size, _parts.STUD_PITCH
+    tubes = [
+        (pitch * (j - (part.ny - 2) / 2), pitch * (i - (part.nx - 2) / 2))
+        for j in range(part.ny - 1)
+        for i in range(part.nx - 1)
+    ]
+    thin = 0.00005  # each layer lies this much further out, so that none hides in another
+    hollow = [sx / 2 - UNDERSIDE_WALL, sy / 2 - UNDERSIDE_WALL, thin]
+    layers = [("hollow", mujoco.mjtGeom.mjGEOM_BOX, hollow, 0.0, 0.0, 0)]
+    for k, (x, y) in enumerate(tubes):
+        for name, radius, layer in (("tube", TUBE_RADIUS, 1), ("hole", TUBE_HOLE, 2)):
+            size = [radius, thin, 0.0]
+            layers.append((f"{k}_{name}", mujoco.mjtGeom.mjGEOM_CYLINDER, size, x, y, layer))
+    for name, kind, size, x, y, layer in layers:
+        geom = body.add_geom(
+            name=f"brick_{index}_under_{name}",
+            type=kind,
+            size=size,
+            pos=[x, y, -sz / 2 - layer * thin],
+            rgba=list(rgba),
+        )
+        geom.contype, geom.conaffinity, geom.mass = 0, 0, 0.0
 
 
 def build_spec(
@@ -342,6 +385,7 @@ def build_spec(
     round_physics: bool = False,
     tray_wall_height: float = layout.TRAY_WALL_HEIGHT,
     base_z: float = 0.0,
+    underside: bool = False,
 ) -> mujoco.MjSpec:
     """The MjSpec for one run draw; ``compile_model`` turns it into a model and handles.
 
@@ -365,6 +409,8 @@ def build_spec(
 
     ``round_physics`` (MS7e design section 6.4) gives round parts collision studs and
     ``ROUND_CONDIM``; every other part is built as without it.
+
+    ``underside`` draws the hollow under each box brick (``Stress.part_looks``).
     """
     if parts is not None:
         num_bricks = len(parts)
@@ -518,7 +564,7 @@ def build_spec(
             colliders = [geom]
         else:
             colliders = _add_part_geoms(
-                spec, body, index, parts[index], layout.BRICK_RGBA[color], round_physics
+                spec, body, index, parts[index], layout.BRICK_RGBA[color], round_physics, underside
             )
         for geom in colliders:
             geom.solref = list(CONTACT_SOLREF)
@@ -642,6 +688,7 @@ def build_model(
     round_physics: bool = False,
     tray_wall_height: float = layout.TRAY_WALL_HEIGHT,
     base_z: float = 0.0,
+    underside: bool = False,
 ) -> tuple[mujoco.MjModel, SceneHandles]:
     """One call for callers that do not need to edit the spec."""
     if parts is not None:
@@ -659,6 +706,7 @@ def build_model(
         round_physics=round_physics,
         tray_wall_height=tray_wall_height,
         base_z=base_z,
+        underside=underside,
     )
     return compile_model(spec, num_bricks)
 

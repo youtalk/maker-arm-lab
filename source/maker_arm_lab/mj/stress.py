@@ -1,7 +1,8 @@
 """MS7j stress block: the real-arm conditions the readiness suite turns on, all off by default.
 MS7k adds two knobs: ``track_lag_ms`` and ``couple_overhead``. Two more record and read in the
-view of a rig whose cameras stand elsewhere: ``native_view`` and ``camera_spread``. The last two
-are a desk under the arm's base: ``desk_drop`` and ``desk_row``.
+view of a rig whose cameras stand elsewhere: ``native_view`` and ``camera_spread``. Two are a desk
+under the arm's base: ``desk_drop`` and ``desk_row``. The last two widen what a brick looks like:
+``part_looks`` and ``sparse_turned``.
 
 ``Stress.block()`` names only the knobs off their default, so a run with every knob off writes no
 ``stress`` key and stays byte-identical to main. ``scripts/run_gate_eval.py`` keeps a stdlib copy
@@ -9,6 +10,7 @@ of ``STRESS_KNOBS`` and ``stress_block``, and a test pins it to this module."""
 
 from __future__ import annotations
 
+import colorsys
 import math
 from dataclasses import dataclass, fields
 
@@ -25,6 +27,15 @@ SPREAD_WRIST_M = 0.005
 episode adds to the pose of each camera. INITIAL: the camera calibration of the assembled arm
 measures them. The old arm's joint zeros were off by up to 5.1 degrees, so a run may want 2."""
 
+LOOK_WHITE, LOOK_CLEAR = 0.20, 0.15
+"""``--part_looks``: the shares of parts that are white to grey, and of clear ones."""
+HOLLOW_SHADE = (0.3, 0.8)
+"""``--part_looks``: the range of the hollow's brightness, of the brick's own colour. In the wrist
+camera of the first real arm it was 0.83 for a white brick, 0.47 for a blue and 0.26 for a purple
+one (2027-01-01)."""
+SIDE_SHARE = 1 / 3
+"""``--sparse_turned``: of the turned bricks, the share that lies on its long side."""
+
 
 def offset_rotation(rot_wxyz, rx: float, ry: float, rz: float) -> tuple[float, ...]:
     """``R @ Rx(rx) @ Ry(ry) @ Rz(rz)``: ``rot_wxyz``, a ROS optical camera rotation (x right,
@@ -37,6 +48,32 @@ def offset_rotation(rot_wxyz, rx: float, ry: float, rz: float) -> tuple[float, .
         turn[1 + axis] = math.sin(half)
         out = quat_mul(out, turn)
     return out
+
+
+def draw_look(rng) -> tuple[float, float, float, float]:
+    """A part's colour under ``part_looks``: white, clear, or any other, dark ones too. A white part
+    may be grey here: the scene's light takes a colour to twice its value and more, and a part that
+    is white already shows no hollow there."""
+    u, hue = rng.random(), rng.random()
+    if u < LOOK_WHITE:
+        return *colorsys.hsv_to_rgb(hue, rng.uniform(0.0, 0.12), rng.uniform(0.35, 1.0)), 1.0
+    if u < LOOK_WHITE + LOOK_CLEAR:
+        pale = colorsys.hsv_to_rgb(hue, rng.uniform(0.0, 0.5), rng.uniform(0.7, 1.0))
+        return *pale, rng.uniform(0.3, 0.6)
+    return *colorsys.hsv_to_rgb(hue, rng.uniform(0.35, 1.0), rng.uniform(0.12, 1.0)), 1.0
+
+
+def draw_turn(rng, part, turned: float) -> tuple[float, float, float, float]:
+    """How a sparse part lies under ``sparse_turned``, as a quaternion (w, x, y, z): on its base,
+    with its underside up, or on its long side. Only a box brick turns, since a slope or a round
+    part rolls on, and one that is flatter than half its width does not stand on its side."""
+    u = rng.random()
+    if u >= turned or not part.boxy:
+        return (1.0, 0.0, 0.0, 0.0)
+    if u < turned * SIDE_SHARE and part.size[2] >= 0.5 * part.size[1]:
+        half = math.sqrt(0.5)
+        return (half, half if rng.random() < 0.5 else -half, 0.0, 0.0)
+    return (0.0, 1.0, 0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -82,6 +119,12 @@ class Stress:
     # Under ``desk_drop``, the target row's z counts from the desk instead, as in a corpus
     # recorded on a level desk.
     desk_row: bool = False
+    # Each part takes a colour from ``draw_look`` in place of one of the four of the six-brick task,
+    # and a box brick shows the hollow of its underside. The first real arm's policy held a white
+    # brick with its underside up and did not lift it (docs/ms5-first-sorting-runs.md section 10).
+    part_looks: bool = False
+    # The share of the sparse scene's box bricks that do not lie on their base (``draw_turn``).
+    sparse_turned: float = 0.0
 
     def draw_spread(self, rng) -> tuple[tuple[float, ...], tuple[float, ...]]:
         """One episode's (overhead, wrist) spread in the units of the offsets. With the knob off
@@ -185,6 +228,17 @@ def add_stress_arguments(parser) -> None:
     parser.add_argument(
         "--desk_row", action="store_true", help="--desk_drop: the target row's z from the desk"
     )
+    parser.add_argument(
+        "--part_looks",
+        action="store_true",
+        help="each part in any colour, white and clear too, with a hollow underside",
+    )
+    parser.add_argument(
+        "--sparse_turned",
+        type=float,
+        default=0.0,
+        help="--sparse_gap: the share of bricks with the underside up or on the long side",
+    )
 
 
 def _offset(text: str, name: str) -> tuple[float, ...]:
@@ -217,6 +271,8 @@ def stress_from_args(args) -> Stress:
                 ("camera_spread", 0.0),
                 ("desk_drop", 0.0),
                 ("desk_row", False),
+                ("part_looks", False),
+                ("sparse_turned", 0.0),
             )
         },
         overhead_offset=_offset(getattr(args, "overhead_offset", ""), "overhead_offset"),
@@ -250,6 +306,10 @@ def stress_from_args(args) -> Stress:
         raise ValueError("--desk_drop must not be negative")
     if stress.desk_row and not stress.desk_drop:
         raise ValueError("--desk_row needs --desk_drop")
+    if not 0.0 <= stress.sparse_turned <= 1.0:
+        raise ValueError("--sparse_turned must lie in 0 to 1")
+    if stress.sparse_turned and not stress.sparse_gap:
+        raise ValueError("--sparse_turned needs --sparse_gap")
     if stress.couple_overhead:
         o = stress.overhead_offset
         if not o or any(o[:3]) or not any(o[3:]):

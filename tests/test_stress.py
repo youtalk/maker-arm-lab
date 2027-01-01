@@ -53,6 +53,8 @@ def test_the_block_names_only_the_knobs_that_are_on():
         ["--sparse_gap=-0.05", "--tray"],
         ["--sparse_gap", "nan", "--tray"],
         ["--sparse_gap", "inf", "--tray"],
+        ["--sparse_turned", "0.5", "--tray"],  # no sparse scene
+        ["--sparse_turned", "1.5", "--sparse_gap", "0.05", "--tray"],
         ["--blur_sigma", "nan"],
         ["--exposure_stops", "inf"],
         ["--overhead_fov_delta", "inf", "--warp_back"],

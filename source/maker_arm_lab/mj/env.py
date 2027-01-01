@@ -114,7 +114,15 @@ from maker_arm_lab.mj.context_names import (
 )
 from maker_arm_lab.mj.depth import noisy_depth_mm
 from maker_arm_lab.mj.recorder import MAX_INT8_PART, ShardRecorder
-from maker_arm_lab.mj.stress import WARP_SOURCE_PX, Stress, degrade, offset_rotation
+from maker_arm_lab.mj.stress import (
+    HOLLOW_SHADE,
+    WARP_SOURCE_PX,
+    Stress,
+    degrade,
+    draw_look,
+    draw_turn,
+    offset_rotation,
+)
 from maker_arm_lab.real import camera_model
 from maker_arm_lab.robots.frames import (
     ARM_JOINT_NAMES,
@@ -478,7 +486,14 @@ class MjLegoSortEnv:
             round_physics=round_physics,
             tray_wall_height=self.tray_wall_height,
             base_z=self.base_z,
+            underside=self.stress.part_looks,
         )
+        self._hollow_geoms = {
+            g
+            for geoms in self.handles.body_geoms
+            for g in geoms
+            if base_model.geom(g).name.endswith(scene.HOLLOW_GEOMS)
+        }
         # The part each part geom belongs to: a jaw on a collision stud (round_physics) holds
         # that part as surely as a jaw on its collider.
         self._geom_part = {g: b for b, geoms in enumerate(self.handles.body_geoms) for g in geoms}
@@ -592,6 +607,7 @@ class MjLegoSortEnv:
         )
         self._rng = random.Random(0)
         self._camera_rng = random.Random("camera:0")  # --camera_spread's alone: scenes keep _rng
+        self._look_rng = random.Random("look:0")  # so do --part_looks and --sparse_turned
 
     # -- gym-ish surface ---------------------------------------------------------
 
@@ -604,6 +620,7 @@ class MjLegoSortEnv:
             torch.manual_seed(seed)
             self._rng = random.Random(seed)
             self._camera_rng = random.Random(f"camera:{seed}")
+            self._look_rng = random.Random(f"look:{seed}")
             self._np_rng = np.random.default_rng(seed % 2**32)
         ids = range(self.num_envs) if env_ids is None else [int(i) for i in env_ids.tolist()]
         for i in ids:
@@ -1172,8 +1189,13 @@ class MjLegoSortEnv:
         d.ctrl[list(h.gripper_actuators)] = GRIPPER_OPEN_POS
         for b, part in enumerate(self.parts):
             rgba = layout.BRICK_RGBA[self._rng.choice(layout.BRICK_COLOR_ORDER)]
+            hollow = rgba
+            if self.stress.part_looks:
+                rgba = draw_look(self._look_rng)
+                shade = self._look_rng.uniform(*HOLLOW_SHADE)
+                hollow = (*(shade * c for c in rgba[:3]), rgba[3])
             for g in h.body_geoms[b]:
-                m.geom_rgba[g] = rgba
+                m.geom_rgba[g] = hollow if g in self._hollow_geoms else rgba
             # Parked far off the desk until its batch is released; nothing is there to hit.
             adr = h.brick_qpos[b]
             d.qpos[adr : adr + 3] = (HEAP_PARK_X, 0.1 * b, 0.0)
@@ -1193,24 +1215,37 @@ class MjLegoSortEnv:
         """MS7j sparse scene: all parts in one batch, each upright on its base (identity
         quaternion, the part frame's z up) with the pose's yaw, its lowest point 5 mm over
         the tray floor. The floor is the desk at z = 0 for the shallow and the deep tray alike.
-        A part stands upright, so its yawed footprint sets its clearance. The lowest point is read from the geoms, since a slope's hull is not centred."""
+        ``sparse_turned`` lays some bricks on their top or their long side (``draw_turn``). The
+        yawed footprint sets a part's clearance. The lowest point is read from the geoms, since a
+        slope's hull is not centred."""
         m, d, h = self.models[i], self.datas[i], self.handles
         batch = list(range(len(self.parts)))
         self._unpark(i, batch)
-        poses = layout.sample_sparse_poses(self._rng, [self.parts[b].size[:2] for b in batch], gap)
-        for b in batch:
+        turned = self.stress.sparse_turned
+        lies = [(1.0, 0.0, 0.0, 0.0)] * len(batch)
+        if turned:
+            lies = [draw_turn(self._look_rng, self.parts[b], turned) for b in batch]
+        sides = [0.0 < abs(q[0]) < 1.0 for q in lies]
+        sizes = [
+            (self.parts[b].size[0], self.parts[b].size[2 if side else 1])
+            for b, side in zip(batch, sides)
+        ]
+        poses = layout.sample_sparse_poses(self._rng, sizes, gap)
+        for b, lie in zip(batch, lies):
             adr = h.brick_qpos[b]
-            d.qpos[adr : adr + 7] = (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0)
+            d.qpos[adr : adr + 7] = (0.0, 0.0, 0.0, *lie)
         mujoco.mj_forward(m, d)
-        for b, (x, y, yaw) in zip(batch, poses):
-            rows = [(d.geom_xmat[g].reshape(3, 3), m.geom_aabb[g]) for g in h.body_geoms[b]]
+        for b, lie, (x, y, yaw) in zip(batch, lies, poses):
+            geoms = [g for g in h.body_geoms[b] if "_under_" not in m.geom(g).name]
+            rows = [(d.geom_xmat[g].reshape(3, 3), m.geom_aabb[g]) for g in geoms]
             low = min(
                 d.geom_xpos[g][2] + (r @ a[:3])[2] - np.abs(r[2]) @ a[3:]
-                for g, (r, a) in zip(h.body_geoms[b], rows)
+                for g, (r, a) in zip(geoms, rows)
             )
             adr = h.brick_qpos[b]
             d.qpos[adr : adr + 3] = (x, y, 0.005 + d.xpos[h.brick_bodies[b]][2] - low)
-            d.qpos[adr + 3 : adr + 7] = (math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2))
+            turn = (math.cos(yaw / 2), 0.0, 0.0, math.sin(yaw / 2))
+            d.qpos[adr + 3 : adr + 7] = quat_mul(turn, lie)
             d.qvel[h.brick_dof[b] : h.brick_dof[b] + 6] = 0.0
         mujoco.mj_forward(m, d)
 

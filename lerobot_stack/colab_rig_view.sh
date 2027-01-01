@@ -72,6 +72,8 @@ VIEW=${VIEW:-$CAMERAS --native_view}
 WARP_VIEW=${WARP_VIEW:-$CAMERAS --warp_back}
 # more flags of the teacher, over the ones below: "--flow --descend_speed 2.5 --wrist_max_deg 45" is
 # the one that stops only where the jaws close and open, with the wrist on one side
+# "--part_looks --sparse_turned 0.4" adds bricks in any colour, white and clear ones too, and bricks
+# that lie with the underside up or on the long side
 TEACHER=${TEACHER:-}
 SPREAD=${SPREAD:-1.5} # each episode's calibration error, on the demonstrations alone
 export MUJOCO_GL=${MUJOCO_GL:-egl} PYTHONPATH=$REPO/source
