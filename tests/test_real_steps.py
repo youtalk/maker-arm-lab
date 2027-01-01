@@ -51,6 +51,8 @@ def test_look_says_why_the_shelf_is_not_ready():
     assert faults([*boxes[:3], (0.3, -0.2)], bricks, [], 2, rig) == [
         "box out of its band [[300, -200]]"
     ]
+    assert faults([*boxes[:3], (0.218, -0.176)], bricks, [], 2, rig) == []  # 3 mm are no fault
+    assert faults(boxes, bricks, [], 0, rig) == [] and faults(boxes, [], [], 0, rig) == ["no brick"]
     assert faults(boxes, bricks[:1], [(0.273, 0.01)], 2, rig) == [
         "1 bricks, not 2",
         "OUTSIDE the picking area (x 125 to 265, y -90 to 90 mm): [[273, 10]]",

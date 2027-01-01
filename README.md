@@ -530,12 +530,12 @@ export ARM_DATA=~/data/maker-arm   # profile.json, dynamics.json, rig.json, shee
 scripts/real_steps/arm.sh check    # the daemon's start-up test
 scripts/real_steps/arm.sh look 2   # four boxes and two bricks? both cameras? moves nothing
 scripts/real_steps/arm.sh serve    # TORQUE ON, after a typed yes
-scripts/real_steps/arm.sh go 2     # walk, jaws, look, the client, and home
+scripts/real_steps/arm.sh go       # walk, jaws, look, the client, and home
 scripts/real_steps/arm.sh release  # at once: at rest with torque on, motor 3 warms by 3 C a minute
 scripts/real_steps/arm.sh stop
 ```
 
-`serve` refuses over 38 C. `go` does everything up to the client in one go, because the shoulder warms by 6 C in the first 25 s at the start pose and by 3 C a minute after that. After a normal end or a refusal the arm goes home by itself. After Ctrl-C or a watchdog it holds, and `home` folds it, up to 58 C. Each step first asks the daemon where the arm is, and refuses out of its order. `look` names a brick that lies up to 30 mm beside the picking area, and measures how far the camera stand has moved. The client runs under `film.py`, which keeps five pictures a second of each camera and the answers of the perception worker in `$ARM_DATA/runs`. `ARM_IF=sim` rehearses every step on the simulated arm. A person stands at the e-stop from `serve` to `release`.
+`serve` refuses over 38 C. `go` does everything up to the client in one go, because the shoulder warms by 6 C in the first 25 s at the start pose and by 3 C a minute after that. After a normal end or a refusal the arm goes home by itself. After Ctrl-C or a watchdog it holds, and `home` folds it, up to 58 C. Each step first asks the daemon where the arm is, and refuses out of its order. `look` and `go` also take the number of bricks, and refuse any other. `look` names a brick that lies up to 30 mm beside the picking area, and measures how far the camera stand has moved. The client runs under `film.py`, which keeps five pictures a second of each camera and the answers of the perception worker in `$ARM_DATA/runs`. `ARM_IF=sim` rehearses every step on the simulated arm. A person stands at the e-stop from `serve` to `release`.
 
 The rig key `keep_in`, `[x_lo, x_hi, y_lo, y_hi]` in m in the arm's base frame, bounds the place of the whole hand. The client holds the arm and ends the run (`watchdog_reach`) before it sends a target that takes a corner of the hand outside. Set it where a wall or a display stands near the arm. A policy can ask for any place, and neither the policy nor the daemon knows of a wall. The check covers the hand with its camera mount and both jaws, not the cables and not the elbow. On the simulator's heaps the teacher's hand stays under x 0.36 m and within 0.28 m to each side.
 
