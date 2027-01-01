@@ -93,6 +93,11 @@ class RigConfig:
     """m: the desk top's z in the arm's base frame, measured on the rig. It is negative where the
     base stands over the desk, as on a mounting plate. ``RealEnv`` counts heights from it, and
     ``scripts/real_eval_heap.py`` takes it out for the policy (``core.loop.LevelDesk``)."""
+    keep_in: tuple[float, float, float, float] | None = None
+    """m: ``(x_lo, x_hi, y_lo, y_hi)`` in the arm's base frame, where the whole hand must stay in
+    every commanded row (``real.env.HAND_POINTS_M``). ``RealEnv`` holds the arm and ends the run
+    before it sends a row outside. Set it where a wall or a display stands near the arm. The elbow
+    is not checked. None sets no bound."""
     tray_centre: tuple[float, float] = (0.195, 0.0)  # INITIAL: task 9 measures it
     tray_interior: tuple[float, float] = (0.13, 0.20)  # INITIAL: task 9 measures it
     tray_floor_z: float = 0.0  # INITIAL: task 9 measures it
@@ -155,8 +160,8 @@ class RigConfig:
     @classmethod
     def from_json(cls, path) -> RigConfig:
         """The rig at ``path``. ValueError for an unknown key, a ``gripper_map`` that is
-        not two finite numbers with a nonzero slope, or ``joint_zeros`` that are not six small
-        angles."""
+        not two finite numbers with a nonzero slope, ``joint_zeros`` that are not six small
+        angles, or a ``keep_in`` that is not two ranges."""
         data = json.loads(Path(path).read_text())
         unknown = set(data) - {f.name for f in fields(cls)}
         if unknown:
@@ -165,6 +170,8 @@ class RigConfig:
             check_gripper_map(data["gripper_map"])
         if data.get("joint_zeros") is not None:
             check_joint_zeros(data["joint_zeros"])
+        if data.get("keep_in") is not None:
+            check_keep_in(data["keep_in"])
         return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in data.items()})
 
     def to_json(self) -> str:
@@ -194,6 +201,17 @@ def check_joint_zeros(value) -> None:
             raise ValueError(
                 f"joint_zeros[{i}] = {v!r} is not within {JOINT_ZERO_MAX_RAD} rad of 0"
             )
+
+
+def check_keep_in(value) -> None:
+    """ValueError unless ``value`` is ``[x_lo, x_hi, y_lo, y_hi]``, finite, each low under its high."""
+    if isinstance(value, (str, bytes)) or not hasattr(value, "__len__") or len(value) != 4:
+        raise ValueError(f"keep_in needs [x_lo, x_hi, y_lo, y_hi], got {value!r}")
+    for i, v in enumerate(value):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            raise ValueError(f"keep_in[{i}] = {v!r} is not a finite number")
+    if value[0] >= value[1] or value[2] >= value[3]:
+        raise ValueError(f"keep_in {value!r} has an empty range")
 
 
 def _seven(name: str, values) -> list[float]:

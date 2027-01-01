@@ -33,6 +33,17 @@ def test_anything_but_two_boxes_a_side_is_refused():
         rig.label_boxes([(0.1, 0.2, 0.0), (0.2, 0.2, 0.0), (0.15, 0.19, 0.0), (0.1, -0.2, 0.0)])
 
 
+def test_keep_in_is_two_ranges_in_metres(tmp_path):
+    path = tmp_path / "rig.json"
+    path.write_text(json.dumps({"keep_in": [0.0, 0.33, -0.3, 0.3]}))
+    assert rig.RigConfig.from_json(path).keep_in == (0.0, 0.33, -0.3, 0.3)
+    assert rig.RigConfig().keep_in is None
+    for bad in ([0.0, 0.33], [0.33, 0.0, -0.3, 0.3], [0.0, 0.33, 0.3, 0.3], [0.0, "1", -1, 1]):
+        path.write_text(json.dumps({"keep_in": bad}))
+        with pytest.raises(ValueError, match="keep_in"):
+            rig.RigConfig.from_json(path)
+
+
 def test_joint_zeros_are_six_small_angles_in_radians(tmp_path):
     path = tmp_path / "rig.json"
     zeros = [0.0, -0.0236, -0.0883, -0.0632, 0.0309, 0.0]
