@@ -236,7 +236,7 @@ class RealPerceiver:
         """Whether the last cycle lifted its target, and whether it let go of it over a box. The loop
         sets both before each look."""
         self.not_parts = 0
-        """How many detections lay on the arm."""
+        """How many detections lay on the arm, or had a size that the rig does not name."""
 
     @property
     def box_poses(self) -> tuple[tuple[float, float, float], ...]:
@@ -303,14 +303,16 @@ class RealPerceiver:
                     sim_index=-1,
                 )
             )
-        seen = [d for d in found if not hidden(d)]
+        named = [d for d in found if self.backend.env.rig.may_lie(d.size)]
+        self.not_parts += len(found) - len(named)
+        seen = [d for d in named if not hidden(d)]
         # A part under the arm is unknown, not gone: it stays where the last look saw it, unless
         # it was the target (the frozen marker) of a cycle that lifted it.
         gone = [self.backend.env.marker_points[0].tolist()] if self.took else []
         seen += [
             d for d in self._seen if hidden(d) and not _near(d, [*gone, *(s.centre for s in seen)])
         ]
-        self.not_parts += sum(hidden(d) for d in found)
+        self.not_parts += sum(hidden(d) for d in named)
         detections = [replace(d, sim_index=j) for j, d in enumerate(seen[: self.backend.num_slots])]
         empty = not detections and not self._seen
         places = [*gone, *(d.centre for d in detections)]

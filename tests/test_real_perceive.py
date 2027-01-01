@@ -519,6 +519,21 @@ def test_a_detection_on_the_arm_is_no_part(run4):
     assert len(perceiver.sizes) == 1
 
 
+def test_a_shadow_as_large_as_another_brick_is_no_part(run4):
+    """Run 10: a strip of shadow beside a box, in plain view at the first look and under the hand at the
+    later ones, read as a brick of 4 by 10 studs."""
+    perceiver, env, _ = run4
+    worker_det, strip = det(*BLUE), det(0.181, -0.041)
+    strip["size"] = list(make_part("brick", 4, 10).size)
+    perceiver.backend.request = lambda *_: ({"detections": [strip, worker_det]}, {})
+    env.arm = [START]
+    look = perceiver.backend.overhead(env, _Rig(), 0)
+    assert len(perceiver.perceive(look).detections) == 2  # the rig names no sizes
+    env.rig = dataclasses.replace(env.rig, parts=((0.0318, 0.0158),))
+    before = perceiver.not_parts
+    assert _places(perceiver.perceive(look)) == [BLUE] and perceiver.not_parts == before + 1
+
+
 def test_a_part_under_the_arm_stays_and_one_missing_in_plain_view_is_gone(run4):
     perceiver, env, look = run4
     env.marker_points, perceiver.took = torch.tensor([[*RED, 0.005]]), True

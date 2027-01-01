@@ -39,6 +39,9 @@ CALIBRATION_KEYS = ("direction", "offset")
 JOINT_ZERO_MAX_RAD = 0.2
 """The largest ``joint_zeros`` entry, 11 degrees. The first arm's largest is 5.1 degrees, and a list
 in degrees does not pass."""
+PART_SIZE_TOL_M = 0.001
+"""How far a detection's footprint may be from one of ``RigConfig.parts``. Two bricks of the worker's
+catalogue are 8 mm apart."""
 
 
 @dataclass(frozen=True)
@@ -133,6 +136,12 @@ class RigConfig:
     caliper (``scripts/real_gripper_map.py``). None keeps the provisional map of
     ``core.profile`` (``real.arm.jaw_fraction``)."""
 
+    parts: tuple[tuple[float, float], ...] | None = None
+    """m: the footprints, length and width, of the parts that lie on the desk. What the worker finds in
+    another size is then no part (``may_lie``). In the tenth run of the first arm (2027-01-01) the
+    shadow beside a box read as a brick of 4 by 10 studs, and the hand went there after both real
+    bricks were away. None takes every size."""
+
     joint_zeros: tuple[float, ...] | None = None
     """rad: each arm joint's true angle less the angle that the arm reports, six values. None is all
     0. The true angles are the URDF's, so the FK of a reported angle is wrong by these. The first
@@ -148,6 +157,13 @@ class RigConfig:
     def zeros(self) -> tuple[float, ...]:
         """rad: ``joint_zeros``, with six 0 for None."""
         return (0.0,) * ARM_DOF if self.joint_zeros is None else self.joint_zeros
+
+    def may_lie(self, size) -> bool:
+        """Whether a detection of this (length, width, ...) is one of ``parts``. The worker sends the
+        size of a brick in its catalogue, so the two agree to ``PART_SIZE_TOL_M``."""
+        return self.parts is None or any(
+            math.dist(size[:2], part) <= PART_SIZE_TOL_M for part in self.parts
+        )
 
     @property
     def base_z(self) -> float:
@@ -168,7 +184,7 @@ class RigConfig:
     def from_json(cls, path) -> RigConfig:
         """The rig at ``path``. ValueError for an unknown key, a ``gripper_map`` that is
         not two finite numbers with a nonzero slope, ``joint_zeros`` that are not six small
-        angles, or a ``keep_in`` that is not two ranges."""
+        angles, a ``keep_in`` that is not two ranges, or ``parts`` that are not footprints."""
         data = json.loads(Path(path).read_text())
         unknown = set(data) - {f.name for f in fields(cls)}
         if unknown:
@@ -179,6 +195,8 @@ class RigConfig:
             check_joint_zeros(data["joint_zeros"])
         if data.get("keep_in") is not None:
             check_keep_in(data["keep_in"])
+        if data.get("parts") is not None:
+            check_parts(data["parts"])
         return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in data.items()})
 
     def to_json(self) -> str:
@@ -219,6 +237,21 @@ def check_keep_in(value) -> None:
             raise ValueError(f"keep_in[{i}] = {v!r} is not a finite number")
     if value[0] >= value[1] or value[2] >= value[3]:
         raise ValueError(f"keep_in {value!r} has an empty range")
+
+
+def check_parts(value) -> None:
+    """ValueError unless ``value`` is ``[[length, width], ...]``: one pair at least, each of finite
+    numbers with 0 < width <= length."""
+    if isinstance(value, (str, bytes)) or not hasattr(value, "__len__") or not len(value):
+        raise ValueError(f"parts needs [[length, width], ...], got {value!r}")
+    for i, pair in enumerate(value):
+        good = isinstance(pair, (list, tuple)) and len(pair) == 2
+        good = good and all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            for v in pair
+        )
+        if not good or not 0 < pair[1] <= pair[0]:
+            raise ValueError(f"parts[{i}] = {pair!r} is not a length and a width in m")
 
 
 def _seven(name: str, values) -> list[float]:
