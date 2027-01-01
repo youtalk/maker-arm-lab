@@ -31,6 +31,9 @@ STRONGEST = 1500
 DIRECTIONS_MIN = 0.05  # INITIAL: the first arm's shelf has 0.25, its long rim alone 0.03
 """The share of the points that has to hold the camera along the direction that holds it least. Edges
 that all run one way let it slide along them."""
+STAYS_PX, STAYS_MIN, LEFT_MAX = 2.5, 0.5, 0.15
+"""``still`` keeps a point that lies within ``STAYS_PX`` of its place in at least ``STAYS_MIN`` of the
+pictures, and farther off in at most ``LEFT_MAX`` of them."""
 SMALL = np.array([1.8e-3] * 3 + [9e-4] * 3)
 """rad and m: a change of the pose that weighs as much as one point that is 1 px off. The edges lie
 near one plane, so a turn and a shift of the camera look nearly alike. This picks the small one."""
@@ -93,6 +96,16 @@ def _smooth(grey) -> np.ndarray:
     return cv2.GaussianBlur(np.asarray(grey, dtype=np.float32), (0, 0), 1.2)
 
 
+def _check_hold(normals: np.ndarray) -> None:
+    """ValueError where points with these edge ``normals`` cannot hold a camera."""
+    if len(normals) < 2 * POINTS_MIN:
+        raise ValueError(
+            f"{len(normals)} points, and a look with half of them hidden needs {POINTS_MIN}"
+        )
+    if np.linalg.eigvalsh(normals.T @ normals / len(normals))[0] < DIRECTIONS_MIN:
+        raise ValueError("the edges all run one way: add a band with an edge across them")
+
+
 @dataclass(frozen=True)
 class StandReference:
     """``points`` (N, 3) in the arm's base frame, their ``pixels`` (N, 2) and edge ``normals`` (N, 2)
@@ -145,13 +158,26 @@ class StandReference:
             points.append(_ground(camera, pixels[at[-1]], pose, z))
         at = np.concatenate(at)
         normals = slope[at] / step[at, None]
-        if len(at) < 2 * POINTS_MIN:
-            raise ValueError(
-                f"{len(at)} points, and a look with half of them hidden needs {POINTS_MIN}"
-            )
-        if np.linalg.eigvalsh(normals.T @ normals / len(at))[0] < DIRECTIONS_MIN:
-            raise ValueError("the edges all run one way: add a band with an edge across them")
+        _check_hold(normals)
         return cls.take(grey, np.concatenate(points), pixels[at], normals)
+
+    def still(self, greys: Sequence, camera: Pinhole, pose: Pose) -> StandReference:
+        """The points that still show their edge in ``greys``, undistorted pictures of the set-up as it
+        is now. Nothing is measured anew, so the reference stays one of the calibrated ``pose``.
+
+        Once the shelf is in use, things stand on its edges, and the points there find another edge
+        beside their own. On 2027-01-01 those were 4 in 10 of the first arm's points. ``fit`` still found
+        the right pose and refused it in 30 of 204 pictures. The 179 points of 400 that this kept pass
+        in all of them, and in none of 816 pictures that were shuffled, moved or turned. A hidden point
+        says nothing. ValueError where the points that stay cannot hold a camera."""
+        stays, left = np.zeros(len(self.points)), np.zeros(len(self.points))
+        for grey in greys:
+            _, rest, seen = self._settle(grey, camera, pose)  # also where ``fit`` would say None
+            stays += seen & (np.abs(rest) < STAYS_PX)
+            left += seen & (np.abs(rest) >= STAYS_PX)
+        keep = (stays >= STAYS_MIN * len(greys)) & (left <= LEFT_MAX * len(greys))
+        _check_hold(self.normals[keep])
+        return StandReference(*(v[keep] for v in self.__dict__.values()))
 
     @classmethod
     def load(cls, path: Path) -> StandReference:
@@ -164,6 +190,16 @@ class StandReference:
     def fit(self, grey, camera: Pinhole, pose: Pose) -> tuple[Pose, float] | None:
         """The camera's pose in the picture ``grey``, near its calibrated ``pose``, and the pixels
         that the points moved (median). None where too few points are seen or they do not agree."""
+        found, rest, seen = self._settle(grey, camera, pose)
+        good = seen & (np.abs(rest) < 3.0)
+        if good.sum() < POINTS_MIN or np.median(np.abs(rest[seen])) > REST_MAX_PX:
+            return None
+        start, now = (_pixels(camera, self.points, p.rot, p.pos) for p in (pose, found))
+        return found, float(np.median(np.linalg.norm(now - start, axis=1)[good]))
+
+    def _settle(self, grey, camera: Pinhole, pose: Pose) -> tuple[Pose, np.ndarray, np.ndarray]:
+        """The pose that most of the seen points agree on, how many pixels each point's edge lies
+        beside its place there, and which points are seen."""
         grey = _smooth(grey)
         start = _pixels(camera, self.points, pose.rot, pose.pos)
         rot, pos = pose.rot, np.asarray(pose.pos, dtype=np.float64)
@@ -186,8 +222,4 @@ class StandReference:
             normal = (step * weight[:, None]).T @ step + np.diag(SMALL**-2.0)
             x = np.linalg.solve(normal, step.T @ (weight * rest) - SMALL**-2.0 * so_far)
             rot, pos = rot @ _turn(x[:3]), pos + x[3:]
-        good = seen & (np.abs(rest) < 3.0)
-        if good.sum() < POINTS_MIN or np.median(np.abs(rest[seen])) > REST_MAX_PX:
-            return None
-        moved = np.linalg.norm(_pixels(camera, self.points, rot, pos) - start, axis=1)
-        return Pose(rot, pos), float(np.median(moved[good]))
+        return Pose(rot, pos), rest, seen

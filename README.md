@@ -462,6 +462,13 @@ uv run python scripts/real_stand_reference.py --rig rig_cal.json --picture calib
     --band=-0.12,0.10,-0.16,-0.03,0.018 --check later.jpg            # STAND_REF_OK
 ```
 
+Things that later stand on those edges make the look refuse a good picture. `--still stand_ref.npz` with new pictures in `--check` then keeps only the points that still show their edge. The camera needs no new calibration:
+
+```bash
+uv run python scripts/real_stand_reference.py --rig rig.json --still stand_ref.npz \
+    --check look1.jpg look2.jpg look3.jpg --out stand_ref2.npz       # STAND_REF_OK
+```
+
 Without `overhead_device` the loop reads the overhead view and its depth from Conduit (MS5 design section 4.2, the Conduit design `2026-09-26-ar-aligned-depth` section 5): namespace `/conduit`, frame `camera_back_optical_frame`, and four topics, `camera/wide/image_raw/compressed` (JPEG), `camera/wide/camera_info`, `camera/wide/depth/image_raw` (16UC1 mm, 0 invalid) and `camera/wide/depth/camera_info`. `real/ros.py` is the only module that subscribes to them.
 
 The rig key `parts` names the footprints that lie on the desk, `[[length, width], ...]` in m, for example `[[0.0318, 0.0158]]` for 2x4 bricks. A detection of another size is then no part. Without it a shadow that looks like a brick of another size can become a target.
