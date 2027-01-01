@@ -45,7 +45,7 @@ import zmq
 
 from maker_arm_lab.core import desk_boxes
 from maker_arm_lab.core.perception import Detection, MarkerBias, PerceivedState
-from maker_arm_lab.real import tags
+from maker_arm_lab.real import tags, view
 from maker_arm_lab.real.arm_shape import ArmShape
 from maker_arm_lab.real.camera_model import Pinhole, Pose, quat_matrix
 from maker_arm_lab.real.rig import fold_box_yaw, label_boxes
@@ -225,6 +225,7 @@ class RealPerceiver:
             self._box_poses = tuple(label_boxes(poses))
         except ValueError as err:
             self.backend.env.trip("boxes", str(err))
+        view.put_scene((), self._box_poses)
 
     def perceive(self, look: OverheadLook) -> PerceivedState:
         self.last_look = look
@@ -256,6 +257,7 @@ class RealPerceiver:
         detections = [replace(d, sim_index=j) for j, d in enumerate(seen[: self.backend.num_slots])]
         self._seen = detections
         self.sizes = [d.size for d in detections]
+        view.put_scene(detections, self._box_poses)
         return PerceivedState(detections, self._box_poses, covered=hidden.any)
 
     def classify(self, true_cls: str, part: int | None = None) -> str:

@@ -19,15 +19,19 @@ imports this module (``tests/test_real_ros_boundary.py``).
 
 from __future__ import annotations
 
+import array
 import threading
 import time
 
 import numpy as np
 import rclpy
+from geometry_msgs.msg import Point
 from rclpy.executors import SingleThreadedExecutor
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import CameraInfo as CameraInfoMsg
-from sensor_msgs.msg import CompressedImage, Image
+from sensor_msgs.msg import CompressedImage, Image, JointState
+from visualization_msgs.msg import Marker, MarkerArray
 
 from maker_arm_lab.real.frames import Arrival, CameraInfo, DepthFrame, JpegFrame, relay
 
@@ -127,5 +131,60 @@ class ConduitSubscriber:
     def close(self) -> None:
         self._executor.shutdown()
         self._thread.join(timeout=2.0)
+        self._node.destroy_node()
+        rclpy.try_shutdown()
+
+
+class ViewSender:
+    """Publishes pictures for a person who watches in Conduit (``scripts/real_view.py``), as
+    ``/view/<name>/image_raw/compressed``. Best effort with a queue of one: a slow network loses
+    pictures and delays nobody. ``send_scene`` publishes shapes on ``/view/scene``, which a device
+    that joins later gets too, and ``send_joints`` the arm's pose for ``robot_state_publisher``. The
+    caller handles the signals."""
+
+    def __init__(self, names):
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+        self._node = rclpy.create_node("maker_arm_view")
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self._pubs = {
+            name: self._node.create_publisher(
+                CompressedImage, f"/view/{name}/image_raw/compressed", qos
+            )
+            for name in names
+        }
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._scene = self._node.create_publisher(MarkerArray, "/view/scene", latched)
+        self._joints = self._node.create_publisher(JointState, "/joint_states", 1)
+
+    def send(self, name: str, jpeg: bytes, at_ns: int) -> None:
+        msg = CompressedImage(format="jpeg", data=array.array("B", jpeg))
+        msg.header.stamp.sec, msg.header.stamp.nanosec = divmod(at_ns, 1_000_000_000)
+        msg.header.frame_id = f"{name}_camera"
+        self._pubs[name].publish(msg)
+
+    def send_scene(self, frame_id: str, shapes: list[dict]) -> None:
+        """``shapes`` replace the ones sent before: ``ns``, ``type`` (a ``Marker`` constant's
+        name), ``pos``, ``quat`` (w, x, y, z), ``size``, ``color`` (r, g, b, a), ``text`` and
+        ``points``."""
+        msg = MarkerArray(markers=[Marker(action=Marker.DELETEALL)])
+        for i, shape in enumerate(shapes):
+            m = Marker(id=i, ns=shape["ns"], type=getattr(Marker, shape["type"]))
+            m.header.frame_id = frame_id
+            p, o = m.pose.position, m.pose.orientation
+            p.x, p.y, p.z = map(float, shape["pos"])
+            o.w, o.x, o.y, o.z = map(float, shape.get("quat", (1, 0, 0, 0)))
+            m.scale.x, m.scale.y, m.scale.z = map(float, shape["size"])
+            m.color.r, m.color.g, m.color.b, m.color.a = map(float, shape["color"])
+            m.text = shape.get("text", "")
+            m.points = [Point(x=float(x), y=float(y)) for x, y in shape.get("points", ())]
+            msg.markers.append(m)
+        self._scene.publish(msg)
+
+    def send_joints(self, names, positions) -> None:
+        msg = JointState(name=list(names), position=[float(q) for q in positions])
+        msg.header.stamp = self._node.get_clock().now().to_msg()
+        self._joints.publish(msg)
+
+    def close(self) -> None:
         self._node.destroy_node()
         rclpy.try_shutdown()

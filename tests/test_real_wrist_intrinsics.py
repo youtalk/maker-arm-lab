@@ -115,7 +115,7 @@ def test_uvc_wrist_hands_dist_to_the_base_class_and_asks_for_mjpg(monkeypatch):
     monkeypatch.setattr(cv2, "VideoCapture", Cap)
     cam = Pinhole.from_ros_k(640, 480, K)
     assert UvcWrist("/dev/null", cam, None, DIST)._maps is not None
-    assert UvcWrist("/dev/null", cam, None)._maps is None
+    assert UvcWrist("/dev/zero", cam, None)._maps is None
     assert asked[cv2.CAP_PROP_FOURCC] == cv2.VideoWriter.fourcc(*"MJPG")
 
 

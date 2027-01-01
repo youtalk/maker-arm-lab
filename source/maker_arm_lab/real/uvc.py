@@ -20,6 +20,7 @@ from collections.abc import Callable, Sequence
 
 import numpy as np
 
+from maker_arm_lab.real import view
 from maker_arm_lab.real.camera_model import Pinhole
 from maker_arm_lab.real.frames import Arrival, CameraInfo, JpegFrame
 
@@ -31,12 +32,14 @@ DEAD_READS = 5
 """Reads in a row with no frame before the camera counts as gone. A read on a camera that left the
 bus fails at once."""
 REOPEN_S = 0.1
-"""Between two tries to open a camera that is gone. On the real arm the wrist camera left the USB
+"""Between two tries to open a camera. On the real arm the wrist camera left the USB
 bus and was back on it within a second (2026-12-30), under the same path."""
 SETTLE_S = 1.0
 """What a reader drops from its first frame on. One of 28 openings of the overhead camera gave striped
 pink frames, and the next one green frames for 0.9 s (2026-12-30). After a loss nothing is dropped:
 the loop waits 2 s at most for a camera that returns."""
+OPEN_TIMEOUT_S = 3.0
+"""How long to try to open a camera: the viewer (``real.view``) lets go of it within a second."""
 JPEG_QUALITY = 95
 """Of the undistorted overhead frames, OpenCV's scale."""
 FRAME_ID = "overhead_camera"
@@ -47,7 +50,8 @@ class UvcReader:
     for each frame. The camera may ignore the size, so the callback checks it. ``fourcc`` asks for
     a pixel format; most USB cameras give their full size at a full rate only as "MJPG". It asks
     for ``BUFFERS`` buffers, because a longer queue makes every frame older when the callback is
-    slower than the camera.
+    slower than the camera. It holds the device's lock (``real.view``) until ``close``, and leaves
+    a few copies a second of the frames for the viewer.
     ``on_error`` hears of a callback that raised, and the reading goes on. ``error`` says that the
     camera gives no frame now, for example because its cable came off. The reader then opens
     ``device`` again until it is back or ``close`` is called. How long to wait for it is the
@@ -64,9 +68,14 @@ class UvcReader:
         on_error: Callable[[str, Exception], None] | None = None,
     ):
         self._device, self._size, self._fourcc = device, size, fourcc
+        self._lock = view.claim(device)
+        end = time.monotonic() + OPEN_TIMEOUT_S
+        while not self._open():
+            if time.monotonic() > end:
+                self._lock.close()
+                raise RuntimeError(f"cannot open the {name} camera {device}")
+            time.sleep(REOPEN_S)
         self._on_frame, self._on_error, self._name = on_frame, on_error, name
-        if not self._open():
-            raise RuntimeError(f"cannot open the {name} camera {device}")
         self.error: str | None = None
         self.drops = 0
         self._stop = threading.Event()
@@ -106,7 +115,7 @@ class UvcReader:
                 return
 
     def _run(self) -> None:
-        misses = 0
+        copy_at = misses = 0
         settled = None
         while not self._stop.is_set():
             ok, bgr = self._cap.read()
@@ -128,12 +137,16 @@ class UvcReader:
                 if self._on_error is None:
                     raise
                 self._on_error(self._name, err)
+            if arrival >= copy_at:  # after the callback, so the loop's own frame comes first
+                copy_at = arrival + view.PERIOD_NS
+                view.put(self._name, bgr)
 
     def close(self) -> None:
         self._stop.set()
         if self._thread.ident is not None:
             self._thread.join(timeout=1.0)
         self._cap.release()
+        self._lock.close()
 
 
 class UvcOverhead:

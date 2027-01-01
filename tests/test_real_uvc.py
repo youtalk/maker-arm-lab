@@ -205,7 +205,8 @@ def test_a_reader_closes_while_its_camera_is_gone(monkeypatch):
     assert not reader._thread.is_alive()
 
 
-def test_a_device_that_does_not_open_is_named(device):
+def test_a_device_that_does_not_open_is_named(device, monkeypatch):
+    monkeypatch.setattr(uvc, "OPEN_TIMEOUT_S", 0.0)
     device(opens=False)
     with pytest.raises(RuntimeError, match="cannot open the overhead camera /dev/video9"):
         uvc.overhead_stream(RIG)
