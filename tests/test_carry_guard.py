@@ -2,6 +2,7 @@
 perceived carry of a still guard, the refusals and the switch-off pin. The no-truth test of the
 carry entry is ``test_perceived_loop.test_no_decision_reads_the_truth`` (``_carry_scene``)."""
 
+import itertools
 import json
 import math
 from typing import ClassVar
@@ -394,6 +395,70 @@ def test_a_lift_limit_past_every_grip_changes_no_step(monkeypatch):
     with pytest.raises(loop.EvalFailure, match="lift_limit"):
         _rollout(env, rig, policy, budget=budget, perceived=True, lift_limit=75)
     env.close()
+
+
+def test_closed_jaws_that_hold_nothing_close_on_to_a_narrower_part():
+    """The jaws of the real arm on 2027-01-01, one step behind the command. A 2x4 that lies flat stops
+    them at 12.1 mm, and one on its long side at 10.2 mm, under a close at 9.8 mm."""
+
+    plain = grasp.close_gap(0.0158)
+
+    def row(width):
+        return [0.2, 0.0, 0.0048, 1.0, 0.0, width, 0.0048]  # its top lies 9.6 mm over the desk
+
+    def close(part, gap=plain, width=0.0158, height=0.005):
+        """The commands served from the waiting gap on, and the detector after them."""
+        cycle = loop.Cycle(ordinal=1, target=0, start_step=0, stowed_before=set())
+        detector, last, served = loop.HoldDetector(), 0.0163, []
+        for command in (0.0163, 0.0137, *[gap] * 23):
+            detector.update(max(part, last), last, 0.005)
+            last = loop.closed_on_gap(cycle, detector, command, row(width), height, last)
+            served.append(last)
+        return served, detector, cycle
+
+    flat, detector, cycle = close(0.0121)
+    assert flat[2:] == [plain] * 23 and cycle.close_on is None and detector.holding
+    side, detector, cycle = close(0.0102)
+    assert side[2:5] == [plain] * 3 and detector.holding  # it begins once the jaws stand still
+    assert side[9] == side[-1] == pytest.approx(0.0102 - loop.CLOSE_ON_GRIP, abs=0.001)
+    assert all(a - b <= loop.CLOSE_ON_STEP + 1e-9 for a, b in itertools.pairwise(side[2:]))
+    assert (
+        loop.closed_on_gap(cycle, detector, 0.030, row(0.0158), 0.005, side[-1]) == 0.030
+    )  # the jaws open
+    assert cycle.close_on is None
+    empty, detector, _ = close(0.0)
+    assert empty[-1] == loop.CLOSE_ON_MIN and not detector.holding
+    assert close(0.0, gap=0.002)[0][-1] == 0.002  # the policy's own tighter close
+    assert close(0.0, width=0.0)[0][-1] == plain  # no served row
+    assert close(0.0, height=0.019)[0][-1] == loop.CLOSE_ON_MIN
+    assert close(0.0, height=0.028)[0][-1] == plain  # the last try's command, high over the shelf
+
+
+class _Touches(_Teacher):
+    """The teacher, but it closes only to 1 mm under the first part's 30 mm."""
+
+    def step(self, *args, **kwargs):
+        row = super().step(*args, **kwargs)
+        if row[0, 6] < 0.030:
+            row[0, 6] = max(row[0, 6], 0.029)
+        return row
+
+
+def test_a_part_that_the_close_only_touches_is_gripped_with_close_on(monkeypatch):
+    def scene(monkeypatch):
+        env, rig, _, budget, switches = _teacher_scene(monkeypatch)
+        return env, rig, _Touches(env, rig.oracle_factory), budget, switches
+
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 750)
+    switches = {"noise_scales": ZERO, "squeeze_floor": False, "dwell_close": False}
+    off = _run(scene, monkeypatch, **switches)[0]
+    on = _run(scene, monkeypatch, **switches, close_on=True)[0]
+    assert (
+        "close_on" not in off["inference"]["loop"] and on["inference"]["loop"]["close_on"] is True
+    )
+    off, on = (run["episodes"][0]["cycle_census"][0] for run in (off, on))
+    assert not off["hold_detected"] and off["closed_steps"] > 50
+    assert on["hold_detected"] and on["lift_detected"]
 
 
 def test_a_margin_past_the_boxs_half_width_guards_the_teachers_centre_release(monkeypatch):

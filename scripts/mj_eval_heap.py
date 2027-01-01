@@ -215,6 +215,12 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         "served target row's width (loop.floored_gap)",
     )
     parser.add_argument(
+        "--close_on",
+        action="store_true",
+        help="close the jaws on, 1 mm a step, when they reach their close command and hold "
+        "nothing: a part narrower than the served width (loop.closed_on_gap)",
+    )
+    parser.add_argument(
         "--close_gate",
         action="store_true",
         help="hold the jaws at the teacher's landing gap while the pick point is still "
@@ -833,6 +839,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             clear_enough=args.clear_enough,
             carry_limit=args.carry_limit,
             lift_limit=args.lift_limit,
+            close_on=args.close_on,
             late_look=args.late_look,
             obs_delay=stress.obs_delay,
         )
