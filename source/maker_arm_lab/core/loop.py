@@ -270,6 +270,12 @@ straight up first. On the first real arm the pi0.5 policy gripped a brick well a
 rise in 665 steps (2027-01-01, 45 s). The hand crept and pushed the brick out of the picking area. In
 the other 14 tries of four runs there the count came to 22 at most.
 
+``close_on`` (continuous gripper, served row; off by default) closes the jaws further when they come
+to rest at their close command with nothing between them (``closed_on_gap``). The close is 6 mm under
+the served width, and a part that is narrower than the row says is only touched by it. On the first
+real arm three 2x4 bricks stood on their long side, 11 mm thick and not 16 (2027-01-01). The jaws
+touched each of them, the detector read no hold, and two of them tipped over.
+
 ``guard_margin`` M (MS7h, with ``carry_guard``; default ``GUARD_BOX_MARGIN_M``) is the margin in
 meters the guard reads: it lets the jaws open on a lifted part only with the FK pick point M
 inside the served box's interior, and ``guard_rim_steps`` counts its steps inside the interior
@@ -788,6 +794,48 @@ def floored_gap(gap: float, width: float) -> float:
     if width <= 0.0 or gap >= width:
         return gap
     return min(gap, grasp.close_gap(width))
+
+
+CLOSE_ON_STEP = 0.001
+"""m a control step: how fast ``close_on`` shuts the jaws on. From the jaws' stop to the rise the
+policy of ``pi05_flow`` left 15 to 22 steps on the real arm, and the close needs 4 of them."""
+CLOSE_ON_GRIP = 0.0035
+"""m, measured gap over the command: there ``close_on`` holds its command. The real arm's good grips of
+2027-01-01 stood there, at 0.19 N m a mm of it. The detector reads a hold from ``MIN_EXCESS``, 2 mm."""
+CLOSE_ON_ABOVE = 0.010
+"""m over the row's top: ``close_on`` begins under it. The jaws still stand at the last try's command when
+a try begins, and under a wider row that can count as a close. On the real arm's records it did so
+twice, 28 and 101 mm over the shelf, and the true ones came at 4 to 9 mm."""
+CLOSE_ON_MIN = 0.004
+"""m: the narrowest gap that ``close_on`` commands by itself. Empty jaws come to rest at the command, so
+they read no hold there."""
+
+
+def closed_on_gap(
+    cycle: Cycle, detector: HoldDetector, gap: float, row, pick_z: float, last: float
+) -> float:
+    """``close_on``: the continuous gap command once closed jaws have to close further.
+
+    ``gap`` is the command about to be served, ``row`` the served target row, ``pick_z`` the pick
+    point's height, ``last`` the command of the step before, and ``detector`` has this step's measured
+    gap and the ones before it. A command at or over the row's width opens the jaws and forgets the
+    close. It begins down at the part (``CLOSE_ON_ABOVE``) when the jaws stand still less than
+    ``MIN_EXCESS`` over a close command, and then goes down by ``CLOSE_ON_STEP`` until a part stops them
+    ``CLOSE_ON_GRIP`` over the command, or to ``CLOSE_ON_MIN``. A part of the row's width stops them
+    earlier and is gripped as before. Pure except for ``cycle.close_on``."""
+    width = float(row[5])
+    if width <= 0.0 or gap >= width:
+        cycle.close_on = None
+        return gap
+    excess = detector.gaps[-1] - last
+    if cycle.close_on is None:
+        low = pick_z <= float(row[2]) + float(row[6]) + CLOSE_ON_ABOVE
+        if not low or last >= width or excess >= MIN_EXCESS or not detector.still:
+            return gap
+        cycle.close_on = min(gap, last)
+    if excess < CLOSE_ON_GRIP:
+        cycle.close_on = max(CLOSE_ON_MIN, cycle.close_on - CLOSE_ON_STEP)
+    return min(gap, cycle.close_on)
 
 
 GATE_MARGIN = 0.003
@@ -1410,6 +1458,7 @@ class Cycle:
     carry_logp: list | None = None
     swept: int | None = None  # the swept count of the grasp the selector chose (grasp.Grasp)
     not_there: bool = False  # ``_wrist_look``: a rig's wrist camera saw that the target is gone
+    close_on: float | None = None  # m, ``close_on``: the gap it commands, None before it begins
     flat_hold: int = 0  # ``lift_limit``: steps in a row held with no rise begun
     shut_low: float = math.inf  # m, the pick point's lowest height since the jaws closed
     lift_seen: bool = False  # the census read the cycle's first lift (detector or carry)
@@ -2612,6 +2661,7 @@ def rollout(
     clear_enough: float = 0.0,
     carry_limit: int = 0,
     lift_limit: int = 0,
+    close_on: bool = False,
     late_look: int = 0,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
@@ -2779,6 +2829,7 @@ def rollout(
         ("square_wrist", square_wrist),
         ("pick_snap", pick_snap),
         ("dwell_close", dwell_close),
+        ("close_on", close_on),
     ):
         if on and (gripper_mode != "continuous" or ctx_target is None):
             raise EvalFailure(name, "needs the continuous gripper and a served target row")
@@ -3084,6 +3135,8 @@ def rollout(
         switches["carry_limit"] = int(carry_limit)
     if lift_limit:
         switches["lift_limit"] = int(lift_limit)
+    if close_on:
+        switches["close_on"] = True
     if late_look:
         switches["late_look"] = int(late_look)
     if clear_first:
@@ -3568,7 +3621,8 @@ def rollout(
             if record_all:  # the server's reply, before the serving rules below
                 env.loop_policy_action.zero_()
                 env.loop_policy_action[idle] = policy_action[idle].to(torch.float32)
-            if close_gate or squeeze_floor or square_wrist or pick_snap or dwell_close or wrist_fix:
+            on_close = close_gate or squeeze_floor or close_on or dwell_close
+            if on_close or square_wrist or pick_snap or wrist_fix:
                 for i, st in enumerate(states):
                     if st.cycle is None or not rig.idle[i] or bool(tracker.done[i]):
                         continue
@@ -3685,6 +3739,10 @@ def rollout(
                         if floored != gap:
                             gap = floored
                             st.cycle.floored_steps += 1
+                    if close_on:
+                        gap = closed_on_gap(
+                            c, detectors[i], gap, row, float(picks[i][2]), gap_cmd[i]
+                        )
                     action_cpu[i, 6] = gap
         if carry_guard:
             for i, st in enumerate(states):
