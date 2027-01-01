@@ -17,6 +17,7 @@ from maker_arm_lab.core.global_ik import GlobalIK
 from maker_arm_lab.core.parts import MAX_GRASP_WIDTH
 from maker_arm_lab.core.profile import gripper_angle, sim_profile
 from maker_arm_lab.real import arm as real_arm
+from maker_arm_lab.real import loop_record
 from maker_arm_lab.robots.frames import GRIPPER_OPEN_POS, HOME_JOINT_POS
 
 HOME = [HOME_JOINT_POS[n] for n in ARM_JOINT_NAMES]
@@ -204,6 +205,12 @@ def test_the_daemon_arm_starts_only_a_held_and_cool_arm():
         with pytest.raises(RuntimeError, match=why):
             real_arm.DaemonArm(client).start()
         assert client.calls == []
+
+
+def test_the_daemon_arm_says_how_far_behind_its_due_time_a_row_is_played():
+    """The loop record reads the picture age of a played row with it."""
+    assert real_arm.DaemonArm.lead_s == real_arm.STREAM_LEAD_S == loop_record.LEAD_S
+    assert not hasattr(real_arm.SdkArm, "lead_s")
 
 
 def test_the_daemon_arm_reads_as_enabled_only_while_the_daemon_follows_a_cool_arm():

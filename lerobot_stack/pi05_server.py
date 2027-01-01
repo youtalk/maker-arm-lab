@@ -498,6 +498,7 @@ class SharedServer:
             action = self._lines[lane].pop()[:, : ACTION_SHAPE[0]]  # RTC: the served half
             if np.isfinite(action).all():
                 header = {"type": "action", "policy_ms": round(ms, 3)}
+                header["obs_calls"] = self._lines[lane].obs_calls()  # how old the rows are
                 out = {"action": action}
                 if ahead[lane]:  # the rows that the client may smooth this one with
                     out["ahead"] = self._lines[lane].ahead(ahead[lane])[..., : ACTION_SHAPE[0]]

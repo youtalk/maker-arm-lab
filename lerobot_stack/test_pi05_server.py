@@ -90,6 +90,14 @@ def test_a_reply_carries_the_time_of_the_forward_it_waited_for():
     assert times[0] >= 20.0 and times[1] == 0.0
 
 
+def test_a_reply_says_how_many_calls_old_its_rows_observation_is():
+    """The real client turns it into the picture's age at the arm."""
+    model, s = FakeModel(), server()
+    s._predict = model
+    ages = [s.process([(b"a", *step(0.1))])[0][0][1]["obs_calls"] for _ in range(3)]
+    assert ages == [[0], [1], [2]]
+
+
 def test_lanes_with_empty_queues_share_one_forward_and_full_ones_wait_for_none():
     model, s = FakeModel(), server()
     s._predict = model
