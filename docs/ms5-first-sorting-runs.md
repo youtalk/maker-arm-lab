@@ -251,11 +251,11 @@ has used these limits yet.
 
 | Policy and serving | right box | turns in the carry, per try | wrist over +45 degrees at the grip |
 | --- | --- | --- | --- |
-| run 8's policy, 12 rows of delay, with `--eager` and `--glide` | 187 | 0.07 | 43 % |
-| clockwise policy, the same serving | 177 | 0.04 | 1 % |
-| clockwise policy, short forward, 7 rows of delay (run 9) | 184 | 0.10 | 1 % |
-| trained further with frozen first rows, 12 rows of delay | 187 | 0.05 | 0 % |
-| the same, short forward, 5 rows of delay | 163 | 0.38 | 0 % |
+| run 8's policy, 12 rows of delay, with `--eager` and `--glide` | 187 | 0.06 | 43 % |
+| clockwise policy, the same serving | 177 | 0.02 | 1 % |
+| clockwise policy, short forward, 7 rows of delay (run 9) | 184 | 0.06 | 1 % |
+| trained further with frozen first rows, 12 rows of delay | 187 | 0.01 | 0 % |
+| the same, short forward, 5 rows of delay | 163 | 0.34 | 0 % |
 
 All but the last right-box count are too close to tell apart. The training with frozen first rows
 (`--policy.rtc_training_max_delay` of LeRobot 0.7.1) was to allow a shorter delay with no guidance in the
@@ -266,22 +266,36 @@ forward, at other delays:
 
 | Rows of delay | right box | turns in the carry, per try | steps per part | tries that ended with a part in the jaws |
 | --- | --- | --- | --- | --- |
-| 7 | 184 | 0.10 | 232 | 1 |
-| 6 | 182 | 0.05 | 235 | 1 |
-| 5 | 160 | 0.18 | 355 | 14 |
-| 4, and 7 rows played from each chunk | 181 | 0.14 | 244 | 0 |
-| 4, and 6 rows played from each chunk | 181 | 0.15 | 271 | 3 |
+| 7 | 184 | 0.06 | 232 | 1 |
+| 6 | 182 | 0.04 | 235 | 1 |
+| 5 | 160 | 0.16 | 355 | 14 |
+| 4, and 7 rows played from each chunk | 181 | 0.11 | 244 | 0 |
+| 4, and 6 rows played from each chunk | 181 | 0.08 | 271 | 3 |
 
 Without a number of its own a chunk plays as many rows as the delay has. The last two lines play more at a
 shorter delay and lose no parts, so the 160 comes from the 5 played rows and not from the delay. The
 rig serves a delay of 6 since run 10: the longest forward there took 356 ms, and 6 rows are 400 ms at half
 pace.
 
+The turns in both tables were counted again on 2027-01-01. The first count took two tries for one now and
+then, and the way back from the box for a turn. Every number fell, by 0.01 to 0.07.
+
+With `--late_look` the policy plays on after a release while the worker reads the shelf. At a delay of 6
+rows, with a wait of 18 steps:
+
+| | right box | turns in the carry, per try | turns in the approach, per try |
+| --- | --- | --- | --- |
+| without | 182 | 0.04 | 0.67 |
+| with | 189 | 0.04 | 0.36 |
+| with, but not after a release that the rig made | 187 | 0.08 | 0.34 |
+
+The hand is then on its way to the next brick when the new target comes, and it turns back half as often.
+
 ## 11. Open items
 
 - The rows are still played from pictures 0.6 to 0.9 s old. The policy's forward is the largest part.
 - The arm stands 3 to 4 mm off its command, and the loop corrects only the last way down. The correction
   belongs in the controller of maker-arm-rs.
-- `--look_ahead` and `--carry_limit` have not run on the real arm. The arm still stands over the box for
-  about 2 s at each release.
+- `--look_ahead`, `--late_look` and `--carry_limit` have not run on the real arm. The arm still stands over the box for
+  about 2 s at each release. `--late_look` is to take most of that away.
 - All runs had 2x4 bricks that lay alone. Other parts, touching parts and a full heap are not tried.

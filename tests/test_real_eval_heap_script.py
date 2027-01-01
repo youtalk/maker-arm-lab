@@ -224,7 +224,8 @@ def test_pi05_is_served_as_its_reads_were():
     added = {k.strip("-"): float(v) for k, v in zip(*[iter(client)] * 2)}
     pi05 = real_eval_heap.POLICIES["pi05_rig"]
     # since the rig's first runs, 2026-12-31
-    rig = {"lift_budget": 300, "square_above": 0.080, "scripted_rake": False}
+    rig = {"lift_budget": 300, "lift_limit": 45, "close_on": True}
+    rig |= {"square_above": 0.080, "scripted_rake": False}
     assert pi05.switches == {**real_eval_heap.SERVED_SWITCHES, **added, **rig}
     assert pi05.view == "rig_view"
     for place in ("stand", "left", "right"):
@@ -271,6 +272,8 @@ def test_the_policy_flag_picks_the_loops_switches(monkeypatch, capsys):
         "retry_noise_at": 20,
         "guard_margin": 0.020,
         "lift_budget": 300,
+        "lift_limit": 45,
+        "close_on": True,
         "square_above": 0.080,
         "scripted_rake": False,
     }
@@ -456,7 +459,9 @@ def test_a_camera_without_a_picture_is_refused_before_the_arm_is_taken():
 
 def test_the_client_looks_at_the_shelf_before_it_moves(capsys):
     boxes = [(0.1, 0.2, 0.0), (0.2, 0.2, 0.0), (0.1, -0.2, 0.0), (0.2, -0.2, 0.0)]
-    answers = iter([([(0.15, 0.0)], []), ([(0.15, 0.0), (0.2, 0.05)], [])])
+    nothing = {"detections": []}
+    beyond = {"detections": [], "outside": [[0.267, 0.051]]}
+    answers = iter([([(0.15, 0.0)], nothing), ([(0.15, 0.0), (0.2, 0.05)], beyond)])
     moves, margins = [], []
 
     def warm_up(margin):
@@ -473,9 +478,10 @@ def test_the_client_looks_at_the_shelf_before_it_moves(capsys):
     real_eval_heap.look(env, 2)  # the second picture shows both bricks
     first, second = capsys.readouterr().out.splitlines()
     assert first.startswith("NO look: 1 bricks, not 2") and second.startswith("GOOD look")
-    assert second.endswith("the camera moved by 3 px since its calibration, corrected")
+    assert "the camera moved by 3 px since its calibration, corrected" in second
+    assert second.endswith("pull them 3 cm toward the arm") and "1 MORE" in second
     assert margins == [0.0, shelf.BESIDE_M]  # the slower question only after a NO
-    backend.warm_up = lambda margin: ([], [])
+    backend.warm_up = lambda margin: ([], nothing)
     with pytest.raises(EvalFailure) as err:
         real_eval_heap.look(env, 0)
     assert err.value.reason == "look" and "no brick" in err.value.detail

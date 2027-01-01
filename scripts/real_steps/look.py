@@ -114,6 +114,7 @@ def look(args) -> tuple[bool, str]:
             break
     why = [moved] if moved else []
     why += shelf.faults(boxes, bricks, reply.get("outside", []), args.bricks, rig)
+    remark += shelf.pull(shelf.far_edge(reply, rig), rig)
     return not why, shelf.verdict(why, boxes, bricks, remark)
 
 

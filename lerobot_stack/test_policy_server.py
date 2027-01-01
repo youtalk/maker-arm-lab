@@ -660,6 +660,24 @@ def test_obs_calls_keeps_counting_on_a_repeated_action_and_is_minus_one_before_a
     assert ages[11] == 3  # the call-8 forward
 
 
+def test_a_row_that_plays_on_forwards_only_before_its_queue_runs_out():
+    """Refill at 7 of 10 actions, a delay of 2. Row 1 plays on from call 2, so its next forward waits
+    until 2 actions are left. A replan flag goes before it."""
+    from policy_server import DelayLine
+
+    line, due = DelayLine(2, refill=7), []
+    for call in range(10):
+        on = np.array([False, call >= 2])
+        now = line.due(np.zeros(2, bool), on)
+        due.append(now)
+        for row in now:
+            line.put(row, np.full((10, 1), float(call)))
+        line.pop()
+    assert [call for call, rows in enumerate(due) if 0 in rows] == [0, 3, 6, 9]
+    assert [call for call, rows in enumerate(due) if 1 in rows] == [0, 8]
+    assert line.due(np.array([False, True]), np.array([True, True])) == [1]
+
+
 def test_an_empty_queue_repeats_the_last_action():
     _, step, calls = _delayed(3)
     served = [step(call, np.array([call == 8]))[0] for call in range(12)]

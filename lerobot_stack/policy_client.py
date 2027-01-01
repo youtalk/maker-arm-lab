@@ -87,12 +87,14 @@ class ServerPolicy:
         replan: np.ndarray | None = None,
         retry: np.ndarray | None = None,
         prompt: np.ndarray | None = None,
+        play_on: np.ndarray | None = None,
         ahead: int = 0,
     ) -> np.ndarray:
         """``replan`` is the (batch,) bool per-env replan flag of ``--replan_on_switch``,
-        ``retry`` the per-env retry flag of ``--retry_noise_at`` and ``prompt`` the per-env
-        subtask id of ``--pi05_prompt``; None leaves each off the wire, which an older server
-        needs. ``ahead`` K asks for the K rows that the policy will serve after this one, which go to
+        ``retry`` the per-env retry flag of ``--retry_noise_at``, ``prompt`` the per-env
+        subtask id of ``--pi05_prompt`` and ``play_on`` the per-env flag of ``--late_look``: play the
+        rows of the chunk in hand and start no forward. None leaves each off the wire, which an older
+        server needs. ``ahead`` K asks for the K rows that the policy will serve after this one, which go to
         ``self.ahead``, (batch, K, 7), NaN past the last that it has."""
         arrays = {"state": state, "wrist": wrist, "overhead": overhead}
         if context is not None:
@@ -105,6 +107,8 @@ class ServerPolicy:
             arrays[policy_protocol.RETRY_KEY] = np.asarray(retry, dtype=bool)
         if prompt is not None:
             arrays[policy_protocol.PROMPT_KEY] = np.asarray(prompt, dtype=np.int16)
+        if play_on is not None:
+            arrays[policy_protocol.PLAY_ON_KEY] = np.asarray(play_on, dtype=bool)
         started = time.perf_counter()
         request = {"type": "step", "batch": int(state.shape[0])}
         if ahead:

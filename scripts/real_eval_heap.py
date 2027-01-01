@@ -166,15 +166,22 @@ SERVED_PI05_SWITCHES = {
     "retry_noise_at": 20,
     "guard_margin": 0.020,
     "lift_budget": 300,
+    "lift_limit": 45,
+    "close_on": True,
     "square_above": 0.080,
     "scripted_rake": False,
 }
-"""S's switches, the two that the pi0.5 reads add (MS7h), and three of the rig's first runs. A try with
+"""S's switches, the two that the pi0.5 reads add (MS7h), and five of the rig's first runs. A try with
 no lift ends after ``lift_budget`` steps, 26 s at half pace and not 70: on the simulator 99 % of the
 first grips come by step 525 and 95 % by 291. The wrist turns to the part from ``square_above`` m
 over it on and not from 0.040, so it touches fewer parts more than 20 degrees askew: 52 of 608
-against 100 of 605. With both, 544 of 600 parts were stowed, and 542 without them. No rake: with no
-grip possible the loop would sweep the closed jaws along the desk, which no real arm has done yet."""
+against 100 of 605. With both, 544 of 600 parts were stowed, and 542 without them. A part held for
+``lift_limit`` steps with no rise begun, 3 s at half pace, goes to the rig. On the simulator the
+policy of ``pi05_flow`` began to rise after 17 steps at the median and 22 at p90. It stood 45 steps
+in 30 of 1,052 tries, each with the target in the jaws, and 16 of them ended with no stow.
+``close_on`` grips a brick that lies on its long side, 10 mm between the jaws and not 12. No rake:
+with no grip possible the loop would sweep the closed jaws along the desk, which no real arm has
+done yet."""
 PI05_FORWARD_S = 0.9
 """What a refill of the pi0.5 queue may add to a tick. It runs up to two forwards, because a still
 chunk is drawn again. One took at most 166 ms on an idle RTX 5090
@@ -293,6 +300,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="take the next selection's overhead picture while the arm carries, and not at the "
         "release, where the arm waits for it",
+    )
+    parser.add_argument(
+        "--late_look",
+        action="store_true",
+        help="let the hand go on while the picture of the release is read, and not stand for it",
     )
     parser.add_argument("--namespace", default="/conduit")
     parser.add_argument(
@@ -545,13 +557,14 @@ def look(env, want: int) -> None:
     moves = getattr(env.overhead_source, "stand_moves", [])
     for n in range(LOOKS):
         before = len(moves)
-        bricks, outside = backend.warm_up(shelf.BESIDE_M if n else 0.0)
+        bricks, seen = backend.warm_up(shelf.BESIDE_M if n else 0.0)
         why, remark = [], ""
         if moves:  # one per picture, for a rig that has the shelf's edges
-            seen = [px for px in moves[before:] if px is not None]
-            moved, remark = shelf.camera_moved(seen[-1] if seen else None)
+            px = [px for px in moves[before:] if px is not None]
+            moved, remark = shelf.camera_moved(px[-1] if px else None)
             why = [moved] if moved else []
-        why += shelf.faults(backend.boxes, bricks, outside, want, env.rig)
+        why += shelf.faults(backend.boxes, bricks, seen.get("outside", []), want, env.rig)
+        remark += shelf.pull(shelf.far_edge(seen, env.rig), env.rig)
         print(shelf.verdict(why, backend.boxes, bricks, remark), flush=True)
         if not why:
             return
@@ -707,6 +720,7 @@ def build_world(args, world: dict) -> None:
         env.cfg.num_bricks,
         read_lift="lift" not in args.without,
         ahead=args.look_ahead,
+        late=args.late_look,
     )
     if bricks is None:
         env.perception_backend.warm_up()
@@ -753,6 +767,7 @@ def real_block(args, world: dict) -> dict:
         "worker_id": world.get("worker_id"),
         "without": args.without,
         "look_ahead": args.look_ahead,
+        "late_look": args.late_look,
         "camera_path": args.camera_path,
         "row_grid": args.row_grid,
         "marker": marker_block(env),

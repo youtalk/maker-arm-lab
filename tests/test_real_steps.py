@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import pty
 import signal
 import subprocess
 import sys
@@ -55,7 +56,10 @@ def test_look_says_why_the_shelf_is_not_ready():
     assert faults(boxes, bricks, [], 2, rig) == []
     assert faults(boxes[:3], bricks, [], 2, rig) == ["3 boxes, not two on each side"]
     assert faults([*boxes[:3], (0.3, -0.2)], bricks, [], 2, rig) == [
-        "box out of its band [[300, -200]]"
+        "PUSH the far right box, seen from the arm, 9 cm toward the arm"
+    ]
+    assert faults([(0.03, 0.24), *boxes[1:]], bricks, [], 2, rig) == [
+        "PUSH the near left box, seen from the arm, 2 cm away from the arm and 2 cm inward"
     ]
     assert faults([*boxes[:3], (0.218, -0.176)], bricks, [], 2, rig) == []  # 3 mm are no fault
     assert faults(boxes, bricks, [], 0, rig) == [] and faults(boxes, [], [], 0, rig) == ["no brick"]
@@ -63,6 +67,25 @@ def test_look_says_why_the_shelf_is_not_ready():
         "1 bricks, not 2",
         "OUTSIDE the picking area (x 125 to 265, y -90 to 90 mm): [[273, 10]]",
     ]
+
+
+def test_look_says_that_the_arm_leaves_the_bricks_at_the_far_edge():
+    """What the worker read before the run of 2027-01-01 11:59: the area's edge cut one brick, and the
+    middle of another lay outside. At y -103 mm it reads a box's rim."""
+    rig = RigConfig(tray_centre=(0.195, 0.0), tray_interior=(0.14, 0.18), parts=((0.0318, 0.0158),))
+    reply = {
+        "detections": [
+            {"centre": [0.233, 0.058, 0.0], "size": [0.0318, 0.0158, 0.0096]},
+            {"centre": [0.254, -0.011, 0.0], "size": [0.0238, 0.0078, 0.0096]},
+            {"centre": [0.181, -0.041, 0.0], "size": [0.0798, 0.0318, 0.0096]},
+        ],
+        "outside": [[0.267, 0.051], [0.197, -0.103]],
+    }
+    far = shelf.far_edge(reply, rig)
+    assert far == [[0.254, -0.011, 0.0], [0.267, 0.051]]
+    words = shelf.pull(far, rig)
+    assert "2 MORE at the far edge" in words and "pull them 3 cm toward the arm" in words
+    assert shelf.pull([], rig) == "" and shelf.far_edge({"detections": []}, rig) == []
 
 
 def test_look_says_when_the_camera_has_moved():
@@ -230,6 +253,50 @@ def test_a_ctrl_c_reaches_the_client_and_the_arm_holds(arm, put, waits, tmp_path
     out, _ = step.communicate(timeout=20)
     assert 'EVAL_FAIL {"reason": "interrupted"}' in out and "THE ARM HOLDS" in out
     assert step.returncode == 3 and not client.exists()
+
+
+def _on_a_terminal(tmp_path, step):
+    """``arm.sh STEP`` on a terminal of its own: the process and the terminal's other end."""
+    ours, theirs = pty.openpty()
+    run = subprocess.Popen(
+        ["setsid", "--ctty", "bash", str(STEPS / "arm.sh"), step],
+        stdin=theirs,
+        stdout=theirs,
+        stderr=theirs,
+        env={**os.environ, "ARM_DATA": str(tmp_path), "ARM_IF": "sim"},
+    )
+    os.close(theirs)
+    return run, ours
+
+
+def test_the_client_stays_on_its_cores(arm, put, waits):
+    core = min(os.sched_getaffinity(0))
+    put(f"CORES={core}")
+    arm("serve", typed="yes\n")
+    assert os.sched_getaffinity(int(waits()[0].name)) == {core}
+
+
+def test_a_closed_terminal_does_not_stop_the_way_home(arm, put, tmp_path):
+    put(f"START={WAKES}")
+    arm("serve", typed="yes\n")
+    run, terminal = _on_a_terminal(tmp_path, "home")
+    time.sleep(1.5)
+    os.close(terminal)
+    assert run.wait(timeout=40) == 0
+    assert "GOOD release" in (tmp_path / "runs" / "sim.home.log").read_text()
+    assert arm("status") == " no daemon\n"
+
+
+def test_a_ctrl_c_on_the_way_home_holds_the_arm_and_says_so(arm, put, tmp_path):
+    put(f"START={WAKES}")
+    arm("serve", typed="yes\n")
+    run, terminal = _on_a_terminal(tmp_path, "home")
+    time.sleep(1.5)
+    os.write(terminal, b"\x03")
+    assert run.wait(timeout=20) == 3
+    assert b"THE ARM HOLDS" in os.read(terminal, 1 << 16)
+    os.close(terminal)
+    assert "GOOD release" in arm("home")
 
 
 def test_a_step_out_of_its_order_moves_nothing(arm, waits):

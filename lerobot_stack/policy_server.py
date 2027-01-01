@@ -296,8 +296,12 @@ class DelayLine:
         self._born: list = []  # per row: the call whose observation its queue's chunk is from
         self._rngs: list = []  # per row: its delay generator, under jitter only
 
-    def due(self, replan: np.ndarray) -> list[int]:
+    def due(self, replan: np.ndarray, play_on: np.ndarray | None = None) -> list[int]:
+        """``play_on`` rows wait with their next forward until their queue holds D actions."""
         rows = len(replan)
+        refill = np.where(
+            np.zeros(rows, bool) if play_on is None else play_on, self.delay, self.refill
+        )
         if len(self._queues) != rows:
             self._queues = [deque() for _ in range(rows)]
             self._pending, self._last = [None] * rows, [None] * rows
@@ -313,7 +317,7 @@ class DelayLine:
         return [
             i
             for i, queue in enumerate(self._queues)
-            if replan[i] or (self._pending[i] is None and len(queue) <= self.refill)
+            if replan[i] or (self._pending[i] is None and len(queue) <= refill[i])
         ]
 
     def put(self, row: int, actions) -> None:
