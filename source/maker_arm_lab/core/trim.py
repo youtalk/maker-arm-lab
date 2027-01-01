@@ -16,6 +16,10 @@ asks for: in run 8 the tips came to 0.5 mm over the shelf by the numbers, and th
 a finger that touches something does not wind it up, and it leaves over ``FADE_STEPS`` when a part is
 held or the hand goes away.
 
+``glide`` brings the command to each of these places along a minimum-jerk curve, from the speed that it
+has. Without it the command stops over the part from 95 mm/s in one step, takes a trim of 9 mm in one
+step and starts down at full speed. These were the largest jerks of run 8, 253 m/s3.
+
 ``stand_off`` is the same error for the simulated arm (``arm_error``)."""
 
 from __future__ import annotations
@@ -50,20 +54,78 @@ loop holds the arm at 15 N (``torque.FORCE_CAP_N``); the daemon of maker-arm-rs 
 GRIP_STEPS = 20
 """The steps at the bottom that a close and the hold detector get."""
 FADE_STEPS = 8
+GLIDE_STEP = 0.006
+"""m a step: the peak speed of a glide, 90 mm/s on the rig."""
+GLIDE_MIN_STEPS = 3
+GLIDE_FROM = 0.016
+"""m over the waiting place: a falling hand starts to brake here."""
+NO_PATH = 0.040
+"""m a step: over it the command jumped, and a glide starts from rest."""
 COUNTS = ("trim_waits", "trim_timeouts", "trim_limited")
 """In the payload's ``perception`` block: the descents that waited over the part, the waits that ran
 out, and the trims cut to their limit."""
 
 
+def toward(place, speed, change, goal, steps: int) -> tuple[float, float, float]:
+    """One axis, in steps of time: the (place, speed, change of speed) one step on, on the curve of the
+    least jerk that comes to rest in ``goal`` after ``steps`` steps. Pure."""
+    n = float(steps)
+    d, e, f = goal - place - speed * n - change * n * n / 2, -speed - change * n, -change
+    c3 = (10 * d - 4 * e * n + f * n * n / 2) / n**3
+    c4 = (-15 * d + 7 * e * n - f * n * n) / n**4
+    c5 = (6 * d - 3 * e * n + f * n * n / 2) / n**5
+    return (
+        place + speed + change / 2 + c3 + c4 + c5,
+        speed + change + 3 * c3 + 4 * c4 + 5 * c5,
+        change + 6 * c3 + 12 * c4 + 20 * c5,
+    )
+
+
+class Glide:
+    """The command on its way to the places that ``Trim`` names."""
+
+    def __init__(self):
+        self.at = None  # the last command
+        self.speed = self.change = (0.0, 0.0, 0.0)
+        self.steps, self._goal = 0, None
+
+    def follow(self, command) -> None:
+        """The command goes its own way: keep its speed for a glide to come."""
+        speed = tuple(a - b for a, b in zip(command, self.at or command))
+        jumped = math.hypot(*speed) > NO_PATH
+        speed = (0.0, 0.0, 0.0) if jumped else speed
+        self.change = tuple(a - b for a, b in zip(speed, self.speed))
+        self.at, self.speed = tuple(command), speed
+        self.steps, self._goal = 0, None
+
+    def __call__(self, goal) -> tuple[float, float, float]:
+        """The next command on the way to ``goal``."""
+        if self._goal is None or math.dist(goal, self._goal) > SINKS / 2:
+            need = math.ceil(1.875 * math.dist(goal, self.at) / GLIDE_STEP)
+            self.steps, self._goal = max(self.steps - 1, GLIDE_MIN_STEPS, need), tuple(goal)
+        if self.steps > 0:
+            axes = [
+                toward(*axis, self.steps) for axis in zip(self.at, self.speed, self.change, goal)
+            ]
+            self.at, self.speed, self.change = zip(*axes)
+            self.steps -= 1
+        else:
+            self.at, self.speed, self.change = tuple(goal), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)
+        return self.at
+
+
 class Trim:
     """One env's trim. ``counts`` hears of waits, of those that ran out and of trims cut to the limit."""
 
-    def __init__(self, counts: Counter):
+    def __init__(self, counts: Counter, glide: bool = False):
         self.counts = counts
+        self.glide = Glide() if glide else None
         self.descents: list[dict] = []
         """Per wait its end: the trim and what was left in xy (mm), and the steps it took."""
         self.x = self.y = self.z = 0.0
         self.busy = False  # the hand waits or still goes down: no time to close
+        self.asked = False
+        """The loop sets it: a wrist look is on its way, and the hand does not go down without it."""
         self._leave = 0
         self._shift = (0.0, 0.0, 0.0)
         self._least = -math.inf
@@ -79,9 +141,21 @@ class Trim:
         """The offset (m, world x y z) for the commanded pick point ``want`` (``pick_snap``'s shift is
         in it), with the measured ``pick`` and the served target ``row`` (``target_context``).
         ``live`` is ``snap_window`` before a hold."""
+        want, glide = [float(v) for v in want], self.glide
+        shift = self._rule(want, pick, row, live)
+        if glide is None:
+            return shift
+        aim = [a + b for a, b in zip(want, shift)]
+        if live and (self._down or self._waited):
+            self._shift = tuple(a - b for a, b in zip(glide(aim), want))
+            return self._shift
+        glide.follow(aim)
+        return shift
+
+    def _rule(self, want, pick, row, live: bool) -> tuple[float, float, float]:
         self.busy = False
         if live:
-            self._shift = self._live([float(v) for v in want], [float(v) for v in pick], row)
+            self._shift = self._live(want, [float(v) for v in pick], row)
             return self._shift
         if self._last is not None:
             self._leave = FADE_STEPS
@@ -91,41 +165,60 @@ class Trim:
             share, self._leave = (self._leave - 1) / self._leave, self._leave - 1
             self._shift = tuple(v * share for v in self._shift)
         x, y, z = self._shift
-        if float(want[2]) > self._least + WAIT_ABOVE:  # the hand left the part's place
+        if want[2] > self._least + WAIT_ABOVE:  # the hand left the part's place
             self._least = -math.inf
-        return x, y, max(z, self._least - float(want[2]))
+        return x, y, max(z, self._least - want[2])
 
     def _live(self, want, pick, row) -> tuple[float, float, float]:
         goal, middle, half = (float(row[0]), float(row[1])), float(row[2]), float(row[6])
         last, self._last = self._last or (math.inf, math.inf, pick[2]), pick
         still = math.dist(pick[:2], last[:2]) < STILL
+        glide = self.glide
+        glides = glide is not None and glide.steps > 0
+        # A glide goes to the part's own middle. The policy's rows tremble by a millimetre, and a goal
+        # that moves with them is never reached: the jaws would stay open.
+        aside = (0.0, 0.0) if glide is None else (goal[0] - want[0], goal[1] - want[1])
         if self._down:
-            self._height -= DOWN_STEP
+            self._height -= DOWN_STEP if glide is None else math.inf
             bottom = max(middle, middle - half + OVER_DESK)
             low = self._low > 0 or self._height < bottom
             self._low += low
             self._answer = max(0, self._answer - 1) if low else ANSWER_STEPS
+            # The time at the bottom starts when the glide down ends, and only once: the policy's
+            # height trembles, and each new glide would hold the jaws open again.
+            if glide is not None and (self._low == 1 or (glides and self._low == 2)):
+                self._low, self._answer = 1, ANSWER_STEPS
             self.busy = self._answer > 0 or last[2] - pick[2] > SINKS
             if low:  # at the bottom, and after the grip's time back to the policy's height
                 back = DOWN_STEP * max(0, self._low - GRIP_STEPS)
                 self._height = min(max(want[2], bottom), bottom + back)
             floor = middle - half + COMMAND_FLOOR
             self._least = max(floor, bottom + self.z)
-            return self.x, self.y, max(floor, self._height + self.z) - want[2]
+            z = max(floor, self._height + self.z) - want[2]
+            return self.x + aside[0], self.y + aside[1], z
         self._height = middle + half + WAIT_ABOVE
-        there = still and math.dist(pick[:2], goal) < IN_PLACE
+        there = still and not self.asked and math.dist(pick[:2], goal) < IN_PLACE
         rests, waits = abs(last[2] - pick[2]) < SINKS, want[2] < self._height
-        self._answer -= self._answer > 0
-        # ``pick_snap`` brings the command over the part first, a few mm a step.
-        if still and not there and not self._answer and math.dist(want[:2], goal) < IN_PLACE:
-            x, y = self.x + want[0] - pick[0], self.y + want[1] - pick[1]
+        if glide is not None:
+            falls = glide.speed[2] < -SINKS and want[2] < self._height + GLIDE_FROM
+            waits = waits or falls or self._waited > 0
+            there, still = there and not glides, still and not glides
+            # it comes in slowly, and its height is read then
+            rests = abs(last[2] - pick[2]) < STILL
+        self._answer = ANSWER_STEPS if glides else self._answer - (self._answer > 0)
+        # ``pick_snap`` brings the command over the part first, a few mm a step. A glide goes there by
+        # itself, and takes its trims only there.
+        base = want if glide is None else goal
+        over_it = math.dist(want[:2], goal) < IN_PLACE if glide is None else waits
+        if still and over_it and not there and not self._answer and not self.asked:
+            x, y = self.x + base[0] - pick[0], self.y + base[1] - pick[1]
             over = max(1.0, math.hypot(x, y) / LIMIT)
             self.counts["trim_limited"] += over > 1.0
             self.x, self.y, self._answer = x / over, y / over, ANSWER_STEPS
         if not waits:
             return self.x, self.y, 0.0
         self.counts["trim_waits"] += self._waited == 0
-        self._waited += 1
+        self._waited += not glides or self._waited == 0
         self._down = (there and rests and self._waited > 1) or self._waited > WAIT_STEPS
         self.counts["trim_timeouts"] += self._down and not there
         self.busy = True
@@ -136,7 +229,7 @@ class Trim:
             named = zip("xyz", (1e3 * self.x, 1e3 * self.y, 1e3 * self.z))
             row = {**dict(named), "left_x": left[0], "left_y": left[1]}
             self.descents.append({k: round(v, 1) for k, v in row.items()} | {"steps": self._waited})
-        return self.x, self.y, self._height + self.z - want[2]
+        return self.x + aside[0], self.y + aside[1], self._height + self.z - want[2]
 
 
 OFF_HIGH, OFF_LOW = (0.090, 0.003), (0.060, 0.016)

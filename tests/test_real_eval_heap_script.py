@@ -235,6 +235,7 @@ def test_pi05_is_served_as_its_reads_were():
             **served.switches,
             "blend": 1.5,
             "snap_measured": True,
+            "glide": True,
             "close_gate": True,
             "clear_enough": 0.020,
         },

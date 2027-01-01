@@ -247,6 +247,11 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         "over the part, and keep the hand up until then (core.trim)",
     )
     parser.add_argument(
+        "--glide",
+        action="store_true",
+        help="with --snap_measured: minimum-jerk curves for the command near the desk (core.trim.Glide)",
+    )
+    parser.add_argument(
         "--arm_error",
         type=float,
         default=0.0,
@@ -518,6 +523,8 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         parser.error("--blend is a sigma of 0 or more control steps and needs --server")
     if args.snap_measured and not args.pick_snap:
         parser.error("--snap_measured trims --pick_snap's command and needs it")
+    if args.glide and not args.snap_measured:
+        parser.error("--glide smooths --snap_measured's command and needs it")
     if not 0.0 <= args.arm_error < math.inf:
         parser.error("--arm_error is a scale of 0 or more")
     if not 0.0 <= args.clear_enough < math.inf or (args.clear_enough and not args.perceived):
@@ -797,6 +804,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             square_above=args.square_above,
             blend=args.blend,
             snap_measured=args.snap_measured,
+            glide=args.glide,
             arm_error=args.arm_error,
             clear_enough=args.clear_enough,
             obs_delay=stress.obs_delay,

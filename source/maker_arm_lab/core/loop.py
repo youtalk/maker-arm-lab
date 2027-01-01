@@ -287,6 +287,9 @@ block records it only when on.
 MEASURED pick point is over the part, and keeps the hand up and the jaws open until then
 (``core.trim.Trim``): an arm that stands beside its command lands a finger on the part otherwise.
 It reads the joint angles that the arm reports, no contact and no part pose but the served row.
+``glide`` (with ``snap_measured``; off by default) brings the command to the waiting place, over each
+trim and down to the part along minimum-jerk curves (``core.trim.Glide``). A rig's wrist look then
+answers while the hand goes on, and the hand waits for it only over the part.
 ``arm_error`` S (0 is off) gives the simulated arm that error, S times the first arm's
 (``core.trim.stand_off``). ``clear_enough`` M (m; 0 is off) ranks every free space over M as equal
 in the perceived selector, so that the narrower side of a part wins (``grasp.rank_grasps``). The
@@ -1372,6 +1375,7 @@ class Cycle:
     seen_yaw: float = 0.0
     serving_row: list | None = None
     in_window: bool = False
+    asked: tuple | None = None  # a late wrist look on its way, and whether its target is covered
     # The MS7d census: the target's true centre lay in a true box region, any box, at the
     # selection (``TruthReads.boxed``); None without desk boxes. A metric read only.
     target_in_box: bool | None = None
@@ -2267,15 +2271,26 @@ def backend_of(env):
     return getattr(env, "perception_backend", None) or SimPerception(shift)
 
 
-def _wrist_look(st: EnvState, env, rig, i: int, pick, row) -> None:
+def _wrist_look(st: EnvState, env, rig, i: int, pick, row, late: bool = False) -> None:
     """``wrist_fix``: take a wrist look at the cycle's target if ``look_due`` says so, and set
     the serving row from it (``wrist_row``). ``row`` is the target row served at selection. A
-    miss or a covered target keeps the serving row as it is."""
+    miss or a covered target keeps the serving row as it is. ``late`` lets a wrist camera with
+    ``ask`` answer on a later step, and the hand goes on meanwhile."""
     c = st.cycle
-    if not look_due(c, pick, row if c.serving_row is None else c.serving_row):
+    due = look_due(c, pick, row if c.serving_row is None else c.serving_row)
+    if c.asked is not None:
+        call, covered = c.asked
+        if not call.done():
+            return
+        look, c.asked = call.result(), None
+    elif due:
+        x, y, yaw, covered = backend_of(env).wrist_look(env, rig, i, c.target)
+        if late and hasattr(st.wrist, "ask"):
+            c.asked = st.wrist.ask((x, y), yaw, covered), covered
+            return
+        look = st.wrist.look((x, y), yaw, covered)
+    else:
         return
-    x, y, yaw, covered = backend_of(env).wrist_look(env, rig, i, c.target)
-    look = st.wrist.look((x, y), yaw, covered)
     st.counts["wrist_looks"] += 1
     st.counts["wrist_covered"] += covered
     st.counts["wrist_misses"] += look is None and not covered
@@ -2530,6 +2545,7 @@ def rollout(
     square_above: float = SQUARE_ABOVE,
     blend: float = 0.0,
     snap_measured: bool = False,
+    glide: bool = False,
     arm_error: float = 0.0,
     clear_enough: float = 0.0,
 ) -> dict:
@@ -2605,8 +2621,9 @@ def rollout(
     it needs ``square_wrist``.
     ``blend`` smooths the policy's arm rows (``core.blend``), a Gaussian's sigma in control steps. It
     needs a policy whose ``step`` takes ``ahead`` and leaves the rows after its own in ``ahead``.
-    ``snap_measured``, ``arm_error`` and ``clear_enough`` are the module docstring's: the first
-    needs ``pick_snap``, the last ``perceived``, and the two numbers are 0 or more.
+    ``snap_measured``, ``glide``, ``arm_error`` and ``clear_enough`` are the module docstring's: the
+    first needs ``pick_snap``, the second the first, the last ``perceived``, and the two numbers are
+    0 or more.
     ``record_all`` (MS7i) is the module docstring's; it needs a policy, desk boxes, the
     continuous gripper, a served target row and the env's recorder with ``record_all``.
     ``pi05_prompt`` (MS7i) is the module docstring's; it needs a policy and a served target row,
@@ -2732,6 +2749,8 @@ def rollout(
         raise EvalFailure("blend", "is a sigma of 0 or more control steps and needs a policy")
     if snap_measured and not pick_snap:
         raise EvalFailure("snap_measured", "trims pick_snap's command: it needs pick_snap")
+    if glide and not snap_measured:
+        raise EvalFailure("glide", "smooths snap_measured's command: it needs snap_measured")
     if not 0.0 <= arm_error < math.inf:
         raise EvalFailure("arm_error", "is a scale of 0 or more")
     if not 0.0 <= clear_enough < math.inf or (clear_enough and not perceived):
@@ -2981,6 +3000,8 @@ def rollout(
         switches["blend"] = float(blend)
     if snap_measured:
         switches["snap_measured"] = True
+    if glide:
+        switches["glide"] = True
     if arm_error:
         switches["arm_error"] = float(arm_error)
     if clear_enough:
@@ -2995,7 +3016,7 @@ def rollout(
             switches["vote_weights"]["stage"] = "final"
     replan = torch.zeros(num_envs, dtype=torch.bool)  # envs whose row changed since the last step
     smooth = Blend(blend, lambda q: commanded_pick(rig.ik, q)[2]) if blend else None
-    trims = [trim.Trim(st.counts) for st in states]
+    trims = [trim.Trim(st.counts, glide) for st in states]
     # The pick point's last GATE_WINDOW + 1 heights per env, the gate's descent read.
     pick_z_hist = [deque(maxlen=GATE_WINDOW + 1) for _ in range(num_envs)]
     # The roll command each env received on the last step, ``square_wrist``'s rate read.
@@ -3447,7 +3468,8 @@ def rollout(
                         continue
                     c = st.cycle
                     if wrist_fix:
-                        _wrist_look(st, env, rig, i, picks[i], ctx_target[i])
+                        _wrist_look(st, env, rig, i, picks[i], ctx_target[i], late=glide)
+                        trims[i].asked = c.asked is not None
                     # CONTEXT_TARGET_NAMES: z at 2, width at 5, half height 6. ``wrist_fix``
                     # serves the last wrist look's row; the policy keeps ``ctx_target``'s.
                     row = ctx_target[i] if c.serving_row is None else c.serving_row

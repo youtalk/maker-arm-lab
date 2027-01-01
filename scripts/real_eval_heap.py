@@ -179,6 +179,7 @@ SERVED_MOVING_SWITCHES = {
     **SERVED_PI05_SWITCHES,
     "blend": 1.5,
     "snap_measured": True,
+    "glide": True,
     "close_gate": True,
     "clear_enough": 0.020,
 }
