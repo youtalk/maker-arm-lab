@@ -138,6 +138,32 @@ SLOT_PART = Part("rig_slot", "brick", 0, 0, (0.008, 0.008, 0.008), False, 0.0)
 payload read it."""
 
 
+HAND_POINTS_M = np.array(
+    [
+        (x, side * y, z)
+        for x, y, z in (
+            (-0.062, 0.069, -0.120),
+            (-0.058, 0.078, -0.106),
+            (-0.058, 0.079, -0.120),
+            (-0.036, 0.082, -0.136),
+            (-0.031, 0.004, -0.033),
+            (-0.012, 0.012, -0.026),
+            (-0.004, 0.030, -0.032),
+            (-0.004, 0.054, -0.204),
+            (0.004, 0.054, -0.204),
+            (0.007, 0.083, -0.095),
+            (0.018, 0.0, -0.026),
+            (0.018, 0.080, -0.130),
+            (0.108, 0.021, -0.065),
+        )
+        for side in (1.0, -1.0)
+    ]
+)
+"""m, in ``link_007``: the corners of the hand with its camera mount and both jaws, closed and fully
+open. In every direction they reach as far as the vendored meshes, less 4 mm at most
+(``tests/test_real_keep_in.py`` measures it). Cables are not in the meshes."""
+
+
 def _grasp_center_in_wrist() -> np.ndarray:
     """``grasp_center`` in ``link_007``: the vendored URDF's fixed joint, which has no
     rotation."""
@@ -362,6 +388,7 @@ class RealEnv:
             raw[:, :6].double(), fraction, self.profile, self._arm_term.clamped
         )
         target = [float(v) for v in arm[0]]
+        self._check_reach(target)
         grip = self._jaw_command(float(fraction[0]))
         self._check_arm(self.arm.read())
         now = self.arm.now()
@@ -393,6 +420,21 @@ class RealEnv:
         if self.arm.jaw_in_m:
             return urdf_jaw(gripper, self._jaw_open)
         return jaw_fraction(self.profile, gripper, self.rig.gripper_map) * GRIPPER_OPEN_POS
+
+    def _check_reach(self, target) -> None:
+        """Trip before a row goes out that takes a point of the hand out of the rig's ``keep_in``."""
+        if self.rig.keep_in is None:
+            return
+        pos, rot = (v.numpy() for v in self.ik.fk(torch.tensor(target, dtype=torch.float64)))
+        hand = pos[:2] + (HAND_POINTS_M - self._gc_in_wrist) @ rot.T[:, :2]
+        x_lo, x_hi, y_lo, y_hi = self.rig.keep_in
+        (x0, y0), (x1, y1) = hand.min(0), hand.max(0)
+        if x0 < x_lo or x1 > x_hi or y0 < y_lo or y1 > y_hi:
+            self.trip(
+                "reach",
+                f"a commanded hand from ({x0:.3f}, {y0:.3f}) to ({x1:.3f}, {y1:.3f}) m "
+                f"leaves keep_in",
+            )
 
     def _check_arm(self, reading) -> None:
         """Trip unless the arm has a snapshot, runs the controller and its loop still ticks."""
