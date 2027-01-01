@@ -270,6 +270,15 @@ straight up first. On the first real arm the pi0.5 policy gripped a brick well a
 rise in 665 steps (2027-01-01, 45 s). The hand crept and pushed the brick out of the picking area. In
 the other 14 tries of four runs there the count came to 22 at most.
 
+``grip_guard`` (with ``carry_guard``; off by default) keeps the jaws closed on a part that is
+gripped but not up yet, and hands it to the rig. ``carry_guard`` guards a part only from the lift on
+(``LIFT_MIN_RISE``). Under that height an open command let the part fall, and the policy came back
+for it. The command must follow ``GRIP_GUARD_STEPS`` steps in a row with a part held by closed jaws.
+Its step is served closed, and the next step hands the part over as ``lift_limit`` does, straight up
+first. On a rig-view read of 2027-01-01 with white and clear bricks the pi0.5 policy did so in 18 of
+the 20 tries that ran out of steps, 5 to 46 mm up, and in 2 of the 134 that it ended well by itself.
+The census rows then carry ``grip_guard``, whether this rule asked for the cycle's handoff.
+
 ``close_on`` (continuous gripper, served row; off by default) closes the jaws further when they come
 to rest at their close command with nothing between them (``closed_on_gap``). The close is 6 mm under
 the served width, and a part that is narrower than the row says is only touched by it. On the first
@@ -628,6 +637,9 @@ def stall_ends(closed_empty: int, lifted: bool, holding: bool) -> bool:
 LIFT_BEGUN_M = 0.010
 """m over the pick point's lowest height since the jaws closed: from there on a lift has begun
 (``lift_limit``, ``flat_hold_step``). The hand of the run that it is for stood within 5 mm."""
+GRIP_GUARD_STEPS = 10
+"""``grip_guard``: steps in a row that closed jaws must hold a part before a command to open hands
+it to the rig. On the read that the rule is for, 5, 10 and 20 steps named the same tries."""
 AIR_STALL_STEPS = 60  # INITIAL: the MS7g design's stall (its 5.2); the R0 census reads it
 """Control steps in a row the FK pick point must hover over the tray (``AirStall``). The MS7f
 video diagnosis (2026-10-03): the policy stalls at lift height over the tray, about 16 % of the
@@ -1461,6 +1473,12 @@ class Cycle:
     close_on: float | None = None  # m, ``close_on``: the gap it commands, None before it begins
     flat_hold: int = 0  # ``lift_limit``: steps in a row held with no rise begun
     shut_low: float = math.inf  # m, the pick point's lowest height since the jaws closed
+    # ``grip_guard`` (None and unexported without it): whether the rule asked for the cycle's
+    # handoff; the steps in a row with a part held by closed jaws, and whether the last step's
+    # command would have opened them.
+    grip_guard: bool | None = None
+    grip_run: int = 0
+    grip_due: bool = False
     lift_seen: bool = False  # the census read the cycle's first lift (detector or carry)
     lift_part: int = -1  # the contact-held part at that lift
     held_class: str | None = None  # and its true category
@@ -2662,6 +2680,7 @@ def rollout(
     carry_limit: int = 0,
     lift_limit: int = 0,
     close_on: bool = False,
+    grip_guard: bool = False,
     late_look: int = 0,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
@@ -2743,7 +2762,8 @@ def rollout(
     continuous gripper, a served target row and the env's recorder with ``record_all``.
     ``pi05_prompt`` (MS7i) is the module docstring's; it needs a policy and a served target row,
     and with it on the policy's ``step`` takes ``prompt``, the (num_envs,) int16 subtask ids.
-    ``release_handoff`` (MS7i) is the module docstring's; it needs ``carry_guard``.
+    ``release_handoff`` (MS7i) and ``grip_guard`` are the module docstring's; they need
+    ``carry_guard``.
     ``obs_delay`` (MS7j) is the module docstring's. The client's ``stress`` block records it, so
     the ``inference`` block does not.
     Raises ``EvalFailure`` on a scene, context, action-space or gripper mismatch, the wall
@@ -2880,6 +2900,10 @@ def rollout(
         raise EvalFailure("arm_error", "is a scale of 0 or more")
     if not 0.0 <= clear_enough < math.inf or (clear_enough and not perceived):
         raise EvalFailure("clear_enough", "is a space of 0 m or more and needs perceived")
+    if grip_guard and not carry_guard:
+        raise EvalFailure(
+            "grip_guard", "hands a part over as carry_guard does: it needs carry_guard"
+        )
     if release_handoff and not carry_guard:
         raise EvalFailure(
             "release_handoff", "hands carry_guard's rim steps to the rig: it needs carry_guard"
@@ -3137,6 +3161,8 @@ def rollout(
         switches["lift_limit"] = int(lift_limit)
     if close_on:
         switches["close_on"] = True
+    if grip_guard:
+        switches["grip_guard"] = True
     if late_look:
         switches["late_look"] = int(late_look)
     if clear_first:
@@ -3454,6 +3480,8 @@ def rollout(
                     st.cycle.guard_steps, st.cycle.scene = 0, scene
                 if release_handoff:
                     st.cycle.release_handoff = False
+                if grip_guard:
+                    st.cycle.grip_guard = False
                 if retry_noise_at:  # each cycle starts out of retry mode (retry_at None)
                     st.cycle.retry_noise = True
                 if classifier is not None:
@@ -3600,10 +3628,13 @@ def rollout(
                     if lift_limit:
                         shut = gap_cmd[i] < c.close_below
                         stuck = flat_hold_step(c, shut, d.holding, top_picks[i][2]) >= lift_limit
-                    if d.holding and (due or stuck) and not voting:
+                    low = stuck or (c.grip_due and not d.lifted)  # not up yet: straight up first
+                    if d.holding and (due or low) and not voting:
                         if c.rim_due:
                             c.release_handoff = True
-                        _hand_off(st, rig, i, d, float(gaps[i]), up=stuck)
+                        if c.grip_due:
+                            c.grip_guard = True
+                        _hand_off(st, rig, i, d, float(gaps[i]), up=low)
                     elif air and not d.holding:
                         c.stall_open = True
                         st.fail_mem.book(c.target_xy)
@@ -3761,6 +3792,13 @@ def rollout(
                 if guarding:
                     gap, kept = guarded_gap(gap, float(gaps[i]), gap_cmd[i], c.guard_gap)
                 c.guard_gap = kept
+                if grip_guard:
+                    shut = d.holding and gap_cmd[i] < c.close_below
+                    c.grip_run = c.grip_run + 1 if shut else 0
+                    opens = gap >= c.close_below and not lifted and c.handoff is None
+                    c.grip_due = opens and c.grip_run >= GRIP_GUARD_STEPS
+                    if c.grip_due:  # the next step hands the part to the rig
+                        action_cpu[i, 6] = guarded_gap(gap, float(gaps[i]), gap_cmd[i], None)[0]
                 # A vote's steps are no stall: the policy opens over the box it was served.
                 c.guard_run = 0 if kept is None else c.guard_run + (not voting)
                 if kept is not None:
@@ -4439,6 +4477,8 @@ def _book_census(st: EnvState, cycle: Cycle, reason: str) -> None:
         row["retry_at"] = cycle.retry_at
     if cycle.release_handoff is not None:  # ``release_handoff``, beside it too
         row["release_handoff"] = cycle.release_handoff
+    if cycle.grip_guard is not None:  # ``grip_guard``, beside it too
+        row["grip_guard"] = cycle.grip_guard
     if cycle.record_all:
         row |= {k: getattr(cycle, k) for k in OWN_FRAMES_CENSUS}
     st.census.append({k: _rounded(v) for k, v in row.items()})

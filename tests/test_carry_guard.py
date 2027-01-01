@@ -456,6 +456,55 @@ def test_a_lift_limit_past_every_grip_changes_no_step(monkeypatch):
     env.close()
 
 
+class _LetsGo(_Teacher):
+    """The teacher, but it opens the jaws for 15 steps once it raised the first part by 2 cm."""
+
+    low, left = math.inf, 15
+
+    def step(self, *args, **kwargs):
+        row = super().step(*args, **kwargs)
+        z = float(self.rig.pick_point(0)[2])
+        self.low = min(self.low, z) if row[0, 6] < 0.03 else math.inf
+        if self.left and (self.left < 15 or z > self.low + 0.02):
+            self.left -= 1
+            row[0, 6] = 2.0 * loop.GRIPPER_OPEN_POS
+        return row
+
+
+def test_a_part_let_go_on_its_way_up_stays_gripped_and_goes_to_the_rig(monkeypatch):
+    """The pi0.5 policy lets a white or clear brick go a few centimetres up (2027-01-01). Without
+    the rule the part falls. With it the rig lifts the part on and sets it down in its box."""
+
+    def scene(monkeypatch):
+        env, rig, _, budget, switches = _teacher_scene(monkeypatch)
+        return env, rig, _LetsGo(env, rig.oracle_factory), budget, switches
+
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 600)
+    switches = {"noise_scales": ZERO, "carry_guard": True}
+    off, off_served = _run(scene, monkeypatch, **switches)
+    on, on_served = _run(scene, monkeypatch, **switches, grip_guard=True)
+    assert "grip_guard" not in off["inference"]["loop"]
+    assert on["inference"]["loop"]["grip_guard"] is True
+    off, on = off["episodes"][0], on["episodes"][0]
+    fell, kept = off["cycle_census"][0], on["cycle_census"][0]
+    assert fell["handoff"] is None and "grip_guard" not in fell and not fell["lift_detected"]
+    assert kept["handoff"] == "placed" and kept["grip_guard"] is True
+    assert on["cycle_classes"][0] == "stowed" and off["cycle_classes"][0] != "stowed"
+    # The step that asks for open jaws is the first that differs, and it is served closed.
+    jaws = [[float(step[-1][6]) for step in served] for served in (off_served, on_served)]
+    opened, closed = next(pair for pair in zip(*jaws) if pair[0] != pair[1])
+    assert opened > 0.1 and closed < 0.03
+
+
+def test_the_grip_guard_changes_no_step_of_a_teacher_that_never_lets_go(monkeypatch):
+    switches = {"noise_scales": ZERO, "carry_guard": True}
+    off, off_served = _run(_teacher_scene, monkeypatch, **switches)
+    on, on_served = _run(_teacher_scene, monkeypatch, **switches, grip_guard=True)
+    assert on["inference"]["loop"].pop("grip_guard") is True
+    assert not any(row.pop("grip_guard") for row in on["episodes"][0]["cycle_census"])
+    assert on == off and _same(on_served, off_served)
+
+
 def test_closed_jaws_that_hold_nothing_close_on_to_a_narrower_part():
     """The jaws of the real arm on 2027-01-01, one step behind the command. A 2x4 that lies flat stops
     them at 12.1 mm, and one on its long side at 10.2 mm, under a close at 9.8 mm."""
@@ -602,17 +651,18 @@ def test_a_drop_off_every_box_keeps_the_stall_with_the_switch_on(monkeypatch):
     assert _without_rim(on) == off and _same(on_served, off_served)
 
 
-def test_the_rollout_and_the_client_refuse_the_release_handoff_without_the_guard(
-    monkeypatch, capsys
+@pytest.mark.parametrize("switch", ["release_handoff", "grip_guard"])
+def test_the_rollout_and_the_client_refuse_a_handoff_rule_without_the_guard(
+    switch, monkeypatch, capsys
 ):
     env, rig, policy, budget, _ = _teacher_scene(monkeypatch)
     with pytest.raises(loop.EvalFailure) as err:
-        _rollout(env, rig, policy, budget=budget, perceived=True, release_handoff=True)
+        _rollout(env, rig, policy, budget=budget, perceived=True, **{switch: True})
     env.close()
-    assert err.value.reason == "release_handoff"
+    assert err.value.reason == switch
     module = load_script("mj_eval_heap")
     with pytest.raises(SystemExit) as exit_info:
-        module.main(HEAP + ["--perceived", "--release_handoff"])
+        module.main(HEAP + ["--perceived", f"--{switch}"])
     assert exit_info.value.code == 2
     out = capsys.readouterr().out.strip().splitlines()
     assert len(out) == 1 and out[0].startswith("EVAL_FAIL ") and "--carry_guard" in out[0], out
@@ -812,8 +862,9 @@ def test_the_supervisor_forwards_the_guard_margin_and_splits_the_cache_on_it(tmp
     assert not hit(cfg, recorded | {"guard_margin": 0.03})
 
 
-def test_the_release_handoff_reaches_the_rollout_and_splits_the_supervisors_cache(
-    tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize("switch", ["release_handoff", "grip_guard"])
+def test_a_handoff_rule_reaches_the_rollout_and_splits_the_supervisors_cache(
+    switch, tmp_path, monkeypatch, capsys
 ):
     module = load_script("mj_eval_heap")
     monkeypatch.setattr(module.policy_client, "ServerPolicy", lambda server: _Policy())
@@ -828,18 +879,18 @@ def test_the_release_handoff_reaches_the_rollout_and_splits_the_supervisors_cach
         return {}
 
     guard = ["--perceived", "--carry_guard", "--guard_margin", "0.025"]
-    for argv, on in ((guard + ["--release_handoff"], True), (guard, False)):
+    for argv, on in ((guard + [f"--{switch}"], True), (guard, False)):
         assert module.main(HEAP + argv, run=run) == 0
         assert capsys.readouterr().out.strip().splitlines()[-1].startswith("EVAL_OK ")
-        assert seen.pop()["release_handoff"] is on
+        assert seen.pop()[switch] is on
     draw = ge.make_eval_draws(1, 1)[0]
     argv = _gate_argv(tmp_path) + ["--gripper", "continuous", "--perceived", "--carry_guard"]
     plain = ge._build_cfg(ge._parse_args(argv + ["--client_flags=--guard_margin 0.025"]))
-    flags = "--client_flags=--guard_margin 0.025 --release_handoff"
+    flags = f"--client_flags=--guard_margin 0.025 --{switch}"
     cfg = ge._build_cfg(ge._parse_args(argv + [flags]))
     cmd = ge._eval_command(cfg, draw)
-    assert cmd[cmd.index("--guard_margin") + 2] == "--release_handoff"
-    assert "--release_handoff" not in ge._eval_command(plain, draw)
+    assert cmd[cmd.index("--guard_margin") + 2] == f"--{switch}"
+    assert f"--{switch}" not in ge._eval_command(plain, draw)
     served = {"n_action_steps": 50, "temporal_ensemble_coeff": None}
     path = tmp_path / "eval_000.json"
 
@@ -850,9 +901,9 @@ def test_the_release_handoff_reaches_the_rollout_and_splits_the_supervisors_cach
         return ge._cached_payload(gate, draw) is not None
 
     recorded = ge.loop_switches(plain.client_flags)
-    assert recorded.pop("release_handoff") is False  # off: not recorded
+    assert recorded.pop(switch) is False  # off: not recorded
     assert hit(plain, recorded) and not hit(cfg, recorded)
-    on = recorded | {"release_handoff": True}
+    on = recorded | {switch: True}
     assert hit(cfg, on) and not hit(plain, on)
 
 

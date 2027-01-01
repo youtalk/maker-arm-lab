@@ -438,6 +438,12 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         "rig, which lifts and carries it; 0 off",
     )
     parser.add_argument(
+        "--grip_guard",
+        action="store_true",
+        help="with --carry_guard: a gripped part that the policy would let go before it is up "
+        "stays in the jaws and goes to the rig, which lifts and carries it",
+    )
+    parser.add_argument(
         "--late_look",
         type=int,
         default=0,
@@ -561,6 +567,8 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         parser.error("--clear_enough is a space of 0 m or more and needs --perceived")
     if not 0.0 <= args.level_desk < math.inf or (args.level_desk and args.oracle_driver):
         parser.error("--level_desk is a drop of 0 m or more and serves a policy, not the oracle")
+    if args.grip_guard and not args.carry_guard:
+        parser.error("--grip_guard needs --carry_guard")
     if args.release_handoff and not args.carry_guard:
         parser.error("--release_handoff needs --carry_guard")
     if args.classifier and not (args.perceived and args.categories):
@@ -840,6 +848,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             carry_limit=args.carry_limit,
             lift_limit=args.lift_limit,
             close_on=args.close_on,
+            grip_guard=args.grip_guard,
             late_look=args.late_look,
             obs_delay=stress.obs_delay,
         )
