@@ -4,18 +4,21 @@
         --rig rig.json --placements 3 \\
         --frames 10 --rig_out rig_cal.json --report cal_report.json
 
-Run it with ROS 2 Jazzy sourced, ``RMW_IMPLEMENTATION=rmw_zenoh_cpp`` and the
-``ROS_DOMAIN_ID`` of the Conduit setup; keep the ROS Python path in ``PYTHONPATH``.
+The overhead camera is the USB camera of the rig's ``overhead_device``. A rig without one reads
+the Conduit stream. For Conduit, run it with ROS 2 Jazzy sourced,
+``RMW_IMPLEMENTATION=rmw_zenoh_cpp`` and the ``ROS_DOMAIN_ID`` of the Conduit setup, and keep the
+ROS Python path in ``PYTHONPATH``.
 
 The iPad shows ``board.png`` (``scripts/real_layouts.py`` writes it) one to one. Placement 0 is
 the iPad on its taped reference spot, at ``real.layouts.nominal_screen_pose(rig)``; the others
 lie flat anywhere in the camera's view. Before each placement the script waits for Enter, keeps
-``--frames`` JPEGs from the ``/conduit`` wide stream, and detects the tags (a tag counts when it
+``--frames`` JPEGs from the stream, and detects the tags (a tag counts when it
 shows in more than half of the frames; its corners are the median). The camera K is the first
-``camera_info``'s, read with ``Pinhole.from_ros_k``, and the image is used as published.
+``camera_info``'s, read with ``Pinhole.from_ros_k``, and the image is used as published. A USB
+camera's K is the rig's ``overhead_k``, and its image is undistorted with ``overhead_dist``.
 ``real.tags.calibrate`` gives the pose. ``--rig_out`` is the input rig with ``overhead_pos``,
-``overhead_quat`` and ``overhead_size`` replaced and ``overhead_k`` set to null, so the warp keeps
-following ``camera_info``. The input rig is never written. Prints exactly one
+``overhead_quat`` and ``overhead_size`` replaced. For Conduit ``overhead_k`` is set to null, so the
+warp keeps following ``camera_info``. The input rig is never written. Prints exactly one
 ``CALIB_OK {plane_rms_mm, check_rms_px, check_rms_mm, check_rms_view_px, coverage}`` or
 ``CALIB_FAIL {reason}`` line and leaves through ``os._exit``. ``check_rms_view_px`` is the check
 error in pixels of the 224 target view (``sim_overhead(rig.overhead_back_m)``), the equivalence
@@ -71,11 +74,11 @@ def placement_corners(frames, camera, board, min_tags):
 
 
 def _run(args) -> tuple[str, int]:
-    from maker_arm_lab.real import ros
     from maker_arm_lab.real.camera_model import overhead_warp, project, sim_view
     from maker_arm_lab.real.layouts import nominal_screen_pose
     from maker_arm_lab.real.rig import RigConfig
     from maker_arm_lab.real.tags import IPAD_BOARD, MIN_TAGS, FrameTap, calibrate
+    from maker_arm_lab.real.uvc import overhead_stream
 
     if args.placements < 3 or args.frames < 1:
         detail = "--placements >= 3 and --frames >= 1"
@@ -88,7 +91,7 @@ def _run(args) -> tuple[str, int]:
     rig = RigConfig.from_json(Path(args.rig).expanduser())
     reference = nominal_screen_pose(rig)
     tap = FrameTap()
-    sub = ros.ConduitSubscriber(on_jpeg=tap.on_jpeg, on_info=tap.on_info).start()
+    sub = overhead_stream(rig, on_jpeg=tap.on_jpeg, on_info=tap.on_info).start()
     placements = []
     try:
         for n in range(args.placements):
@@ -123,7 +126,7 @@ def _run(args) -> tuple[str, int]:
         rig,
         overhead_pos=pos,
         overhead_quat=quat,
-        overhead_k=None,
+        overhead_k=None if rig.overhead_device is None else rig.overhead_k,
         overhead_size=(camera.width, camera.height),
     )
     coverage = overhead_warp(camera, res.pose, rig.desk_z, view).coverage

@@ -31,7 +31,7 @@ def relay(key: str, convert, callback, on_error):
 
 @dataclass(frozen=True)
 class Arrival:
-    stamp_ns: int  # the header stamp: the ARKit capture time, on the iPhone's clock
+    stamp_ns: int | None  # the ARKit capture time, on the iPhone's clock; None: a USB camera
     arrival_ns: int  # the Thor's wall clock at receipt
     arrival_mono_ns: int  # the Thor's monotonic clock at receipt
 

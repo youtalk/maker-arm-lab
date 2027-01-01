@@ -5,21 +5,22 @@
         --screen screen.json --worker tcp://127.0.0.1:5600 --frames 20 \\
         --out reads/sparse0.json --save_dir reads/sparse0
 
-Run it with ROS 2 Jazzy sourced, ``RMW_IMPLEMENTATION=rmw_zenoh_cpp`` and the
-``ROS_DOMAIN_ID`` of the Conduit setup; keep the ROS Python path in ``PYTHONPATH``. The
-perception worker (``perception_stack/worker.py``) must already run.
+The overhead camera is the USB camera of the rig's ``overhead_device``. A rig without one reads
+the Conduit stream. For Conduit, run it with ROS 2 Jazzy sourced,
+``RMW_IMPLEMENTATION=rmw_zenoh_cpp`` and the ``ROS_DOMAIN_ID`` of the Conduit setup, and keep the
+ROS Python path in ``PYTHONPATH``. The perception worker
+(``perception_stack/worker.py``) must already run.
 
-The script subscribes to the iPhone's Conduit stream, warps each new frame, asks the worker for
+The script reads the overhead stream, warps each new frame, asks the worker for
 the boxes and the parts, and matches them against the truth layout (``real.knob_read``). The
 rig must come from ``real_calibrate_overhead.py`` (it sets ``overhead_size``) and the stream
-must have that size: a turned phone fails. With ``--screen`` (from ``real_screen_pose.py``)
+must have that size: a turned camera fails. With ``--screen`` (from ``real_screen_pose.py``)
 the truth is the layout moved by the screen's measured pose. ``--out`` gets the per-frame
 detections, the knob table, ``k_drift``, ``rebuilds``, ``k_first`` and ``k_last`` (the K, ROS
 convention, that the warp used at the first and the last frame), the rig's ``tray_floor_z``
 (the floor the worker should have), the warp's ``coverage`` and the p50 and p95 of arrival
-minus capture stamp (these include the offset between the iPhone's clock and the host's). A
-frame counts only when its bundle carries depth, which the worker needs for the parts. With
-``--save_dir`` it also writes the warped 224 view (``view_NNN.png``) and the raw JPEG
+minus capture stamp (these include the offset between the iPhone's clock and the host's; a USB
+camera has no capture stamp and they are NaN). With ``--save_dir`` it also writes the warped 224 view (``view_NNN.png``) and the raw JPEG
 (``raw_NNN.jpg``) of frame 0 and of every fifth frame. Prints exactly one
 ``PERCEPTION_READ_OK {table}`` or ``PERCEPTION_READ_FAIL {reason}`` line and leaves through
 ``os._exit``. Pool the reads with ``real_perception_verdict.py``.
@@ -41,7 +42,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "source"))
 
 SAVE_EVERY = 5
-DEPTH_TOPIC = "/conduit/camera/wide/depth/image_raw"  # real.ros.NAMESPACE + TOPICS["depth"]
 
 
 class TokenArgumentParser(argparse.ArgumentParser):
@@ -112,23 +112,21 @@ def run_read(
     while len(rows) < frames:
         latest = overhead.frames.get()
         key = latest and (latest.arrival_mono_ns if latest.stamp_ns is None else latest.stamp_ns)
-        bundle = latest and key not in seen and overhead.bundle(latest)
-        if not bundle or "depth" not in bundle.arrays:
+        if not latest or key in seen:
             if clock() > end:
                 raise TimeoutError(
-                    f"{len(rows)} of {frames} frames with depth in {timeout_s} s; "
+                    f"{len(rows)} of {frames} frames in {timeout_s} s; "
                     f"dropped {getattr(overhead, 'dropped', 0)}, "
-                    f"camera info {'yes' if getattr(overhead, 'camera', 1) else 'no'}, "
-                    f"depth {'yes' if getattr(overhead, 'depth_camera', 1) else 'no'} "
-                    f"(depth comes on {DEPTH_TOPIC})"
+                    f"camera info {'yes' if getattr(overhead, 'camera', 1) else 'no'}"
                 )
             sleep(0.01)
             continue
+        bundle = overhead.bundle(latest)
         camera = overhead.camera
         if size is not None and (camera.width, camera.height) != tuple(size):
             raise ValueError(
                 f"the stream is {camera.width}x{camera.height}, the rig was calibrated at "
-                f"{size[0]}x{size[1]}: did the phone turn?"
+                f"{size[0]}x{size[1]}: did the camera turn?"
             )
         ks.append(list(camera.ros_k()))
         seen.add(key)
@@ -165,6 +163,7 @@ def _run(args) -> tuple[str, int]:
     from maker_arm_lab.real.perceive import WorkerClient
     from maker_arm_lab.real.rig import RigConfig
     from maker_arm_lab.real.sources import ConduitOverhead
+    from maker_arm_lab.real.uvc import overhead_stream
 
     out = Path(args.out).expanduser()
     if not out.parent.is_dir():
@@ -177,7 +176,6 @@ def _run(args) -> tuple[str, int]:
         return "PERCEPTION_READ_FAIL " + json.dumps({"reason": "rig", "detail": detail}), 1
     if rig.overhead_k is not None:
         camera = Pinhole.from_ros_k(*rig.overhead_size, rig.overhead_k)
-    from maker_arm_lab.real import ros  # rclpy: only once the inputs are checked
 
     overhead = ConduitOverhead(
         Pose.from_pos_quat(rig.overhead_pos, rig.overhead_quat),
@@ -186,7 +184,8 @@ def _run(args) -> tuple[str, int]:
         sim_view(rig.overhead_back_m),
     )
     client = WorkerClient(args.worker)
-    sub = ros.ConduitSubscriber(
+    sub = overhead_stream(
+        rig,
         on_jpeg=overhead.on_jpeg,
         on_info=overhead.on_info,
         on_depth=overhead.on_depth,

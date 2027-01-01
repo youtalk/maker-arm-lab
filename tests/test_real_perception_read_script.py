@@ -108,25 +108,23 @@ def test_run_read_times_out_without_frames():
         worker.close()
 
 
-def test_run_read_times_out_when_no_bundle_carries_depth():
+def test_run_read_needs_no_depth():
     clock = FakeClock()
-    worker = FakeWorker()
+    worker = FakeWorker(boxes=[[0.1, 0.2, 0.0]], detections=[_detection()])
     try:
-        with pytest.raises(TimeoutError, match="0 of 3 frames with depth.*depth/image_raw"):
-            read.run_read(
-                StreamOverhead([1, 2, 3], depth=False),
-                WorkerClient(worker.endpoint),
-                _layout(),
-                3,
-                None,
-                timeout_s=5.0,
-                clock=clock,
-                sleep=clock.sleep,
-            )
+        out = read.run_read(
+            StreamOverhead([1, 2, 3], depth=False),
+            WorkerClient(worker.endpoint),
+            _layout(),
+            3,
+            None,
+            timeout_s=5.0,
+            clock=clock,
+            sleep=clock.sleep,
+        )
     finally:
-        kinds = worker.kinds()
         worker.close()
-    assert kinds == ["hello"]
+    assert len(out["frames"]) == 3 and out["table"]["counts"]["frames"] == 3
 
 
 def test_a_rig_with_a_k_and_no_size_fails_before_the_session(tmp_path):

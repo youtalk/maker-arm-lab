@@ -55,6 +55,14 @@ class RigConfig:
     in the ROS/OpenCV convention (the centre of pixel (0, 0) at (0, 0)); ``Pinhole.from_ros_k``
     reads it."""
     overhead_size: tuple[int, int] | None = None
+    overhead_device: str | None = None
+    """The V4L2 device of a USB overhead camera. None: the overhead camera is the phone's Conduit
+    stream. The kit's two cameras have the same name and serial number, so name each by its port
+    (``/dev/v4l/by-path/...``) and leave it there. A USB camera needs ``overhead_k`` and
+    ``overhead_size`` (``scripts/real_wrist_intrinsics.py --camera overhead``)."""
+    overhead_dist: tuple[float, ...] | None = None
+    """OpenCV's five distortion coefficients of the USB overhead camera, of the same script. None:
+    the frames are not undistorted."""
     overhead_back_m: float = cameras.OVERHEAD_B2_BACK_M
     """The target view's shift back from the nominal camera, m: the release lean's B2 view the
     policy trained on. 0.0 is the MS7d camera."""

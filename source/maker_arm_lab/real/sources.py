@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import io
 import threading
-import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -35,6 +34,7 @@ from maker_arm_lab.real import camera_model
 from maker_arm_lab.real.camera_model import OverheadView, Pinhole, Pose, ViewWarp
 from maker_arm_lab.real.frames import CameraInfo, DepthFrame, FrameBundle, JpegFrame
 from maker_arm_lab.real.perceive import camera_block
+from maker_arm_lab.real.uvc import UvcReader
 
 DEPTH_KEEP = 8
 """Depth frames kept to match a JPEG's stamp."""
@@ -227,32 +227,22 @@ class UvcWrist(WristFrames):
         warp: ViewWarp | None,
         dist: Sequence[float] | None = None,
     ):
-        import cv2
-
         super().__init__(camera, warp, dist)
-        self._cv2 = cv2
-        self._cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
-        if not self._cap.isOpened():
-            raise RuntimeError(f"cannot open the wrist camera {device}")
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, camera.width)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, camera.height)
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="wrist", daemon=True)
+        # MJPG: uncompressed frames leave a second camera on the same USB 2 hub no room.
+        self._reader = UvcReader(
+            device,
+            (camera.width, camera.height),
+            self._on_bgr,
+            fourcc="MJPG",
+            name="wrist",
+        )
+
+    def _on_bgr(self, bgr: np.ndarray, arrival_mono_ns: int) -> None:
+        self.on_frame(np.ascontiguousarray(bgr[..., ::-1]), arrival_mono_ns)
 
     def start(self) -> UvcWrist:
-        self._thread.start()
+        self._reader.start()
         return self
 
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            ok, bgr = self._cap.read()
-            if not ok:
-                time.sleep(0.005)
-                continue
-            arrival = time.monotonic_ns()
-            self.on_frame(np.ascontiguousarray(bgr[..., ::-1]), arrival)
-
     def close(self) -> None:
-        self._stop.set()
-        self._thread.join(timeout=1.0)
-        self._cap.release()
+        self._reader.close()

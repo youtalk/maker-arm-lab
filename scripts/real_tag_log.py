@@ -4,8 +4,10 @@
         --rig rig_cal.json --tag_id 6 \\
         --tag_size 0.03 --seconds 20 --out tag.jsonl
 
-Run it with ROS 2 Jazzy sourced, ``RMW_IMPLEMENTATION=rmw_zenoh_cpp`` and the
-``ROS_DOMAIN_ID`` of the Conduit setup; keep the ROS Python path in ``PYTHONPATH``.
+The overhead camera is the USB camera of the rig's ``overhead_device``. A rig without one reads
+the Conduit stream. For Conduit, run it with ROS 2 Jazzy sourced,
+``RMW_IMPLEMENTATION=rmw_zenoh_cpp`` and the ``ROS_DOMAIN_ID`` of the Conduit setup, and keep the
+ROS Python path in ``PYTHONPATH``.
 
 The tag is a 36h11 tag of side ``--tag_size`` m (the black border's outer edge). Each line of
 ``--out`` holds ``stamp_ns``, ``arrival_mono_ns``, ``rms_px``, ``cam_pos`` (the tag centre in
@@ -47,10 +49,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _run(args) -> tuple[str, int]:
-    from maker_arm_lab.real import ros
     from maker_arm_lab.real.camera_model import Pose
     from maker_arm_lab.real.rig import RigConfig
     from maker_arm_lab.real.tags import FrameTap, detect_in_jpeg, solve_pose
+    from maker_arm_lab.real.uvc import overhead_stream
 
     if args.seconds <= 0 or args.tag_size <= 0:
         detail = "--seconds and --tag_size must be positive"
@@ -63,7 +65,7 @@ def _run(args) -> tuple[str, int]:
     half = args.tag_size / 2
     tag_xyz = np.array([[-half, half, 0], [half, half, 0], [half, -half, 0], [-half, -half, 0]])
     tap = FrameTap()
-    sub = ros.ConduitSubscriber(on_jpeg=tap.on_jpeg, on_info=tap.on_info).start()
+    sub = overhead_stream(rig, on_jpeg=tap.on_jpeg, on_info=tap.on_info).start()
     try:
         tap.start()
         time.sleep(args.seconds)

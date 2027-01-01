@@ -5,13 +5,15 @@ plan task 3).
         --rig rig_cal.json --frames 10 \\
         --out screen.json
 
-Run it with ROS 2 Jazzy sourced, ``RMW_IMPLEMENTATION=rmw_zenoh_cpp`` and the
-``ROS_DOMAIN_ID`` of the Conduit setup; keep the ROS Python path in ``PYTHONPATH``.
+The overhead camera is the USB camera of the rig's ``overhead_device``. A rig without one reads
+the Conduit stream. For Conduit, run it with ROS 2 Jazzy sourced,
+``RMW_IMPLEMENTATION=rmw_zenoh_cpp`` and the ``ROS_DOMAIN_ID`` of the Conduit setup, and keep the
+ROS Python path in ``PYTHONPATH``.
 
 With ``board.png`` on the iPad, the script keeps ``--frames`` JPEGs, solves the screen pose in
 each (``real.tags.screen_in_camera``) and composes it with the rig's overhead pose. The rig
 must come from ``real_calibrate_overhead.py`` (it sets ``overhead_size``) and the stream must
-have that size: a turned phone fails. ``--out`` (a new file) gets the mean pose (``pos``,
+have that size: a turned camera fails. ``--out`` (a new file) gets the mean pose (``pos``,
 ``quat`` w x y z) and the token's numbers: ``spread_mm`` (the RMS distance of the frames'
 positions from the mean), ``offset_mm`` and ``yaw_deg`` (the pose against
 ``nominal_screen_pose``) and, with ``--compare PREV.json``, ``moved_mm`` and ``moved_deg``
@@ -52,7 +54,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _run(args) -> tuple[str, int]:
-    from maker_arm_lab.real import ros
     from maker_arm_lab.real.camera_model import Pose
     from maker_arm_lab.real.layouts import nominal_screen_pose
     from maker_arm_lab.real.rig import RigConfig
@@ -63,6 +64,7 @@ def _run(args) -> tuple[str, int]:
         mean_pose,
         screen_in_camera,
     )
+    from maker_arm_lab.real.uvc import overhead_stream
 
     if args.frames < 1:
         return "SCREEN_FAIL " + json.dumps({"reason": "usage", "detail": "--frames >= 1"}), 2
@@ -80,7 +82,7 @@ def _run(args) -> tuple[str, int]:
         prev = Pose.from_pos_quat(d["pos"], d["quat"])
     cam_pose = Pose.from_pos_quat(rig.overhead_pos, rig.overhead_quat)
     tap = FrameTap()
-    sub = ros.ConduitSubscriber(on_jpeg=tap.on_jpeg, on_info=tap.on_info).start()
+    sub = overhead_stream(rig, on_jpeg=tap.on_jpeg, on_info=tap.on_info).start()
     try:
         tap.start()
         end = time.monotonic() + args.timeout_s
@@ -96,7 +98,7 @@ def _run(args) -> tuple[str, int]:
     if size != tuple(rig.overhead_size):
         reason = (
             f"the stream is {size[0]}x{size[1]}, the rig was calibrated at "
-            f"{rig.overhead_size[0]}x{rig.overhead_size[1]}: did the phone turn?"
+            f"{rig.overhead_size[0]}x{rig.overhead_size[1]}: did the camera turn?"
         )
         return "SCREEN_FAIL " + json.dumps({"reason": reason}), 1
     poses = []
