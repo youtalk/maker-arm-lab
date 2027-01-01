@@ -246,6 +246,12 @@ case $STEP in
   home)
     chain
     holds
+    # A terminal that closes now must not leave the arm at its rest with the torque on. An echo to a
+    # closed terminal fails and would end the step, so the words go through a tee that stays.
+    trap '' HUP
+    exec > >(tee -ai "$LOG/$ARM_IF.home.log") 2>&1
+    TEE=$!
+    trap 'exec >&- 2>&-; wait "$TEE"' EXIT
     [ "$AT" = rest ] || {
       [ "$AT" = start ] || [ "$AT" = between ] || step up || stay
       halted && stay
