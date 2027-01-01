@@ -339,7 +339,7 @@ def test_the_loop_takes_a_late_look_when_it_is_there(rig_parts, found):
     env.perception_backend = backend
     wrist = _LateWrist(found)
     cycle = loop.Cycle(ordinal=1, target=0, start_step=0, stowed_before=set())
-    st = types.SimpleNamespace(cycle=cycle, wrist=wrist, counts=Counter())
+    st = types.SimpleNamespace(cycle=cycle, wrist=wrist, counts=Counter(), perceiver=None)
     row, pick = [0.2, 0.03, 0.0048, 1.0, 0.0, 0.0318, 0.0048], (0.2, 0.03, 0.03)
     for _ in range(3):
         loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
@@ -351,6 +351,24 @@ def test_the_loop_takes_a_late_look_when_it_is_there(rig_parts, found):
     assert st.counts["wrist_misses"] == (found is None)
     loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
     assert wrist.asked == 1  # one look a stay
+
+
+@pytest.mark.parametrize("closed_at", [None, 30])
+def test_a_rigs_target_that_the_wrist_camera_does_not_find_may_be_gone(rig_parts, closed_at):
+    """The perceiver says so, here for a part in plain view that the jaws closed on before."""
+    _, env, backend = rig_parts(detections=[det(0.2, 0.03)])
+    perceiver = backend.perceiver(1, 0, {})
+    perceiver.perceive(backend.overhead(env, _Rig(), 0))
+    env.marker_points[0] = torch.tensor([0.2, 0.03, 0.0048])
+    env.perception_backend = backend
+    cycle = loop.Cycle(ordinal=1, target=0, start_step=0, stowed_before=set())
+    cycle.first_close_at = closed_at
+    st = types.SimpleNamespace(
+        cycle=cycle, wrist=_LateWrist(None), counts=Counter(), perceiver=perceiver
+    )
+    row = [0.2, 0.03, 0.0048, 1.0, 0.0, 0.0318, 0.0048]
+    loop._wrist_look(st, env, _Rig(), 0, (0.2, 0.03, 0.03), row)
+    assert cycle.not_there == (closed_at is not None)
 
 
 @pytest.mark.parametrize("bad_look", [[0.2, math.nan, 0.4], [0.2, 0.03]])
@@ -668,6 +686,22 @@ def test_looks_are_put_off_only_for_a_while_and_a_found_part_starts_anew(run4, w
     assert _places(look(OVER_SHELF, [BLUE])) == [BLUE]
     env.marker_points = torch.tensor([[0.5, 0.5, 0.005]])
     assert _places(look(OVER_BOX, [])) == [BLUE]
+
+
+@pytest.mark.parametrize(("hidden", "tried"), [(True, False), (False, True), (False, False)])
+def test_a_place_where_the_wrist_camera_finds_nothing_is_forgotten(
+    run4, worker_calls, hidden, tried
+):
+    """Run 14: a brick that the hand had pushed aside stayed in memory under the arm, and the hand went
+    down at its old place five times. A part that the last look saw stays, unless the jaws closed there."""
+    perceiver, env, look = run4
+    env.marker_points = torch.tensor([[*BLUE, 0.005]])
+    assert BLUE in _places(look(RELEASE if hidden else START, [] if hidden else [BLUE, RED]))
+    gone = perceiver.forget(tried)
+    assert gone == (hidden or tried)
+    asked = worker_calls()
+    after = look(RELEASE, [])
+    assert (BLUE in _places(after)) == (not gone) and after.covered and worker_calls() == asked + 1
 
 
 @pytest.mark.parametrize("took", [True, False])

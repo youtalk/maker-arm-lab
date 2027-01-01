@@ -686,6 +686,24 @@ def test_a_rigs_backend_says_itself_when_its_look_is_in():
     assert flags.count("p" * 4 + "r") == 2 and "late_look" not in payload["inference"]["loop"]
 
 
+def test_a_target_that_a_rig_finds_gone_ends_its_cycle_and_the_loop_looks_again(monkeypatch):
+    """``real.perceive.RealPerceiver.forget``: the first wrist look finds nothing, and here the
+    perceiver takes the part for gone. The next look shows it, so all parts are placed in the end."""
+    looks, seen = [], perception.WristCamera.look
+
+    def look(camera, *args):
+        looks.append(seen(camera, *args))
+        return looks[-1] if len(looks) > 1 else None
+
+    monkeypatch.setattr(perception.WristCamera, "look", look)
+    monkeypatch.setattr(perception.Perceiver, "forget", lambda *_: True, raising=False)
+    states = _selections(monkeypatch)
+    payload, _ = _run(_teacher_scene, monkeypatch, noise_scales=ZERO, wrist_fix=True)
+    ep = payload["episodes"][0]
+    assert ep["cycle_reasons"] == ["not_there", "placed", "placed", "stowed"], ep["cycle_reasons"]
+    assert len(states) >= 4 and ep["cycle_steps"][0] < 400
+
+
 @pytest.mark.parametrize("off", [{"late_look": -1}, {"late_look": 5, "replan_on_switch": False}])
 def test_a_late_look_needs_the_replan_flag(off):
     env, rig = _env_and_rig()
