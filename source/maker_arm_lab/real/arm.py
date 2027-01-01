@@ -281,6 +281,8 @@ class DaemonArm:
     controller = "daemon"
     jaw_in_m = True
     """The row's seventh entry and ``ArmReading.gripper`` are the position of one jaw, 0 closed."""
+    lead_s = STREAM_LEAD_S
+    """How far behind its due time a pushed row is played (``push_rows``), for the loop record."""
 
     def __init__(self, client, release_command: str = "maker-arm-cli release"):
         self.client = client
