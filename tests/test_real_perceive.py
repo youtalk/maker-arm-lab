@@ -7,6 +7,7 @@ import time
 import types
 from collections import Counter
 
+import mujoco
 import numpy as np
 import pytest
 import torch
@@ -504,6 +505,15 @@ def run4(rig_parts):
     first = look(START, [BLUE, RED])
     assert _places(first) == [BLUE, RED] and not first.covered
     return perceiver, env, look
+
+
+def test_a_look_draws_the_arm_once(run4, monkeypatch):
+    """To draw it for each detection held the hand for 0.2 s while it played on (run 15's rehearsal)."""
+    _, _, look = run4
+    drawn, kinematics = [], mujoco.mj_kinematics
+    monkeypatch.setattr(mujoco, "mj_kinematics", lambda *a: (drawn.append(1), kinematics(*a)))
+    look(RELEASE, [*ON_THE_ARM, RED])
+    assert len(drawn) == 1
 
 
 @pytest.fixture()

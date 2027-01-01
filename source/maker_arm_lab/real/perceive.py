@@ -194,7 +194,8 @@ class Hidden:
         pose = Pose.from_pos_quat(cam["pose"]["pos"], cam["pose"]["quat"])
         self._down = np.array([0.0, 0.0, env.base_z])
         poses = env.overhead_arm() if look.arm is None else look.arm
-        self._covers = lambda p: backend.arm_shape.covers(p - self._down, camera, pose, poses)
+        covers = backend.arm_shape.outline(camera, pose, poses)
+        self._covers = lambda p: covers(p - self._down)
         (cx, cy), (lx, ly) = env.rig.tray_centre, env.rig.tray_interior
         area = Detection((cx, cy, 0.0), (1.0, 0.0, 0.0, 0.0), (lx, ly, 0.0), "", -1)
         self.area = np.asarray(self._covers(self._grid(area)), bool)
