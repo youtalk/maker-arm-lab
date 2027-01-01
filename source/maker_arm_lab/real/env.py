@@ -614,10 +614,11 @@ class RealEnv:
             return None
         return points[-1]
 
-    def overhead_frame(self) -> FrameBundle:
+    def overhead_frame(self, latest: bool = False) -> FrameBundle:
         """The worker's view of the overhead frame observed at the last step. The policy may
-        have read a newer one (``stamp_markers``)."""
-        return self.overhead_source.bundle(self._overhead_latest)
+        have read a newer one (``stamp_markers``). ``latest`` reads the newest frame instead."""
+        frame = self.overhead_source.frames.get() if latest else self._overhead_latest
+        return self.overhead_source.bundle(frame)
 
     def overhead_arm(self) -> list[np.ndarray]:
         """The arm's true joint angles and jaw positions at the steps that the overhead frame of the

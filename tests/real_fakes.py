@@ -61,6 +61,8 @@ class FakeWorker:
         self.detections = list(detections)
         self.wrist, self.lift_cls, self.delay_s = wrist, lift_cls, delay_s
         self.malformed_reply = False
+        self.next_boxes = iter(())
+        """The answers to the next ``boxes`` calls, before ``boxes``."""
         self.requests: list[tuple[str, dict, dict]] = []
         self._socket = zmq.Context.instance().socket(zmq.REP)
         port = self._socket.bind_to_random_port("tcp://127.0.0.1")
@@ -79,7 +81,7 @@ class FakeWorker:
         if kind not in self.serves:
             return {"type": "error", "error": "unsupported", "message": f"{kind!r}"}
         if kind == "boxes":
-            return {"type": "boxes", "poses": self.boxes}
+            return {"type": "boxes", "poses": next(self.next_boxes, self.boxes)}
         if kind == "parts":
             return {"type": "parts", "detections": self.detections}
         if kind == "wrist":

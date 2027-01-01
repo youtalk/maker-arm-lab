@@ -63,6 +63,10 @@ class RigConfig:
     overhead_dist: tuple[float, ...] | None = None
     """OpenCV's five distortion coefficients of the USB overhead camera, of the same script. None:
     the frames are not undistorted."""
+    overhead_ref: str | None = None
+    """The file of edges that stand still to the arm (``real.stand.StandReference``), taken with
+    ``overhead_pos`` and ``overhead_quat``. Each look then corrects the camera's place by them, for a
+    stand that bends. None: the camera stands where these two say."""
     overhead_back_m: float = cameras.OVERHEAD_B2_BACK_M
     """The target view's shift back from the nominal camera, m: the release lean's B2 view the
     policy trained on. 0.0 is the MS7d camera."""

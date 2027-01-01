@@ -453,6 +453,14 @@ uv run python scripts/real_calibrate_overhead.py --rig rig_lens.json \
     --rig_out rig_cal.json --report cal_report.json                  # CALIB_OK
 ```
 
+A camera stand that bends moves the view. Then make a file of edges that stand still to the arm, from the picture that the pose was measured with, and name it in the rig key `overhead_ref`. Each look finds the edges again and corrects the camera's place. A `--band` is an area of the desk in the arm's base frame, x0,x1,y0,y1 in m and the height over the desk. Make the file again after each new calibration:
+
+```bash
+uv run python scripts/real_stand_reference.py --rig rig_cal.json --picture calibration.jpg \
+    --out stand_ref.npz --band=0.33,0.47,-0.45,0.42 --band=0.05,0.40,0.27,0.46 \
+    --band=-0.12,0.10,-0.16,-0.03,0.018 --check later.jpg            # STAND_REF_OK
+```
+
 Without `overhead_device` the loop reads the overhead view and its depth from Conduit (MS5 design section 4.2, the Conduit design `2026-09-26-ar-aligned-depth` section 5): namespace `/conduit`, frame `camera_back_optical_frame`, and four topics, `camera/wide/image_raw/compressed` (JPEG), `camera/wide/camera_info`, `camera/wide/depth/image_raw` (16UC1 mm, 0 invalid) and `camera/wide/depth/camera_info`. `real/ros.py` is the only module that subscribes to them.
 
 `scripts/real_view.py` shows both USB cameras in Conduit, on the topics `/view/overhead/image_raw/compressed` and `/view/wrist/image_raw/compressed`, up to 5 pictures a second. For Conduit's 3D panel it sends the arm (`/robot_description`, `/tf`) and `/view/scene`, which holds the tray and the boxes and parts that the running program perceived last. The arm moves with `--cli`, the `maker-arm-cli` of the serve daemon's build. The viewer reads the daemon's status as a monitor, which cannot command the arm. For the arm's real shape, run the [mesh helper](https://conduit.direct/robot-shape/) of Conduit once on the same host. It can run all the time beside the loop. While a program reads a camera, the viewer sends the copies that the program leaves in memory (`real/view.py`). While no program reads it, the viewer opens the camera itself, and lets go of it within a second when a program asks for it. It runs only on idle CPU time. A script that opens a camera without `real/uvc.py` must hold the same lock: `flock /dev/shm/maker_arm_camera_<name>.lock python3 script.py`, where `<name>` is the last part of the device path. It starts its own Zenoh router on port 7448, and Conduit connects to that address with the same domain ID. A device on the interface `--net` can only read, but every device there can see the pictures.

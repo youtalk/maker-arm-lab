@@ -107,6 +107,23 @@ def test_a_calibrated_camera_wins_over_camera_info():
     assert src.camera == REAL and src.warp is not None
 
 
+def test_each_look_takes_the_cameras_place_from_its_stand_and_keeps_the_last_one():
+    bent = replace(POSE, pos=POSE.pos + [0.0, 0.004, 0.0])
+    fits = iter([(bent, 4.44), None])
+
+    class Stand:
+        def fit(self, grey, camera, pose):
+            assert grey.shape == (480, 640) and camera == REAL and pose is POSE
+            return next(fits)
+
+    src = ConduitOverhead(POSE, camera=REAL, stand=Stand())
+    src.on_jpeg(_frame(_jpeg(_image())))
+    for _ in range(2):  # the second picture does not show the edges
+        look = src.bundle(src.frames.get()).header["camera"]["pose"]["pos"]
+        assert look == pytest.approx(bent.pos.tolist())
+    assert src.stand_moves == [4.4, None]
+
+
 def test_a_frame_of_another_size_is_dropped_with_an_error():
     src = ConduitOverhead(POSE, camera=REAL)
     src.on_jpeg(_frame(_jpeg(_image(shape=(300, 400, 3)))))
