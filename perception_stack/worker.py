@@ -1,10 +1,11 @@
 """The perception worker (MS5 design section 4.2): parts and boxes from one overhead frame.
 
-It serves ``perception_protocol``'s wire on a REP socket. ``parts`` finds the depth blobs above the
-tray floor and prompts SAM 2.1, in one batch on a crop of the RGB frame, with one point per
-``rules.PROMPT_GRID_M`` square of each blob, so touching parts in one blob each get a prompt. It
-keeps the distinct masks (``rules.distinct_masks``), turns each into a detection with ``rules`` and
-drops a mask larger than any base-class part (a prompt in a gap returns the background). ``boxes``
+It serves ``perception_protocol``'s wire on a REP socket. ``parts`` finds the parts in the RGB frame
+alone, for the phone's depth does not show them. It prompts SAM 2.1, in batches on a crop of the
+frame, with one point per ``rules.PROMPT_GRID_M`` square of the tray floor, so touching parts each
+get a prompt. It keeps the distinct masks that the model is sure of (``rules.distinct_masks``), turns
+each into a detection with ``rules`` and
+drops a mask that is no base-class part's size (a prompt in a gap returns the background). ``boxes``
 finds the dark box outlines with ``rules`` alone. ``wrist`` finds one part again in a frame of the
 wrist camera: it prompts the model on a crop around the place where the overhead camera saw the
 part, and ``rules.wrist_look`` picks the mask of that part's size. ``lift`` replies ``unsupported``:
@@ -47,9 +48,6 @@ CROP_MARGIN_PX = 20
 WRIST_CROP_MARGIN_M = 0.020  # INITIAL: the wrist read measures it
 """What a wrist look's crop shows around the part, m. The model sees a small image scaled up, so a
 tight crop gives the outline more of its pixels."""
-DESK_STRIP_M = (0.03, 0.13)  # INITIAL: plan task 9 (the empty read) measures it
-"""The bare desk that levels the depth: from here to there ahead of the tray's far edge, over the
-tray's width. The tray, the iPad and the boxes stay out of it."""
 BOX_BANDS = ((0.05, 0.21, 0.18, 0.22), (0.05, 0.21, -0.22, -0.18))
 """(x_min, x_max, y_min, y_max) of the two box side bands (MS5 design section 4.1)."""
 WORKER_ID = "perception-worker-1"
@@ -58,7 +56,9 @@ SERVES = ("parts", "boxes", "wrist")
 
 
 class Segmenter:
-    """Prompted SAM 2.1: one mask per point prompt, one batch, bfloat16 autocast."""
+    """Prompted SAM 2.1: one mask per point prompt, in batches, bfloat16 autocast."""
+
+    BATCH = 64
 
     def __init__(self, model_id: str = "facebook/sam2.1-hiera-small", device: str = "cuda"):
         import torch
@@ -68,22 +68,27 @@ class Segmenter:
         self._predictor = SAM2ImagePredictor.from_pretrained(model_id, device=device)
         self._device = device
 
-    def masks(self, rgb: np.ndarray, points: np.ndarray) -> np.ndarray:
-        """(N, H, W) bool masks of an (H, W, 3) uint8 image, one per (x, y) point."""
-        n = len(points)
-        if n == 0:
-            return np.zeros((0, *rgb.shape[:2]), bool)
-        coords = np.asarray(points, np.float32)[:, None, :]
-        labels = np.ones((n, 1), np.int32)
+    def masks(self, rgb: np.ndarray, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(N, H, W) bool masks of an (H, W, 3) uint8 image, one per (x, y) point, and the (N,) IoU
+        that the model predicts for each."""
+        coords = np.asarray(points, np.float32).reshape(-1, 1, 2)
+        masks, scores = [np.zeros((0, *rgb.shape[:2]), bool)], [np.zeros(0)]
         with (
             self._torch.inference_mode(),
             self._torch.autocast(self._device, dtype=self._torch.bfloat16),
         ):
-            self._predictor.set_image(rgb)
-            masks, _, _ = self._predictor.predict(
-                point_coords=coords, point_labels=labels, multimask_output=False
-            )
-        return np.asarray(masks).reshape(n, *rgb.shape[:2]).astype(bool)
+            if len(coords):
+                self._predictor.set_image(rgb)
+            for i in range(0, len(coords), self.BATCH):
+                some = coords[i : i + self.BATCH]
+                m, iou, _ = self._predictor.predict(
+                    point_coords=some,
+                    point_labels=np.ones((len(some), 1), np.int32),
+                    multimask_output=False,
+                )
+                masks.append(np.asarray(m).reshape(len(some), *rgb.shape[:2]).astype(bool))
+                scores.append(np.asarray(iou, np.float64).reshape(len(some)))
+        return np.concatenate(masks), np.concatenate(scores)
 
 
 def _quat_matrix(q) -> np.ndarray:
@@ -169,27 +174,15 @@ class Worker:
         return {"type": "boxes", "poses": poses}, {}
 
     def _parts(self, header, arrays):
-        if header.get("depth_camera") is None or "depth" not in arrays:
-            return _error("no_depth", "parts needs a depth frame")
         rig = self.rig
         floor_z = rig["desk_z"] + rig["tray_floor_z"]  # ``RigConfig.floor_z``, in the base frame
         rgb = np.asarray(Image.open(io.BytesIO(arrays["rgb_jpeg"].tobytes())).convert("RGB"))
-        depth = arrays["depth"]
         k, rot, pos = _camera(header["camera"])
-        dk, drot, dpos = _camera(header["depth_camera"])
-        world = rules.deproject(depth, dk, drot, dpos)
         # ponytail: the tray region is its axis-aligned interior and the floor one plane, so
         # tray_lean_deg is unread. Model the leaned floor if the tray read needs it (task 9).
         cx, cy = rig["tray_centre"]
         hx, hy = rig["tray_interior"][0] / 2, rig["tray_interior"][1] / 2
         region = (cx - hx, cx + hx, cy - hy, cy + hy)
-        near, far = (cx + hx + d for d in DESK_STRIP_M)
-        world = rules.level(world, drot, dpos, rig["desk_z"], (near, far, *region[2:]))
-        blobs = rules.blobs_above(world, floor_z, region)
-        if not blobs:
-            return {"type": "parts", "detections": []}, {}
-        prompts = [rules.grid_prompts(world[b[:, 0], b[:, 1]].astype(np.float64)) for b in blobs]
-        points = rules.project(np.concatenate(prompts), k, rot, pos)
         corners = np.array(
             [(x, y, z) for x in region[:2] for y in region[2:] for z in (floor_z, floor_z + 0.03)]
         )
@@ -198,26 +191,19 @@ class Worker:
         x0, y0 = np.maximum(np.floor(px.min(0)) - CROP_MARGIN_PX, 0).astype(int)
         x1 = min(int(np.ceil(px[:, 0].max())) + CROP_MARGIN_PX, w)
         y1 = min(int(np.ceil(px[:, 1].max())) + CROP_MARGIN_PX, h)
-        masks = self.segmenter.masks(rgb[y0:y1, x0:x1], points - [x0, y0])
-        # A cell belongs to the mask that its centre is in. Reading the nearest cell of each pixel
-        # would give a part the floor's height along its edges.
-        dh, dw = depth.shape
-        rows = ((np.arange(dh) + 0.5) * h / dh).astype(int) - y0
-        cols = ((np.arange(dw) + 0.5) * w / dw).astype(int) - x0
-        inside = np.ix_((rows >= 0) & (rows < y1 - y0), (cols >= 0) & (cols < x1 - x0))
-        cells = world[inside]
-        rows, cols = rows[(rows >= 0) & (rows < y1 - y0)], cols[(cols >= 0) & (cols < x1 - x0)]
-        valid = np.isfinite(cells[..., 2])
-        on = [m[np.ix_(rows, cols)] for m in masks]
-        scores = [float(valid[m].mean()) if m.any() else 0.0 for m in on]
-        longest = [m + rules.MASK_FOOTPRINT_MARGIN_M for m in rules.PART_MAX_FOOTPRINT_M]
+        prompts = rules.floor_prompts(region, floor_z + rules.BRICK_HEIGHT_M / 2)
+        points = rules.project(prompts, k, rot, pos) - [x0, y0]
+        points = points[((points >= 0) & (points < [x1 - x0, y1 - y0])).all(axis=1)]
+        if not len(points):
+            return _error("no_tray", "the frame does not show the tray")
+        masks, scores = self.segmenter.masks(rgb[y0:y1, x0:x1], points)
+        sure = scores >= rules.MASK_SCORE_MIN
+        masks, scores = masks[sure], scores[sure]
         detections = []
         for i in rules.distinct_masks(masks, scores):
-            pixels = np.argwhere(masks[i]) + [y0, x0]
-            det = rules.part_detection(pixels, cells[on[i] & valid], k, rot, pos, floor_z)
-            if det["size"][0] <= longest[0] and det["size"][1] <= longest[1]:
-                detections.append(det | {"score": scores[i]})
-        detections.sort(key=lambda d: -d["score"])
+            det = rules.part_detection(np.argwhere(masks[i]) + [y0, x0], k, rot, pos, floor_z)
+            if rules.is_part(det["size"]):
+                detections.append(det | {"score": min(float(scores[i]), 1.0)})
         return {"type": "parts", "detections": detections}, {}
 
     def _wrist(self, header, arrays):
@@ -241,7 +227,7 @@ class Worker:
         x1, y1 = np.clip(np.ceil(ring.max(0)), 1, [w, h]).astype(int)
         crop = np.ascontiguousarray(rgb[y0:y1, x0:x1])
         cells = []
-        for mask in self.segmenter.masks(crop, points - [x0, y0]):
+        for mask in self.segmenter.masks(crop, points - [x0, y0])[0]:
             rows, cols = np.nonzero(mask)
             # a mask that reaches the crop's edge is the desk, or a part that is only half in view
             if len(rows) and not (mask[[0, -1]].any() or mask[:, [0, -1]].any()):

@@ -40,16 +40,22 @@ RIM_Z = 0.04
 
 
 class FakeSegmenter:
-    """One mask per prompt: the bright pixels in a window around the point."""
+    """One mask per prompt: the bright part under the point, or the whole floor for a point beside
+    the parts. The model is as sure of every mask as ``sure`` says."""
+
+    def __init__(self, sure=0.95):
+        self.sure = sure
 
     def masks(self, rgb, points):
-        out = np.zeros((len(points), *rgb.shape[:2]), bool)
+        bright = rgb[..., 1] > 200
+        out = np.repeat(~bright[None], len(points), axis=0)
         for i, (x, y) in enumerate(points):
             r, c = int(y), int(x)
-            window = np.zeros(rgb.shape[:2], bool)
-            window[max(r - 18, 0) : r + 18, max(c - 18, 0) : c + 18] = True
-            out[i] = window & (rgb[..., 1] > 200)
-        return out
+            if bright[r, c]:
+                window = np.zeros(rgb.shape[:2], bool)
+                window[max(r - 22, 0) : r + 22, max(c - 22, 0) : c + 22] = True
+                out[i] = window & bright
+        return out, np.full(len(points), self.sure)
 
 
 def footprint(cam, obj, plane_z):
@@ -64,11 +70,11 @@ def footprint(cam, obj, plane_z):
 
 
 def frame(with_box=True, wall=0.005):
+    """A JPEG, and a depth frame that shows the box but not the parts, as the phone's does not."""
     rgb = np.full((480, 640, 3), 120, np.uint8)
     depth = np.full((240, 320), 800, np.uint16)
     for part in PARTS:
         rgb[footprint(RGB_CAM, part, 0.0096)] = 255
-        depth[footprint(DEPTH_CAM, part, 0.0096)] = 790
     if with_box:
         box = (*BOX[:3], 0.09 + 2 * wall, 0.09 + 2 * wall)
         rgb[footprint(RGB_CAM, box, RIM_Z)] = 30
@@ -78,12 +84,12 @@ def frame(with_box=True, wall=0.005):
     return np.frombuffer(buf.getvalue(), np.uint8), depth
 
 
-def call(kind, jpeg, depth, rig=RIG, pos=POS):
+def call(kind, jpeg, depth, rig=RIG, pos=POS, segmenter=None):
     cam = camera_block(RGB_CAM, pos, QUAT)
     dcam = None if depth is None else camera_block(DEPTH_CAM, pos, QUAT)
     arrays = {"rgb_jpeg": jpeg} | ({} if depth is None else {"depth": depth})
     header = {"type": kind, "camera": cam, "depth_camera": dcam}
-    return worker.Worker(FakeSegmenter(), rig).handle(header, arrays)
+    return worker.Worker(segmenter or FakeSegmenter(), rig).handle(header, arrays)
 
 
 def test_parts_returns_one_valid_detection_per_part():
@@ -92,21 +98,23 @@ def test_parts_returns_one_valid_detection_per_part():
     assert reply["type"] == "parts" and len(reply["detections"]) == 2
     for d in reply["detections"]:
         proto.validate_detection(d)
+        assert d["score"] == 0.95
     found = sorted((d["centre"][:2] for d in reply["detections"]), key=lambda c: c[1])
     for got, part in zip(found, sorted(PARTS, key=lambda p: p[1]), strict=True):
         assert math.dist(got, part[:2]) < 0.006
-    scores = [d["score"] for d in reply["detections"]]
-    assert scores == sorted(scores, reverse=True)
+    assert call("parts", jpeg, None)[0] == reply  # the depth is not read
 
 
-def test_a_score_is_the_share_of_a_parts_cells_with_a_depth():
-    jpeg, depth = frame()
-    on = np.argwhere(depth[:, :] < 795)
-    holes = depth.copy()
-    holes[tuple(on[::2].T)] = 0
-    full, half = (call("parts", jpeg, d)[0]["detections"] for d in (depth, holes))
-    assert [d["score"] for d in full] == [1.0, 1.0]
-    assert all(0.3 < d["score"] < 0.7 for d in half) and len(half) == 2
+def test_parts_drops_a_mask_that_the_model_is_not_sure_of():
+    jpeg, _ = frame()
+    assert call("parts", jpeg, None, segmenter=FakeSegmenter(0.7))[0]["detections"] == []
+
+
+def test_parts_without_the_tray_in_view_replies_an_error():
+    jpeg, _ = frame()
+    away = RIG | {"tray_centre": [3.0, 0.0]}
+    reply, _ = call("parts", jpeg, None, away)
+    assert reply["type"] == "error" and reply["error"] == "no_tray"
 
 
 def test_a_desk_under_the_base_moves_the_detections_down_with_it():
@@ -119,17 +127,6 @@ def test_a_desk_under_the_base_moves_the_detections_down_with_it():
     for a, b in zip(level, low, strict=True):
         assert b["centre"] == pytest.approx([*a["centre"][:2], a["centre"][2] - 0.044], abs=1e-6)
         assert b["size"] == pytest.approx(a["size"], abs=1e-6)
-
-
-@pytest.mark.parametrize("bias_mm", [-20, -6, 6, 20])
-def test_a_depth_bias_is_taken_off_with_the_bare_desk(bias_mm):
-    jpeg, depth = frame()
-    true = call("parts", jpeg, depth)[0]["detections"]
-    off = call("parts", jpeg, (depth.astype(int) + bias_mm).astype(np.uint16))[0]["detections"]
-    assert len(off) == len(true) == 2
-    for a, b in zip(true, off, strict=True):
-        assert b["centre"] == pytest.approx(a["centre"], abs=2e-4)
-        assert b["size"] == pytest.approx(a["size"], abs=5e-4) and b["cls"] == a["cls"]
 
 
 def test_boxes_returns_the_boxes_in_the_bands():
@@ -146,11 +143,6 @@ def test_the_rig_wall_sets_the_box_size_the_worker_wants():
     assert len(reply["poses"]) == 1
     jpeg, depth = frame()  # a 0.1 m outer box against walls of 0.02 m: 0.13 m wanted
     assert call("boxes", jpeg, depth, RIG | {"box_wall": 0.02})[0]["poses"] == []
-
-
-def test_parts_without_depth_replies_an_error_not_a_crash():
-    reply, _ = call("parts", frame()[0], None)
-    assert reply["type"] == "error"
 
 
 def test_hello_and_shutdown_answer_and_an_unsupported_call_replies_an_error():
@@ -253,8 +245,7 @@ def test_the_rig_config_carries_the_box_wall_and_loads_an_older_rig_without_it(t
 
 
 IPHONE_RGB = Pinhole(1920, 1440, 1450.0, 1450.0, 960.0, 720.0)
-IPHONE_DEPTH = Pinhole(256, 192, 1450.0 * 256 / 1920, 1450.0 * 256 / 1920, 128.0, 96.0)
-CLUSTER = [  # three parts in one depth blob, 1 to 1.5 mm apart
+CLUSTER = [  # three parts, 1 to 1.5 mm apart
     (0.20, -0.017, 0.0, 0.032, 0.016),
     (0.20, 0.0, 0.0, 0.032, 0.016),
     (0.2215, 0.0, math.pi / 2, 0.032, 0.008),
@@ -275,27 +266,19 @@ class LabelSegmenter:
         for i, (x, y) in enumerate(points):
             self.labels.append(int(label[int(y), int(x)]))
             out[i] = label == self.labels[-1]
-        return out
+        return out, np.full(len(points), 0.95)
 
 
-def test_touching_parts_in_one_depth_blob_each_give_one_detection():
+def test_touching_parts_each_give_one_detection():
     rgb = np.full((1440, 1920, 3), LEVELS[0], np.uint8)
-    depth = np.full((192, 256), 800, np.uint16)
     for level, (*pose, length, width) in zip(LEVELS[1:], CLUSTER, strict=True):
         rgb[footprint(IPHONE_RGB, (*pose, length, width), 0.0096)] = level
-        # the LiDAR's coarse cells bridge the gaps: one blob
-        depth[footprint(IPHONE_DEPTH, (*pose, length + 0.003, width + 0.003), 0.0096)] = 790
-    world = worker.rules.deproject(depth, IPHONE_DEPTH.ros_k(), ROT, POS)
-    assert len(worker.rules.blobs_above(world, 0.0, (0.135, 0.265, -0.1, 0.1))) == 1
     buf = io.BytesIO()
     Image.fromarray(rgb).save(buf, "JPEG", quality=95)
     seg = LabelSegmenter()
-    header = {
-        "type": "parts",
-        "camera": camera_block(IPHONE_RGB, POS, QUAT),
-        "depth_camera": camera_block(IPHONE_DEPTH, POS, QUAT),
-    }
-    arrays = {"rgb_jpeg": np.frombuffer(buf.getvalue(), np.uint8), "depth": depth}
+    camera = camera_block(IPHONE_RGB, POS, QUAT)
+    header = {"type": "parts", "camera": camera, "depth_camera": None}
+    arrays = {"rgb_jpeg": np.frombuffer(buf.getvalue(), np.uint8)}
     reply, _ = worker.Worker(seg, RIG).handle(header, arrays)
     assert reply["type"] == "parts", reply
     assert sorted(set(seg.labels)) == [0, 1, 2, 3]  # every part was prompted, and a gap

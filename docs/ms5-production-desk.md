@@ -504,8 +504,9 @@ It works on a port of the PC.
 
 ## 8. The overhead camera's place (a proposal, not measured)
 
-The owner wants the iPhone on a tripod in front of the arm, not above it. A study with the
-simulator's geometry gives this proposal:
+The owner wanted the iPhone on a tripod in front of the arm, not above it. Section 8.1 gives the
+reason for another camera, and the place holds for that one too. A study with the simulator's
+geometry gives this proposal:
 
 - The lens is 0.90 to 1.00 m above the desk and 0.60 to 0.70 m ahead of the base axis, on the
   center line, and looks at the desk point 0.15 m ahead of the base. The view is then 25 to 30
@@ -524,69 +525,60 @@ Two consequences are known before any frame:
   the shelf top, and reference tags on the shelf top, found again in every frame, measure what
   remains.
 
-The field of view in the study is an estimate. The first `camera_info` of the real phone
-replaces it.
+The field of view in the study is an estimate. The calibration of the real camera replaces it.
 
-### 8.1 The parts read from the tripod
+### 8.1 The phone's depth does not show the parts
 
-A check on 2026-12-30 with drawn frames showed that the perception worker's `parts` call did not
-hold its limits from this place. No real frame of the phone exists yet. There were two causes:
+The first frames of the real phone came on 2026-12-30. It stood 0.57 m ahead of the base, 0.62 m over
+the desk and 37 degrees off the vertical, which is lower than the proposal above. The arm had no
+power. The picture was 1440 x 1920 pixels and the depth 192 x 256, 23 of each per second.
 
-- The mask of a brick includes its near sides, as in section 6.2. They add about 5 mm to the
-  footprint and move the center toward the phone.
-- An error of 2 mm in the calibrated height of the camera, or in the depth, turns a 9.6 mm brick into
-  a `tall` part. The limit is 11.6 mm.
+The depth smooths small steps away. The table gives the height over what is around each object, from
+30 frames of the two bricks and 185 frames of the rest.
 
-The call now works like this:
+| Object | True height, mm | Height in the depth, mm |
+| --- | --- | --- |
+| 2x4 brick on the tablet that stands in for the tray | 9.6 | -0.3 |
+| 2x4 brick on the bare desk | 9.6 | 1.4, with its peak 8 mm beside the brick |
+| the tablet itself, its lit screen | 6.1 | 1.1 |
+| the tablet's black frame, not lit | 6.1 | -1.0 to 1.8 |
+| the arm's base plate | 18 | 6 to 10, after a rise over 45 mm |
 
-- It reads the footprint with the rule of section 6.2.
-- It levels every depth frame first. The median height of the bare desk, 3 to 13 cm ahead of the tray,
-  must be the rig's `desk_z`. The difference counts as one bias of the depth, up to 40 mm, and comes
-  off along each cell's ray. So nothing may lie on that strip of the desk.
-- A depth cell belongs to the part whose mask its center is in. Before, each pixel took the nearest
-  cell, which gave a part the floor's height along its edges.
-- The height of a flat part is the median of the points on its top. Before, it was the 90th
-  percentile of the whole mask, which 1 mm of depth noise lifts by more than 1 mm.
-- A part is a slope when a 45-degree ramp up from one of its edges explains the points near that edge
-  better than a flat top does, and clearly better than at the opposite edge. The edge is one end of
-  the long side, or any edge of a square. No slope is taller than one brick. Before, the rule fitted
-  one line over the whole length, so a 2x4 slope with its long flat top always read as a brick.
-- A ramp that goes down away from the camera covers about one depth cell. Its edge is read on the
-  floor, and it counts only if the outline then comes out square.
+A cell's noise over time is only 0.3 to 0.5 mm, and steps of over 120 mm are sharp within about one
+cell. So this is not noise, and no rule can bring the parts back. The worker's `parts` call looked for
+blobs in the depth and found nothing in 30 of 30 frames.
 
-The table compares both versions on frames from an analytic drawing: the seven layouts of the iPad,
-four draws each, 1 mm of depth noise per cell and 1.2 mm of error in the camera's height (both one
-standard deviation). The masks are exact, so the model's own errors are not in it.
+The picture shows the bricks. SAM 2.1, prompted once in the middle of each, gave outlines of 32.2 x
+16.0 mm and 31.5 x 16.0 mm (true: 31.8 x 15.8 mm). The outline was read with the brick's true height
+and the rule of section 6.2, which keeps the near sides out of the footprint.
 
-| Layouts | Version | Shift toward the phone, mm | Size error, mm | Heading error, degrees | Wrong class |
-| --- | --- | --- | --- | --- | --- |
-| five with 2x4 bricks at a distance or in a cluster | before | 1.1 to 1.2 | 4.7 | 1.7 to 2.6 | 0.27 to 0.30 |
-| the same | now | -0.7 | 0.2 to 0.3 | 0.3 to 0.5 | 0.00 |
-| two with four kinds of parts | before | 1.2 | 4.8 | 7.3 | 0.69 |
-| the same | now | -0.7 | 0.4 | 0.6 | 0.00 |
+The `parts` call now works on the picture alone:
 
-A depth bias of 20 mm gives the same numbers. With 2 mm of depth noise the size error is at most
-1.1 mm and the wrong class 0.02 to 0.13. The limits of the read are 4.0 mm for the size and 0.12 for
-the class.
+- It prompts the model with one point per 8 mm square of the tray floor.
+- It keeps a mask if the model predicts an IoU of 0.8 or more for it. Of two masks that overlap by an
+  IoU of more than 0.5, the one with the higher prediction stays.
+- It reads each mask as a part that stands on the tray floor and is one brick high.
+- It drops a mask whose footprint is no size of a base-class part. That takes out the tray floor, a
+  stud, and a brick's near side alone.
 
-A second drawing holds 216 parts of 17 kinds at any yaw, with the phone up to 5 cm off its place.
-Before, 118 of them were missed or got a wrong class. Now it is 32: 27 slopes that read as bricks,
-and five 1x1 bricks that cover too few depth cells. No brick reads as a slope.
+With a 12 mm grid, 180 prompts, the brick on the tablet came out exactly once, with the best score of
+all masks (0.96) and a size of 32.1 x 16.5 mm. The model took 94 ms on an RTX 5090. The screen showed
+the calibration board in that frame, and 16 other masks were tags or pieces of them. The tray has
+no such print.
 
-The phone's depth may be softer than the drawn one. With each cell averaged over its 3x3 neighbors,
-15 mm on the desk, the 2x4 bricks keep their class and a size error of 2.5 mm. Slopes and the tall
-1x2x2 then read as plain bricks, and some of the small parts are missed. No rule can bring back what
-such a depth does not show. If the real frames look like that, the class of those parts must come
-from the wrist camera.
+This has a cost. A slope and a tall part have the outline of a brick, so the call no longer returns
+those two classes. The wrist camera must tell them apart. A tall part also reads up to one stud too
+long on the side towards the camera.
 
-These points stay open for the real frames:
+The phone's one advantage over a USB camera was its depth. So a USB camera takes its place. Which
+one, where it stands, and the error of its lens and its pose are not settled yet.
 
-- The masks here are exact. The model can take two bricks that touch for one part, and then the
-  heading and the size are wrong.
-- The drawing has no studs and no bias that changes over the image. How soft the phone's depth is has
-  not been measured.
+These points stay open for the frames of that camera:
+
+- The model can take two bricks that touch for one part. The heading and the size are then wrong.
 - The footprint rule takes every part to stand on the tray floor. A part on top of another one loses
-  up to 5 mm on its near side. The old rule added about as much.
+  up to 5 mm on its near side.
+- The position error has not been measured with any overhead camera.
 
 ## 9. What these results change elsewhere
 

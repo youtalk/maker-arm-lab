@@ -52,11 +52,15 @@ def test_the_classes_are_the_protocols():
     assert rules.PART_CLASSES == proto.PART_CLASSES
 
 
-def test_the_mask_footprint_limit_is_the_largest_base_class_part():
+def test_the_mask_footprint_limits_are_the_largest_and_the_narrowest_base_class_part():
     base = [p for p in parts._replayable() if parts.part_class(p) in parts.BASE_CLASSES]
     longest = max(max(p.size[:2]) for p in base)
     widest = max(min(p.size[:2]) for p in base)
     assert rules.PART_MAX_FOOTPRINT_M == pytest.approx((longest, widest))
+    assert rules.PART_MIN_SIDE_M == pytest.approx(min(min(p.size[:2]) for p in base))
+    assert all(rules.is_part((max(p.size[:2]), min(p.size[:2]), 0.0096)) for p in base)
+    assert not rules.is_part((0.0048, 0.0048, 0.0096))  # a stud
+    assert not rules.is_part((0.12, 0.02, 0.0096)) and not rules.is_part((0.08, 0.05, 0.0096))
 
 
 def test_deprojecting_a_flat_desk_gives_z_zero():
@@ -78,11 +82,24 @@ def test_one_blob_per_part_and_none_for_the_floor():
     objects = [(0.0096, (0.15, -0.03, 0.3, 0.032, 0.016)), (0.0096, (0.25, 0.04, 0, 0.016, 0.016))]
     world = rules.deproject(scene(objects), K, ROT, POS)
     region = (0.05, 0.35, -0.1, 0.1)
-    blobs = rules.blobs_above(world, 0.0, region)
-    assert len(blobs) == 2
-    assert rules.blobs_above(world, 0.0, (0.05, 0.2, -0.1, 0.0)) != []
-    assert len(rules.blobs_above(world, 0.0, (0.05, 0.2, -0.1, 0.0))) == 1  # the region clips
-    assert rules.blobs_above(rules.deproject(scene([]), K, ROT, POS), 0.0, region) == []
+    assert len(rules.blobs_above(world, 0.0, region, 0.003, 3)) == 2
+    assert len(rules.blobs_above(world, 0.0, (0.05, 0.2, -0.1, 0.0), 0.003, 3)) == 1  # it clips
+    assert rules.blobs_above(rules.deproject(scene([]), K, ROT, POS), 0.0, region, 0.003, 3) == []
+
+
+@pytest.mark.parametrize("yaw", [0.0, 0.4, math.pi / 4])
+def test_every_place_of_the_smallest_part_gets_a_prompt(yaw):
+    region = (0.13, 0.26, -0.09, 0.09)
+    points = rules.floor_prompts(region, 0.0048)
+    assert (points[:, 2] == 0.0048).all()
+    assert (points[:, :2] > [region[0], region[2]]).all()
+    assert (points[:, :2] < [region[1], region[3]]).all()
+    # where the phone sees any of a 1x1: its top at the height of the prompts, and its near side
+    rot, pos = phone_view()
+    for x, y in np.random.default_rng(0).uniform((0.14, -0.08), (0.25, 0.08), (40, 2)):
+        seen = outline(rot, pos, (x, y, yaw), (0.0078, 0.0078, 0.0096), cam=PHONE_CAM)
+        px = np.floor(rules.project(points, PHONE_CAM.matrix().ravel(), rot, pos)).astype(int)
+        assert set(map(tuple, px[:, ::-1])) & set(map(tuple, seen))
 
 
 def test_the_rectangle_of_a_turned_1x4_gives_its_yaw_and_extents():
@@ -103,46 +120,13 @@ def mask_of(truth):
     return np.argwhere(scene([(rules.BRICK_HEIGHT_M, truth)]) != 800)
 
 
-def detect(pixels, heights, k=K, rot=ROT, pos=POS):
-    """``part_detection`` of a mask of ``pixels``, where the depth gives the (M,) ``heights`` over the
-    floor at M of them, evenly picked."""
-    u, v = (pixels[:: -(-len(pixels) // len(heights)), ::-1] + 0.5).T
-    xy = [rules._plane_xy(*uv, k, rot, pos, z) for *uv, z in zip(u, v, heights, strict=True)]
-    return rules.part_detection(pixels, np.column_stack([np.array(xy), heights]), k, rot, pos, 0.0)
-
-
-def test_a_mask_with_no_valid_depth_is_a_brick_on_the_floor():
-    truth = (0.17, -0.02, 0.4, 0.032, 0.016)
-    d = rules.part_detection(mask_of(truth), np.empty((0, 3)), K, ROT, POS, floor_z=0.0)
-    assert d["centre"] == pytest.approx([*truth[:2], rules.BRICK_HEIGHT_M / 2], abs=0.002)
-    assert d["cls"] == "wide" and d["size"][2] == rules.BRICK_HEIGHT_M
-
-
-def test_a_detection_carries_pose_size_and_class():
-    pixels = mask_of((0.2, 0.05, 0.6, 0.032, 0.008))
-    d = detect(pixels, np.full(len(pixels), 0.0096))
+@pytest.mark.parametrize(("width", "cls"), [(0.008, "narrow"), (0.016, "wide")])
+def test_a_detection_carries_pose_size_and_class(width, cls):
+    d = rules.part_detection(mask_of((0.2, 0.05, 0.6, 0.032, width)), K, ROT, POS, 0.0)
     assert d["quat"] == pytest.approx([math.cos(0.3), 0, 0, math.sin(0.3)], abs=0.02)
-    assert d["size"] == pytest.approx([0.032, 0.008, 0.0096], abs=0.0025)
-    assert d["centre"][:2] == pytest.approx([0.2, 0.05], abs=0.001)
-    assert d["cls"] == "narrow"
-
-
-def test_the_classes_follow_the_catalog_rule():
-    assert rules.classify((0.032, 0.008, 0.0096), 0.0) == "narrow"
-    assert rules.classify((0.032, 0.016, 0.0096), 0.0) == "wide"
-    assert rules.classify((0.016, 0.016, 0.0192), 0.0) == "tall"
-    assert rules.classify((0.024, 0.016, 0.0192), 0.9) == "slope"
-
-
-def test_a_ramp_scores_one_and_a_flat_top_zero():
-    inside = np.linspace(0.0, 0.032, 40)
-    ramp = np.minimum(inside, 0.0096)
-    assert rules.slope_score(inside, np.full(40, 0.0096), 0.0096) == 0.0
-    assert rules.slope_score(inside, ramp, 0.0096) > 0.75
-    assert rules.slope_score(inside[-10:], ramp[-10:], 0.0096) == 0.0  # no point near the edge
-    # a flat brick far away: three points, and one of them is the floor at the mask's edge
-    inside, flat = np.array([0.0066, 0.0068, 0.0060]), np.array([0.0013, 0.0097, 0.0073])
-    assert rules.slope_score(inside, flat, 0.0099) < rules.SLOPE_MIN
+    assert d["size"] == pytest.approx([0.032, width, rules.BRICK_HEIGHT_M], abs=0.0025)
+    assert d["centre"] == pytest.approx([0.2, 0.05, rules.BRICK_HEIGHT_M / 2], abs=0.001)
+    assert d["cls"] == cls
 
 
 BANDS = [(0.05, 0.25, 0.14, 0.26)]
@@ -258,14 +242,14 @@ def wrist_view(at, height=0.15, tilt=0.35, turn=0.0):
     return np.column_stack([right, np.cross(ahead, right), ahead]), pos
 
 
-def outline(rot, pos, part, size=BRICK, foot=0.0, cam=WRIST_CAM, slope=False):
-    """The (n, 2) (row, col) pixels in which ``cam`` sees the box or slope ``part`` (cx, cy, yaw)."""
+def outline(rot, pos, part, size=BRICK, foot=0.0, cam=WRIST_CAM):
+    """The (n, 2) (row, col) pixels in which ``cam`` sees the box ``part`` (cx, cy, yaw)."""
     cx, cy, yaw = part
     c, s = math.cos(yaw), math.sin(yaw)
     box = [(a, b, z) for a in (-0.5, 0.5) for b in (-0.5, 0.5) for z in (-0.5, 0.5)]
-    solid = parts.slope_hull(size) if slope else np.array(box) * size
     corners = [
-        (cx + c * a - s * b, cy + s * a + c * b, foot + size[2] / 2 + z) for a, b, z in solid
+        (cx + c * a - s * b, cy + s * a + c * b, foot + size[2] / 2 + z)
+        for a, b, z in np.array(box) * size
     ]
     hull = rules._hull(rules.project(np.array(corners), cam.matrix().ravel(), rot, pos))
     v, u = np.mgrid[0 : cam.height, 0 : cam.width] + 0.5
@@ -291,83 +275,20 @@ def test_a_part_seen_from_the_side_keeps_its_size_and_place(yaw):
     """The phone sees the brick's near sides too: 5 mm of them at its 28 degrees off vertical."""
     rot, pos = phone_view()
     pixels = outline(rot, pos, (0.20, 0.03, yaw), cam=PHONE_CAM)
-    k = PHONE_CAM.matrix().ravel()
-    d = detect(pixels, np.full(len(pixels[::7]), 0.0096), k, rot, pos)
-    assert d["size"][:2] == pytest.approx(BRICK[:2], abs=0.002)
+    d = rules.part_detection(pixels, PHONE_CAM.matrix().ravel(), rot, pos, 0.0)
+    assert d["size"] == pytest.approx(BRICK, abs=0.002)
     assert d["centre"][:2] == pytest.approx([0.20, 0.03], abs=0.001)
-    assert d["cls"] == "wide"
+    assert d["cls"] == "wide" and rules.is_part(d["size"])
 
 
-@pytest.mark.parametrize(
-    ("yaw", "length"),
-    [(y, 0.0158) for y in (0.0, 0.6, math.pi / 2, math.pi)]
-    + [(y, 0.0318) for y in (math.pi / 2, 2.4, math.pi)],
-)
-def test_a_slope_seen_from_the_side_keeps_its_size_and_class(yaw, length):
-    """At yaw 0 the low edge is the far one: only the floor's plane has it in the right place. The
-    rule takes such a ramp on a square part alone, so a long slope is not asked for there."""
-    rot, pos = phone_view()
-    size, k = (length, 0.0158, 0.0096), PHONE_CAM.matrix().ravel()
-    pixels = outline(rot, pos, (0.20, 0.0, yaw), size, cam=PHONE_CAM, slope=True)
-    heights = np.zeros(len(pixels))
-    for _ in range(20):  # where each ray meets the slope's face, which falls 45 degrees
-        xy = [
-            rules._plane_xy(u + 0.5, v + 0.5, k, rot, pos, z)
-            for (v, u), z in zip(pixels[::7], heights[::7], strict=True)
-        ]
-        up = (np.array(xy) - [0.20, 0.0]) @ [math.cos(yaw), math.sin(yaw)] + size[0] / 2
-        heights[::7] = np.clip(up, 0.0, size[2])
-    d = detect(pixels, heights[::7], k, rot, pos)
-    assert d["cls"] == "slope"
-    assert d["size"][:2] == pytest.approx(size[:2], abs=0.002)
-    assert d["centre"][:2] == pytest.approx([0.20, 0.0], abs=0.001)
-
-
-def test_depth_noise_does_not_lift_a_flat_brick():
-    rot, pos = phone_view()
-    pixels = outline(rot, pos, (0.20, 0.03, 0.4), cam=PHONE_CAM)
-    heights = np.random.default_rng(0).normal(0.0096, 0.002, len(pixels[::7]))
-    d = detect(pixels, heights, PHONE_CAM.matrix().ravel(), rot, pos)
-    assert d["size"][2] == pytest.approx(0.0096, abs=5e-4)
-    assert d["cls"] == "wide"
-
-
-@pytest.mark.parametrize("size", [BRICK, (0.0158, 0.0158, 0.0096)])
-@pytest.mark.parametrize("yaw", [0.0, 0.6, math.pi / 2, 2.4])
-def test_a_flat_brick_with_soft_depth_edges_is_no_slope(yaw, size):
-    """A depth averaged over 3 cells, 15 mm on the desk, falls to half the height at every edge."""
+def test_the_near_face_of_a_brick_alone_is_no_part():
     rot, pos = phone_view()
     k = PHONE_CAM.matrix().ravel()
-    pixels = outline(rot, pos, (0.20, 0.0, yaw), size, cam=PHONE_CAM)
-    u, v = (pixels[::7, ::-1] + 0.5).T
-    xy = rules._plane_xy(u, v, k, rot, pos, size[2]) - [0.20, 0.0]
-    c, s = math.cos(yaw), math.sin(yaw)
-    inside = np.array(size[:2]) / 2 - np.abs(xy @ np.array([[c, -s], [s, c]]))
-    heights = size[2] * np.clip(0.5 + inside / 0.015, 0.0, 1.0).prod(axis=1)
-    assert detect(pixels, heights, k, rot, pos)["cls"] == "wide"
-
-
-@pytest.mark.parametrize("yaw", [0.0, 0.7, math.pi / 2, 2.4])
-def test_a_tall_part_with_floor_points_at_its_far_edge_is_no_slope(yaw):
-    rot, pos = phone_view()
-    size, k = (0.0158, 0.0078, 0.0192), PHONE_CAM.matrix().ravel()
-    pixels = outline(rot, pos, (0.20, 0.0, yaw), size, cam=PHONE_CAM)
-    heights = np.full(len(pixels[::7]), size[2])
-    u, v = (pixels[::7, ::-1] + 0.5).T
-    far = rules._plane_xy(u, v, k, rot, pos, size[2])[:, 0]
-    heights[far < np.quantile(far, 0.2)] = 0.0
-    d = detect(pixels, heights, k, rot, pos)
-    assert d["cls"] == "tall"
-    assert d["size"] == pytest.approx(size, abs=0.0015)
-
-
-def test_the_bare_desk_gives_the_depths_height_error():
-    world = rules.deproject(scene([(0.05, (0.3, 0.0, 0.0, 0.04, 0.04))], 800), K, ROT, POS)
-    strip = (0.25, 0.35, -0.1, 0.1)
-    assert rules.desk_error(world, 0.0, strip) == pytest.approx(0.0, abs=1e-6)
-    assert rules.desk_error(world + [0, 0, 0.004], 0.0, strip) == pytest.approx(0.004, abs=1e-6)
-    assert rules.desk_error(world + [0, 0, 0.06], 0.0, strip) == 0.0  # not the desk
-    assert rules.desk_error(world * np.nan, 0.0, strip) == 0.0
+    whole = outline(rot, pos, (0.20, 0.0, math.pi / 2), cam=PHONE_CAM)
+    x = rules._plane_xy(whole[:, 1] + 0.5, whole[:, 0] + 0.5, k, rot, pos, BRICK[2])[:, 0]
+    face = whole[x > 0.20 + BRICK[1] / 2]  # past the top's near edge
+    assert len(face) > 100
+    assert not rules.is_part(rules.part_detection(face, k, rot, pos, 0.0)["size"])
 
 
 def test_the_wrist_reach_is_the_loops_association_radius():
@@ -471,14 +392,11 @@ def test_rendered_parts_are_detected_within_the_nominal_knobs():
     r = mujoco.Renderer(m, 480, 640)
     r.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0  # a mirrored part is not a mask
     r.update_scene(d, camera=cam)
-    r.enable_depth_rendering()
-    depth_m = r.render().copy()
-    r.disable_depth_rendering()
     r.enable_segmentation_rendering()
     r.update_scene(d, camera=cam)
     seg = r.render().copy()
     r.close()
-    world = rules.deproject(np.rint(depth_m * 1000).astype(np.uint16), K, ROT, POS)
+    ones = np.ones((*seg.shape[:2], 3))
     geom = seg[..., 0] * (seg[..., 1] == mujoco.mjtObj.mjOBJ_GEOM)
     checked = 0
     for b, part in enumerate(catalog):
@@ -486,13 +404,11 @@ def test_rendered_parts_are_detected_within_the_nominal_knobs():
         if 1.0 - 2.0 * (x * x + y * y) < math.cos(math.radians(10.0)):
             continue  # a part on its side or edge is a different shape from above
         checked += 1
-        # the segmentation has a few stray edge pixels: the part is its largest blob, down to the
-        # floor, for a mask covers the low end of a slope too
-        masked = np.where(np.isin(geom, list(h.body_geoms[b]))[..., None], world, np.nan)
-        blobs = rules.blobs_above(masked, -0.01, (-1, 1, -1, 1), min_cells=20)
+        # the segmentation has a few stray edge pixels: the part is its largest blob
+        mask = np.where(np.isin(geom, list(h.body_geoms[b]))[..., None], ones, np.nan)
+        blobs = rules.blobs_above(mask, 0.0, (0, 2, 0, 2), 0.5, 20)
         assert blobs, part.name
-        cells = max(blobs, key=len)
-        det = rules.part_detection(cells, masked[cells[:, 0], cells[:, 1]], K, ROT, POS, 0.0)
+        det = rules.part_detection(max(blobs, key=len), K, ROT, POS, 0.0)
         pos = env.scene[f"brick_{b}"].data.root_pos_w[0].numpy()
         truth = math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
         assert math.dist(det["centre"][:2], pos[:2]) < 0.003, part.name
@@ -500,5 +416,6 @@ def test_rendered_parts_are_detected_within_the_nominal_knobs():
         got = 2 * math.atan2(det["quat"][3], det["quat"][0])
         err = (got - truth + fold / 2) % fold - fold / 2
         assert abs(math.degrees(err)) < 4, part.name
-        assert det["cls"] == parts.part_class(part), part.name
+        if parts.part_class(part) in ("narrow", "wide"):
+            assert det["cls"] == parts.part_class(part), part.name
     assert checked >= 3
