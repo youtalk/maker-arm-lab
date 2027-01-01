@@ -252,6 +252,37 @@ def test_the_direct_frames_jpeg_is_made_once_and_only_when_asked_for(monkeypatch
     assert size == (640, 480) and np.abs(decoded.astype(int) - rgb).max() <= 8
 
 
+def test_a_look_fits_the_stand_on_the_direct_frame_itself_with_no_jpeg_decoded(monkeypatch):
+    pytest.importorskip("cv2")
+    rgb = _smooth()
+    want = sources.grey_of_jpeg(_jpeg(rgb))
+    seen = []
+
+    class Stand:
+        def fit(self, grey, camera, pose):
+            seen.append(grey)
+
+    src = ConduitOverhead(POSE, camera=REAL, stand=Stand())
+    src.on_image(_image_frame(np.ascontiguousarray(rgb[..., ::-1])))
+    latest = src.frames.get()
+    decoded = []
+    decode = sources.grey_of_jpeg
+    monkeypatch.setattr(sources, "grey_of_jpeg", lambda data: decoded.append(1) or decode(data))
+    first = src.bundle(latest)
+    assert decoded == [] and seen[0].shape == (480, 640) and seen[0].dtype == np.uint8
+    # The same picture as the JPEG's, within the JPEG's own error.
+    diff = np.abs(seen[0].astype(int) - want)
+    assert diff.mean() < 1.0 and diff.max() <= 8, (diff.mean(), diff.max())
+    # The frame is let go with its JPEG: a second look at it reads the JPEG.
+    again = src.bundle(latest)
+    assert decoded == [1] and np.abs(seen[1].astype(int) - seen[0]).max() <= 8
+    assert first.arrays["rgb_jpeg"].tobytes() == again.arrays["rgb_jpeg"].tobytes()
+    # A frame that came as a JPEG is decoded, as before.
+    src.on_jpeg(_frame(_jpeg(rgb)))
+    src.bundle(src.frames.get())
+    assert decoded == [1, 1] and np.array_equal(seen[2], want)
+
+
 def test_a_direct_frame_before_a_camera_model_or_of_another_size_is_dropped():
     pytest.importorskip("cv2")
     src = ConduitOverhead(POSE)
