@@ -177,6 +177,22 @@ All but the last right-box count are too close to tell apart. The training with 
 (`--policy.rtc_training_max_delay` of LeRobot 0.7.1) was to allow a shorter delay with no guidance in the
 forward. At 5 rows it reads clearly worse, so the rig keeps the policy of run 9.
 
+A later read shows that the training is not the cause. The clockwise policy itself, with the short
+forward, at other delays:
+
+| Rows of delay | right box | turns in the carry, per try | steps per part | tries that ended with a part in the jaws |
+| --- | --- | --- | --- | --- |
+| 7 | 184 | 0.10 | 232 | 1 |
+| 6 | 182 | 0.05 | 235 | 1 |
+| 5 | 160 | 0.18 | 355 | 14 |
+| 4, and 7 rows played from each chunk | 181 | 0.14 | 244 | 0 |
+| 4, and 6 rows played from each chunk | 181 | 0.15 | 271 | 3 |
+
+Without a number of its own a chunk plays as many rows as the delay has. The last two lines play more at a
+shorter delay and lose no parts, so the 160 comes from the 5 played rows and not from the delay. The
+rig serves a delay of 6 since run 10: the longest forward there took 356 ms, and 6 rows are 400 ms at half
+pace.
+
 ## 8. Open items
 
 - The rows are still played from pictures over 0.7 s old. The camera path and the pauses between the

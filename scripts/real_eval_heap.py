@@ -153,14 +153,14 @@ guided forward has to fit in them (``pi05_server.py``). With 25 the guidance end
 actions begin, and in run 8 of the first arm (2026-12-31) the hand went back and forth on its way."""
 SERVED_PI05_FAST = {
     **SERVED_PI05_MOVING,
-    "infer_delay": 7,
+    "infer_delay": 6,
     "num_inference_steps": 5,
     "vision_autocast": True,
 }
-"""The same with the forward made short: ``--vision_autocast --num_steps 5 --infer_delay 7``. On the
-Jetson Thor it takes 0.21 s instead of 0.41, so the picture behind a played row is 0.33 s younger. In
-the simulator the policy of ``pi05_flow`` put 184 of 200 parts into the right box so, and 177 with the
-long forward at a delay of 12."""
+"""The same with the forward made short: ``--vision_autocast --num_steps 5 --infer_delay 6``. On the
+Jetson Thor it took 0.27 s in the loop, and 0.356 s at most in the 103 forwards of run 10. Six steps are
+0.4 s at half pace. In the simulator the policy of ``pi05_flow`` put 182 of 200 parts into the right box
+so, 184 at a delay of 7, 160 at 5, and 177 with the long forward at a delay of 12."""
 SERVED_PI05_SWITCHES = {
     **SERVED_SWITCHES,
     "retry_noise_at": 20,
