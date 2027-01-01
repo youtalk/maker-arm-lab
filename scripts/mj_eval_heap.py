@@ -425,6 +425,13 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         "0 off",
     )
     parser.add_argument(
+        "--lift_limit",
+        type=int,
+        default=0,
+        help="with --carry_guard: a part held for N steps in a row with no rise begun goes to the "
+        "rig, which lifts and carries it; 0 off",
+    )
+    parser.add_argument(
         "--late_look",
         type=int,
         default=0,
@@ -527,8 +534,9 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         parser.error("--retry_noise_at needs --carry_guard and --replan_on_switch")
     if not 0.0 <= args.guard_margin < math.inf:
         parser.error("--guard_margin must be a finite margin of 0 m or more")
-    if args.carry_limit < 0 or (args.carry_limit and not args.carry_guard):
-        parser.error("--carry_limit is 0 steps or more and needs --carry_guard")
+    for name in ("carry_limit", "lift_limit"):
+        if getattr(args, name) < 0 or (getattr(args, name) and not args.carry_guard):
+            parser.error(f"--{name} is 0 steps or more and needs --carry_guard")
     if args.guard_margin != GUARD_BOX_MARGIN_M and not args.carry_guard:
         parser.error("--guard_margin needs --carry_guard")
     if not 0.0 < args.square_above < math.inf or (
@@ -824,6 +832,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             arm_error=args.arm_error,
             clear_enough=args.clear_enough,
             carry_limit=args.carry_limit,
+            lift_limit=args.lift_limit,
             late_look=args.late_look,
             obs_delay=stress.obs_delay,
         )

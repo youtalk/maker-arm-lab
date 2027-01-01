@@ -166,15 +166,20 @@ SERVED_PI05_SWITCHES = {
     "retry_noise_at": 20,
     "guard_margin": 0.020,
     "lift_budget": 300,
+    "lift_limit": 45,
     "square_above": 0.080,
     "scripted_rake": False,
 }
-"""S's switches, the two that the pi0.5 reads add (MS7h), and three of the rig's first runs. A try with
+"""S's switches, the two that the pi0.5 reads add (MS7h), and four of the rig's first runs. A try with
 no lift ends after ``lift_budget`` steps, 26 s at half pace and not 70: on the simulator 99 % of the
 first grips come by step 525 and 95 % by 291. The wrist turns to the part from ``square_above`` m
 over it on and not from 0.040, so it touches fewer parts more than 20 degrees askew: 52 of 608
-against 100 of 605. With both, 544 of 600 parts were stowed, and 542 without them. No rake: with no
-grip possible the loop would sweep the closed jaws along the desk, which no real arm has done yet."""
+against 100 of 605. With both, 544 of 600 parts were stowed, and 542 without them. A part held for
+``lift_limit`` steps with no rise begun, 3 s at half pace, goes to the rig. On the simulator the
+policy of ``pi05_flow`` began to rise after 17 steps at the median and 22 at p90. It stood 45 steps
+in 30 of 1,052 tries, each with the target in the jaws, and 16 of them ended with no stow. No rake:
+with no grip possible the loop would sweep the closed jaws along the desk, which no real arm has
+done yet."""
 PI05_FORWARD_S = 0.9
 """What a refill of the pi0.5 queue may add to a tick. It runs up to two forwards, because a still
 chunk is drawn again. One took at most 166 ms on an idle RTX 5090
