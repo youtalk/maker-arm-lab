@@ -133,8 +133,9 @@ TAG_STILL_M = 0.002
 TOOL_TRACK_S = 1.0
 """How long the tool's poses are kept for ``wrist_camera_header``: a frame may be as old as the age
 cap and its way from the camera, and the last step may be older than its period."""
-LOOK_AGAIN_EVERY = 10
-"""Control steps between two looks at an area that the arm hides (``core.loop``'s look again)."""
+LOOK_AGAIN_EVERY = 5
+"""Control steps between two looks at an area that the arm hides (``core.loop``'s look again). The
+perceiver puts a look off while the arm hides too much (``perceive.FEW_HIDDEN``)."""
 LOOK_AGAIN_STEPS = 60
 """How long the loop looks again before the run ends. The policy has no target then and hovers over
 the area. In a rehearsal the simulator's 300 steps held the arm up for a minute after the last brick.

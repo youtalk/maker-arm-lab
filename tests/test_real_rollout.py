@@ -14,7 +14,7 @@ from maker_arm_lab.core.global_ik import GlobalIK
 from maker_arm_lab.core.parts import BASE_CLASSES, make_part
 from maker_arm_lab.real import tags
 from maker_arm_lab.real.env import LOOK_AGAIN_EVERY, LOOK_AGAIN_STEPS
-from maker_arm_lab.real.perceive import RealPerception, WorkerClient
+from maker_arm_lab.real.perceive import SKIPS_MAX, RealPerception, WorkerClient
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
 from maker_arm_lab.tasks.manager_based.lego_sort.oracle_runtime import OracleRig
 from real_fakes import FakeWorker, make_env, tag_corners
@@ -77,11 +77,12 @@ def _real_rollout(
     phone_moved=(0.0, 0.0),
     arm_in_view=False,
     tray_walls=True,
+    picture_s=0.0,
     **worker_kwargs,
 ):
     torch.manual_seed(0)
     monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 60)
-    env, arm, _ = make_env(
+    env, arm, clock = make_env(
         class_to_box=SHEET["class_to_box"],
         episode_length_s=loop.episode_length_s(BUDGET),
         rig=RigConfig(desk_z=desk_z, tag_id=7, tag_offset=(0.0, 0.05, 0.03), tray_walls=tray_walls),
@@ -89,6 +90,13 @@ def _real_rollout(
 
     if not arm_in_view:  # the nominal camera stands over the tray, and the start pose hides it
         env.overhead_arm = list
+    read = env.overhead_frame
+
+    def overhead_frame(*args, **kwargs):
+        clock.sleep(picture_s)  # the camera's place is found in each picture that is read
+        return read(*args, **kwargs)
+
+    env.overhead_frame = overhead_frame
 
     def show_tag(camera, data):
         """The gripper tag, seen ``phone_moved`` from where the arm holds it."""
@@ -297,10 +305,23 @@ def test_an_empty_scene_ends_the_episode_no_candidate(monkeypatch, workers):
 
 def test_with_the_arm_over_every_part_the_loop_looks_again_now_and_then(monkeypatch, workers):
     """No detection on the arm is a target. The loop asks again every ``LOOK_AGAIN_EVERY`` steps
-    for ``LOOK_AGAIN_STEPS``, and not at each step: a look holds the rig for a second."""
-    payload, _, env, _, worker = _real_rollout(monkeypatch, workers, arm_in_view=True)
+    for ``LOOK_AGAIN_STEPS``, and not at each step: a look holds the rig for a second. It puts the
+    first ones off, for the arm hides the area in them. A step that puts one off has the time of a
+    plain step, and a picture takes 0.16 s on the rig: in run 9 (2027-01-01) the loop stopped there.
+    The marker looks at the picture too and has the time of a look, so it is off here as on the rig."""
+    args = real_eval_heap.parse_args(
+        ["--sheet", "s", "--heap_k", "3", "--dilation", "1", "--without", "marker,wrist,lift"]
+    )
+    payload, _, env, _, worker = _real_rollout(
+        monkeypatch,
+        workers,
+        switches=real_eval_heap.loop_switches(args),
+        read_lift=False,
+        arm_in_view=True,
+        picture_s=0.16,
+    )
     assert payload["perception"]["selections"] == 0
     assert payload["episodes"][0]["done_reason"] == "no_candidate"
     assert env.perception_backend.last_perceiver.not_parts == 3 * worker.kinds().count("parts")
-    assert worker.kinds().count("parts") == LOOK_AGAIN_STEPS / LOOK_AGAIN_EVERY + 1
+    assert worker.kinds().count("parts") == LOOK_AGAIN_STEPS / LOOK_AGAIN_EVERY + 1 - SKIPS_MAX
     assert payload["steps_run"] == LOOK_AGAIN_STEPS + 1
