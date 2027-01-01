@@ -263,6 +263,12 @@ class SdkArm:
         self.arm.stop()
 
 
+STREAM_LEAD_S = 0.04
+"""The SDK's client reads the plan 20 ms ahead, every 10 ms. A caller that sends each row one period
+ahead lets that read run past the last row: the arm then stood still at every row and caught up, 15
+times a second (the rig's run of 2026-12-31). The other 10 ms are for a row that comes late."""
+
+
 class DaemonArm:
     """The arm behind a ``maker-arm-cli serve`` daemon (``maker_arm_rs.DaemonClient``), with
     ``SdkArm``'s surface. The daemon speaks URDF joint coordinates: its profile holds the arm's
@@ -333,9 +339,10 @@ class DaemonArm:
         self.push_rows(due, dt, [row])
 
     def push_rows(self, t0: float, dt: float, rows: Sequence[Sequence[float]]) -> None:
-        """Rows k of ``rows`` (six joints and one jaw in m) due at ``t0 + k dt``. RuntimeError
-        with the reason once the daemon stopped following."""
-        self.client.push(float(t0), float(dt), [[float(v) for v in row] for row in rows])
+        """Rows k of ``rows`` (six joints and one jaw in m) due at ``t0 + k dt``, all of them
+        ``STREAM_LEAD_S`` later. RuntimeError with the reason once the daemon stopped following."""
+        t0 = float(t0) + STREAM_LEAD_S
+        self.client.push(t0, float(dt), [[float(v) for v in row] for row in rows])
 
     def telemetry(self) -> dict:
         """The daemon's counters since its start and this client's: ``clamped`` (commands cut to

@@ -353,6 +353,7 @@ class RealEnv:
         self.pacer = None
         self.look_again_every, self.look_again_steps = LOOK_AGAIN_EVERY, LOOK_AGAIN_STEPS
         self._steps = 0
+        self._row = None  # the last row sent (true joints), its speed and when (``_eased``)
         self._targets: deque = deque(maxlen=3)
         self._gc_in_wrist = _grasp_center_in_wrist()
         self._tag_track: deque = deque()  # (s, the FK tag centre) over the last ``TAG_STILL_S``
@@ -396,13 +397,13 @@ class RealEnv:
         arm = _profile.clamp_targets_tensor(
             raw[:, :6].double(), fraction, self.profile, self._arm_term.clamped
         )
-        target = [float(v) for v in arm[0]]
-        self._check_reach(target)
-        grip = self._jaw_command(float(fraction[0]))
         self._check_arm(self.arm.read())
         now = self.arm.now()
         if now is None:
             self.trip("arm", "the arm's loop stopped ticking")
+        target = self._eased(arm[0].numpy(), now)
+        self._check_reach(target)
+        grip = self._jaw_command(float(fraction[0]))
         try:
             row = [float(v) for v in np.asarray(target) - self._zeros]
             self.arm.push(now + self.period, self.period, [*row, grip])
@@ -417,6 +418,18 @@ class RealEnv:
         self._refresh(self.arm.read())
         truncated = torch.tensor([self._steps >= self.max_episode_length])
         return None, None, torch.zeros(1, dtype=torch.bool), truncated, {}
+
+    def _eased(self, target, now: float) -> list[float]:
+        """The arm's part of the row to send (``pacing.eased``). A forward or a look outlasts the last
+        row, and the arm stands on it: the next move starts from rest."""
+        if self._row is None:
+            self._row = self.scene["robot"].data.joint_pos[0, :6].double().numpy(), np.zeros(6), now
+        x, v, sent = self._row
+        x, v = pacing.eased(
+            x, v if now - sent < 1.5 * self.period else 0.0 * v, target, self.period
+        )
+        self._row = x, v, now
+        return x.tolist()
 
     def _jaw_command(self, fraction: float) -> float:
         """The jaw entry of the arm's row for opening ``fraction``, in the arm's own unit."""
