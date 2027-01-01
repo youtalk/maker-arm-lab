@@ -11,7 +11,10 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
+import time
 import types
+from types import SimpleNamespace
 
 import pytest
 
@@ -389,13 +392,84 @@ def test_build_world_checks_and_warms_the_server_before_it_connects_the_arm():
     connect = next(i for i, text in enumerate(body) if "connect_arm(" in text)
     assert check < body.index("server.warm_up()") < connect
     assert body.index("check_worker_calls(client.serves, args.without)") < connect
-    assert "env.perception_backend.warm_up()" in body
+    assert any("env.perception_backend.warm_up()" in text for text in body)
     assert body[-4:] == [
         "world['policy'] = TimedPolicy(server, env.ticks, env.trip, env.record)",
         "gc.collect()",
         "gc.freeze()",
         "env.pacer.restart()",
     ]
+
+
+def test_the_client_takes_its_cameras_at_the_call_and_the_arm_after_it(
+    tmp_path, capsys, monkeypatch
+):
+    tree = ast.parse(SCRIPT.read_text())
+    build = next(n for n in tree.body if getattr(n, "name", None) == "build_world")
+    body = [ast.unparse(statement) for statement in build.body]
+    words = ("server.warm_up()", "stand_by(", "open_sources(", "first_pictures(", ".arm')")
+    order = [next(i for i, text in enumerate(body) if word in text) for word in words]
+    assert order == sorted(order)
+    assert order[-1] < next(i for i, text in enumerate(body) if "connect_arm(" in text)
+    assert real_eval_heap.parse_args(ARGS).wait_for == ""  # as every run so far
+
+    watched, told = [], []
+    monkeypatch.setattr(real_eval_heap, "end_with", watched.append)
+    call = tmp_path / "call"
+    thread = threading.Thread(target=lambda: told.append(real_eval_heap.stand_by(call)))
+    thread.start()
+    thread.join(0.3)
+    assert thread.is_alive()
+    (tmp_path / "new").write_text("4321 2\n")
+    (tmp_path / "new").replace(call)
+    thread.join(30)
+    assert told == [2] and watched == [4321]
+    assert capsys.readouterr().out == f"CLIENT_WAITS {call}\n"
+
+
+def test_the_episode_ends_when_its_caller_is_gone():
+    caller = subprocess.Popen(["sleep", "0.3"])
+    threading.Thread(target=caller.wait, daemon=True).start()
+    start = time.monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        real_eval_heap.end_with(caller.pid)
+        time.sleep(1)
+    assert time.monotonic() - start >= 0.3
+
+
+def test_a_camera_without_a_picture_is_refused_before_the_arm_is_taken():
+    def camera(frame):
+        return SimpleNamespace(frames=SimpleNamespace(get=lambda: frame), error="no frame")
+
+    real_eval_heap.first_pictures(0.0, overhead=camera(1), wrist=camera(1))
+    with pytest.raises(EvalFailure) as err:
+        real_eval_heap.first_pictures(0.0, overhead=camera(1), wrist=camera(None))
+    assert err.value.reason == "camera" and "THE WRIST CAMERA" in err.value.detail
+
+
+def test_the_client_looks_at_the_shelf_before_it_moves(capsys):
+    boxes = [(0.1, 0.2, 0.0), (0.2, 0.2, 0.0), (0.1, -0.2, 0.0), (0.2, -0.2, 0.0)]
+    answers = iter([([(0.15, 0.0)], []), ([(0.15, 0.0), (0.2, 0.05)], [])])
+    moves = []
+
+    def warm_up():
+        moves.extend([3.0, None])
+        return next(answers)
+
+    backend = SimpleNamespace(boxes=boxes, warm_up=warm_up)
+    env = SimpleNamespace(
+        perception_backend=backend,
+        overhead_source=SimpleNamespace(stand_moves=moves),
+        rig=RigConfig(tray_centre=(0.195, 0.0), tray_interior=(0.14, 0.18)),
+    )
+    real_eval_heap.look(env, 2)  # the second picture shows both bricks
+    first, second = capsys.readouterr().out.splitlines()
+    assert first.startswith("NO look: 1 bricks, not 2") and second.startswith("GOOD look")
+    assert second.endswith("the camera moved by 3 px since its calibration, corrected")
+    backend.warm_up = lambda: ([], [])
+    with pytest.raises(EvalFailure) as err:
+        real_eval_heap.look(env, 0)
+    assert err.value.reason == "look" and "no brick" in err.value.detail
 
 
 @pytest.mark.parametrize("desk_z", [0.03, -44.0, math.nan])

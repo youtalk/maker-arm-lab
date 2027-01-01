@@ -52,6 +52,7 @@ from maker_arm_lab.real import tags, view
 from maker_arm_lab.real.arm_shape import ArmShape
 from maker_arm_lab.real.camera_model import Pinhole, Pose, quat_matrix
 from maker_arm_lab.real.rig import NUM_BOXES, fold_box_yaw, label_boxes
+from maker_arm_lab.real.shelf import BESIDE_M
 
 PERCEPTION_STACK = Path(__file__).resolve().parents[3] / "perception_stack"
 WARM_UP_TIMEOUT_MS = 10_000
@@ -588,13 +589,15 @@ class RealPerception:
             self.env.trip("perception", f"lift class {cls!r}")
         return str(cls), 0
 
-    def warm_up(self) -> None:
-        """Before the first tick: one ``parts`` call, its answer not read, and the boxes, each kept
-        from the first picture that shows it. The first call of a freshly started worker took 1.3 s
-        (2026-12-30), over the cap of a perception tick."""
+    def warm_up(self) -> tuple[list, list]:
+        """Before the first tick: one ``parts`` call, and the boxes, each kept from the first picture
+        that shows it. The first call of a freshly started worker took 1.3 s (2026-12-30), over the
+        cap of a perception tick. Returns the places of the parts, and of those that lie up to
+        ``BESIDE_M`` beside the picking area: nothing but the check of the shelf reads them."""
         frame = self.env.overhead_frame()
         try:
-            self.client.call("parts", frame.header, frame.arrays, WARM_UP_TIMEOUT_MS)
+            header = {**frame.header, "margin": BESIDE_M}
+            seen, _ = self.client.call("parts", header, frame.arrays, WARM_UP_TIMEOUT_MS)
             for _ in range(BOX_LOOKS):
                 frame = self.env.overhead_frame(latest=True)
                 reply, _ = self.client.call("boxes", frame.header, frame.arrays, WARM_UP_TIMEOUT_MS)
@@ -603,6 +606,8 @@ class RealPerception:
                     break
         except WorkerError as err:
             self.env.trip("perception", f"the warm-up: {err}")
+        parts = [d["centre"] for d in seen["detections"] if self.env.rig.may_lie(d["size"])]
+        return parts, seen.get("outside", [])
 
     def answer(self, reply: Future):
         """The worker's answer to a look taken ahead. The arm holds while it is on its way."""
