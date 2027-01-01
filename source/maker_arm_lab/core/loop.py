@@ -1643,16 +1643,19 @@ def look_again(
     lean_deg: float,
     streak: int,
     height: float = layout.TRAY_WALL_HEIGHT,
-    covered: bool = False,
+    covered: bool | None = None,
     cap: int | None = None,
 ) -> bool:
     """``perceived``: after a selection with neither a target nor a rake, wait and perceive
-    again instead of ending the episode ``no_candidate``? Yes while the tool may hide a part
-    in the tray (``tool_clear_of_tray``, walls ``height`` high), or the picture showed the arm over
-    it (``covered``), and the streak of empty selections, ``streak`` steps old (0 at its first), is
-    under ``cap``, the retreat wait's unless the env has its own (``look_again_steps``). Pure."""
+    again instead of ending the episode ``no_candidate``? Yes while the arm may hide a part in the
+    tray and the streak of empty selections, ``streak`` steps old (0 at its first), is under ``cap``,
+    the retreat wait's unless the env has its own (``look_again_steps``). A rig's picture says
+    whether the arm hides one (``covered``). Without that answer (None) the tool's place decides
+    (``tool_clear_of_tray``, walls ``height`` high). Pure."""
     cap = int(SELECT_WAIT_FRACTION * CYCLE_STEP_BUDGET) if cap is None else cap
-    return (covered or not tool_clear_of_tray(tool_xy, lean_deg, height)) and streak < cap
+    if covered is None:
+        covered = not tool_clear_of_tray(tool_xy, lean_deg, height)
+    return covered and streak < cap
 
 
 def over_box(xy, boxes, sizes) -> bool:

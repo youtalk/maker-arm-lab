@@ -160,9 +160,9 @@ class Detection:
 class PerceivedState:
     detections: list[Detection]
     box_poses: tuple[tuple[float, float, float], ...]  # (x, y, yaw) per desk box, per episode
-    covered: bool = False
-    """The arm hid a part of the picking area in the picture, so a part may lie there unseen. The
-    simulator's perceived state never says so."""
+    covered: bool | None = None
+    """Whether the arm hides a place of the picking area where a part may lie unseen. None: the
+    picture was not asked, as in the simulator's perceived state."""
 
     def scene(self, num_parts: int, pick_point) -> oracle.SceneSnapshot:
         """The detections as the selector's snapshot (``heap_oracle.HeapOracle``): slot

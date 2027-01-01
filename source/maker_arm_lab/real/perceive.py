@@ -227,8 +227,10 @@ class RealPerceiver:
         self._seen: list[Detection] = []
         self._unseen = np.True_
         """The points of the area (``Hidden.area``) that no look has seen since something may have come
-        to lie there (``_remembers``). In run 8 of the first arm (2026-12-31) the hand hovered over the
-        empty shelf, hid another piece of it each time, and the loop looked six times more, for 12 s."""
+        to lie there. A place that a look saw empty stays empty while the last cycle let go of its part
+        over a box (``put``) and no other part went out of plain view. In run 8 of the first arm
+        (2026-12-31) the hand hovered over the empty shelf, hid another piece of it each time, and the
+        loop looked six times more, for 12 s."""
         self._skips = 0
         self.took = self.put = False
         """Whether the last cycle lifted its target, and whether it let go of it over a box. The loop
@@ -311,20 +313,19 @@ class RealPerceiver:
         self.not_parts += sum(hidden(d) for d in found)
         detections = [replace(d, sim_index=j) for j, d in enumerate(seen[: self.backend.num_slots])]
         empty = not detections and not self._seen
-        known = empty or self._remembers(hidden, [*gone, *(d.centre for d in detections)])
-        self._unseen = self._unseen & hidden.area if known else hidden.area
+        places = [*gone, *(d.centre for d in detections)]
+        if any(not hidden(d) and not _near(d, places) for d in self._seen):
+            # A part went out of plain view. The hand pushed it, or the segmenter missed it: one more
+            # look at every place.
+            self._unseen = np.ones_like(hidden.area)
+        else:
+            self._unseen = self._unseen & hidden.area if empty or self.put else hidden.area
         self._skips = self._skips if empty else 0
         self._seen = detections
         self.sizes = [d.size for d in detections]
         view.put_scene(detections, self._box_poses)
         unseen = hidden.area if detections else self._unseen
         return PerceivedState(detections, self._box_poses, covered=bool(unseen.sum() > ONE_PLACE))
-
-    def _remembers(self, hidden: Hidden, places) -> bool:
-        """Whether a place that an earlier look saw empty is still empty: only if the last cycle let go
-        of its part over a box, and every other part lies where it lay or is hidden. A part that fell
-        on the way, or one that the hand pushed, may lie anywhere."""
-        return self.put and all(hidden(d) or _near(d, places) for d in self._seen)
 
     def classify(self, true_cls: str, part: int | None = None) -> str:
         """The wrist class ``lift_class`` measured, as it is."""

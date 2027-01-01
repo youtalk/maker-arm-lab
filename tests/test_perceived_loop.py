@@ -352,6 +352,7 @@ def test_the_tool_is_clear_of_the_tray_40_mm_off_its_footprint_at_the_rim():
     clear = ((x1 + radius + 0.01, 0.0), 0.0)
     assert loop.look_again(*clear, 0, covered=True)  # but the arm hides the area in the picture
     assert not loop.look_again(*clear, cap, covered=True)
+    assert not loop.look_again(over, 0.0, 0, covered=False)  # a picture that shows the area decides
 
 
 def test_the_selector_skips_the_destination_grade_when_it_knows_no_destination():
