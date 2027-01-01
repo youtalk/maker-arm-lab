@@ -19,9 +19,10 @@ PERIOD = 0.0056  # the real loop's mean tick, not the nominal 5 ms
 UNIX0 = 1_800_000_000.0  # unix seconds at the daemon's t = 0
 
 
-def _write(tmp_path, ticks=600, cut_tail=False, dropped=0, name="run", gap_at=None):
+def _write(tmp_path, ticks=600, cut_tail=False, dropped=0, name="run", gap_at=None, loop=None):
     """A telemetry file of ``ticks`` loop ticks (two per drain) and its marks: a traj over
-    1.0 to 2.0 s named ``exc_00`` and a hold over 2.0 to 3.0 s."""
+    1.0 to 2.0 s named ``exc_00`` and a hold over 2.0 to 3.0 s. ``loop(k, t)`` gives more keys
+    for the end of loop row ``k``."""
     lines = [
         json.dumps(
             {
@@ -62,6 +63,7 @@ def _write(tmp_path, ticks=600, cut_tail=False, dropped=0, name="run", gap_at=No
                     "cmd_kp": [30.0] * 7,
                     "cmd_kd": [2.0] * 7,
                     "cmd_tau": seven,
+                    **(loop(k, t) if loop else {}),
                 }
             )
         )
@@ -151,6 +153,27 @@ def test_the_log_holds_every_tick_and_the_segments_on_the_daemon_clock(tmp_path)
         assert json.loads(f.attrs["tracking_params"]) == {"k_o": 10.0}
         assert json.loads(f.attrs["records"]) == {"push": "5 N"}
         assert f["clock_pairs"].shape[0] == 3  # one pair per 200 ticks
+
+
+def test_the_times_of_a_tick_and_of_each_reply_are_logged(tmp_path):
+    def times(k, t):
+        return {
+            "late": None if k == 0 else 1e-6 * k,
+            "work": 0.0031,
+            "reply": [0.0004] * 6 + [None],
+            # Seconds since the first reply, to the microsecond (``serve --stamps``).
+            "reply_hw": [None] + [1000.0 + t] * 6,
+        }
+
+    telemetry, marks = _write(tmp_path, loop=times)
+    daemon_log.convert(telemetry, marks, tmp_path / "s.h5")
+    with h5py.File(tmp_path / "s.h5") as f:
+        assert f["late"].shape == f["work"].shape == (600,)
+        assert np.isnan(f["late"][0]) and f["late"][599] == pytest.approx(599e-6)
+        assert f["work"][7] == 0.0031
+        assert f["reply"].shape == (600, 7)
+        assert f["reply"][3, 5] == 0.0004 and np.isnan(f["reply"][3, 6])
+        assert np.isnan(f["reply_hw"][9, 0]) and f["reply_hw"][9, 1] == 1000.0 + f["t"][9]
 
 
 def test_the_motion_read_loads_a_converted_log(tmp_path):

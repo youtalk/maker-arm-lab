@@ -36,7 +36,10 @@ ROW = 7
 """Motors in a loop row: six arm joints and the gripper."""
 CHUNK_TICKS = 200
 """Loop ticks per ``TelemetryLog.append``: one clock pair a second, as the session runner."""
-SCALAR_LOOP = ("t", "tick", "clamped")
+SCALAR_LOOP = ("t", "tick", "clamped", "late", "work")
+"""What a loop row holds once. ``late`` and ``work`` (how long after its deadline the tick
+started, and how long it took, in seconds) came with maker-arm-rs 66, so an older file has
+neither. Every other key holds one value per motor."""
 SCALAR_TRK = ("tick_t", "gate", "residual_skips")
 FAULT_MASK = 0xFFFF
 """The session log keeps ``fault_bits`` as uint16."""
@@ -109,6 +112,9 @@ def _loop_columns(rows: list[dict]) -> dict:
         "tick": np.array([r["tick"] for r in rows], dtype=np.int64),
         "clamped": np.array([bool(r["clamped"]) for r in rows]),
     }
+    for key in ("late", "work"):
+        if key in rows[0]:
+            cols[key] = np.array([r[key] for r in rows], dtype=np.float64)
     for key in rows[0]:
         if key in ("k", *SCALAR_LOOP):
             continue
