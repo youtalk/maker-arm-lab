@@ -1,7 +1,10 @@
 """MS5 design section 4.3 and P2: the real perception backend on a fake worker."""
 
+import dataclasses
 import io
 import math
+import time
+import types
 
 import numpy as np
 import pytest
@@ -462,3 +465,75 @@ def test_the_target_under_the_arm_stays_unless_the_arm_lifted_it(run4, took):
     env.marker_points, perceiver.took = torch.tensor([[*BLUE, 0.005]]), took
     state = look(RELEASE, [])
     assert (BLUE in _places(state)) == (not took) and state.covered
+
+
+def _ahead(rig_parts, **worker):
+    """The backend with the background look on, its rig's pick point and the worker."""
+    worker, env, backend = rig_parts(detections=[det(0.2, 0.0)], **worker)
+    backend.ahead = True
+    cx, cy = env.rig.tray_centre
+    places = {"tray": (cx, cy, 0.1), "box": (cx, cy - env.rig.tray_interior[1], 0.1)}
+    rig = types.SimpleNamespace(pick_point=lambda i: torch.tensor(places[rig.at]), at="tray")
+    return worker, env, backend, rig
+
+
+def _looks(worker):
+    return [kind for kind, *_ in worker.requests].count("parts")
+
+
+def test_the_look_taken_during_the_carry_is_the_selections(rig_parts):
+    worker, env, backend, rig = _ahead(rig_parts, delay_s=0.2)
+    perceiver = backend.perceiver(1, 0, {})
+    backend.look_ahead(env, rig, 0)  # the arm still hides the parts
+    assert backend._ahead is None
+    rig.at, env.arm = "box", ["the arm over the box"]
+    started = time.monotonic()
+    backend.look_ahead(env, rig, 0)
+    assert time.monotonic() - started < 0.1  # the worker reads, the arm goes on
+    env.arm = ["the arm at the release"]
+    backend.look_ahead(env, rig, 0)
+    look = backend.overhead(env, rig, 0)
+    assert look.arm == ["the arm over the box"] and backend._ahead is None
+    env.arm = []
+    state = perceiver.perceive(dataclasses.replace(look, arm=[]))
+    assert _places(state) == [(0.2, 0.0)] and _looks(worker) == 1
+    # Without a new carry the next selection takes its own picture.
+    worker.delay_s = 0.0
+    assert perceiver.perceive(backend.overhead(env, rig, 0)).detections and _looks(worker) == 2
+
+
+def test_a_look_of_a_moving_arm_leaves_the_marker_alone(rig_parts):
+    _worker, env, backend, rig = _ahead(rig_parts)
+    perceiver = backend.perceiver(1, 0, {})
+    marker, rig.at = backend.marker(perceiver, 1, 0), "box"
+    backend.look_ahead(env, rig, 0)
+    perceiver.perceive(backend.overhead(env, rig, 0))
+    marker.look((0.0, 0.0, 0.0))
+    assert (marker.looks, marker.misses) == (0, 1)
+
+
+def test_a_lost_part_takes_a_new_look_after_the_one_on_its_way(rig_parts):
+    worker, env, backend, rig = _ahead(rig_parts, delay_s=0.1)
+    perceiver, rig.at = backend.perceiver(1, 0, {}), "box"
+    backend.look_ahead(env, rig, 0)
+    backend.drop_look()
+    worker.detections = [det(0.25, 0.05)]
+    assert _places(perceiver.perceive(backend.overhead(env, rig, 0))) == [(0.25, 0.05)]
+    assert _looks(worker) == 2
+
+
+def test_a_look_ahead_that_fails_holds_the_arm_at_the_selection(rig_parts):
+    _worker, env, backend, rig = _ahead(rig_parts, delay_s=0.5, timeout_ms=100)
+    perceiver, rig.at = backend.perceiver(1, 0, {}), "box"
+    backend.look_ahead(env, rig, 0)
+    assert env.holds == 0
+    with pytest.raises(EvalFailure):
+        perceiver.perceive(backend.overhead(env, rig, 0))
+    assert env.holds == 1
+
+
+def test_without_the_switch_no_look_is_taken_ahead(rig_parts):
+    worker, env, backend, rig = _ahead(rig_parts)
+    backend.ahead, rig.at = False, "box"
+    backend.look_ahead(env, rig, 0)
+    assert backend._ahead is None and _looks(worker) == 0

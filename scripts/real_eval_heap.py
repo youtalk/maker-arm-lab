@@ -238,6 +238,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help=f"the looks to run without, comma separated: {', '.join(CALL_SWITCHES)}",
     )
+    parser.add_argument(
+        "--look_ahead",
+        action="store_true",
+        help="take the next selection's overhead picture while the arm carries, and not at the "
+        "release, where the arm waits for it",
+    )
     parser.add_argument("--namespace", default="/conduit")
     parser.add_argument("--max_wall_minutes", type=float, default=None)
     parser.add_argument(
@@ -531,7 +537,11 @@ def build_world(args, world: dict) -> None:
     if served.view:
         check_overhead_coverage(env.overhead_coverage)
     env.perception_backend = RealPerception(
-        env, client, env.cfg.num_bricks, read_lift="lift" not in args.without
+        env,
+        client,
+        env.cfg.num_bricks,
+        read_lift="lift" not in args.without,
+        ahead=args.look_ahead,
     )
     env.perception_backend.warm_up()
     rng = random.Random(args.run_seed)
@@ -574,6 +584,7 @@ def real_block(args, world: dict) -> dict:
         "rig": asdict(world["config"]),
         "worker_id": world.get("worker_id"),
         "without": args.without,
+        "look_ahead": args.look_ahead,
         "marker": marker_block(env),
         "ticks": tick_summary(env.ticks.ticks),
         "stale_pauses": {

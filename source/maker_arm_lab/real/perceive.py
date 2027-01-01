@@ -6,8 +6,9 @@ from it per env and hands them what ``overhead``, ``wrist_look`` and ``lift_clas
 here those reads take the rig's frames, not the simulator's truth:
 
 - ``overhead`` takes the frame the policy last saw (JPEG, depth, both cameras) and the FK pick
-  point. ``RealPerceiver.perceive`` sends it to the worker and puts the detections in the
-  loop's slots, the first ``num_slots`` in the worker's order.
+  point, or under ``ahead`` the look that ``look_ahead`` took while the arm carried.
+  ``RealPerceiver.perceive`` sends it to the worker and puts the detections in the loop's slots, the
+  first ``num_slots`` in the worker's order.
 - ``RealPerceiver.reset_episode`` perceives the boxes and labels them
   (``real.rig.label_boxes``); anything but two boxes a side holds the arm.
 - ``RealMarker`` finds the gripper tag in the frame the last perceive call sent, in this
@@ -37,6 +38,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import sys
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -154,6 +156,11 @@ class OverheadLook:
     header: dict
     arrays: dict
     pick: tuple[float, float, float]
+    arm: list[np.ndarray] | None = None
+    """The arm in the frame (``RealEnv.overhead_arm``) of a look taken ahead, None for the last
+    step's."""
+    reply: Future | None = None
+    """The worker's answer to a look taken ahead, which may still be on its way."""
 
 
 def add_boxes(known, seen) -> list:
@@ -175,7 +182,7 @@ class Hidden:
         camera = Pinhole(width, height, k[0], k[4], k[2], k[5])
         pose = Pose.from_pos_quat(cam["pose"]["pos"], cam["pose"]["quat"])
         self._down = np.array([0.0, 0.0, env.base_z])
-        poses = env.overhead_arm()
+        poses = env.overhead_arm() if look.arm is None else look.arm
         self._covers = lambda p: backend.arm_shape.covers(p - self._down, camera, pose, poses)
         (cx, cy), (lx, ly) = env.rig.tray_centre, env.rig.tray_interior
         area = Detection((cx, cy, 0.0), (1.0, 0.0, 0.0, 0.0), (lx, ly, 0.0), "", -1)
@@ -243,7 +250,10 @@ class RealPerceiver:
 
     def perceive(self, look: OverheadLook) -> PerceivedState:
         self.last_look = look
-        reply, _ = self.backend.request("parts", look.header, look.arrays)
+        if look.reply is None:
+            reply, _ = self.backend.request("parts", look.header, look.arrays)
+        else:
+            reply, _ = self.backend.answer(look.reply)
         found = []
         for d in reply.get("detections", []):
             try:
@@ -310,7 +320,8 @@ class RealMarker:
         """``fk_point``, the pick point, is ``MarkerBias``'s and is not read: the tag has its own."""
         env, last = self.backend.env, self.perceiver.last_look
         env.ticks.note_perception()
-        fk = env.gripper_tag()
+        # The arm was on its way in a look taken ahead, and the FK below is the last step's.
+        fk = env.gripper_tag() if last.reply is None else None
         seen = None if fk is None else self._find(last, float(fk[2]))
         if seen is None:
             self.misses += 1
@@ -395,9 +406,21 @@ class RealClassViews:
 class RealPerception:
     """The loop's perception backend on a rig (``core.loop.backend_of``)."""
 
-    def __init__(self, env, client: WorkerClient, num_slots: int, read_lift: bool = True):
+    def __init__(
+        self,
+        env,
+        client: WorkerClient,
+        num_slots: int,
+        read_lift: bool = True,
+        ahead: bool = False,
+    ):
         self.env, self.client, self.num_slots = env, client, int(num_slots)
         self.read_lift = read_lift
+        self.ahead = ahead
+        """Whether the next selection's picture is taken while the arm carries (``look_ahead``)."""
+        self._pool = ThreadPoolExecutor(1)
+        self._ahead: OverheadLook | None = None
+        self._call: Future | None = None
         self.arm_shape = ArmShape()
         self.boxes: list[list[float]] = []
         """The poses that ``warm_up`` found, for the first episode."""
@@ -432,8 +455,35 @@ class RealPerception:
         return RealWrist(self)
 
     def overhead(self, env, rig, i: int) -> OverheadLook:
+        """The look taken ahead if there is one, else the last step's frame."""
+        if self._ahead is not None:
+            look, self._ahead = self._ahead, None
+            return look
         frame = env.overhead_frame()
         return OverheadLook(frame.header, frame.arrays, tuple(rig.pick_point(i).tolist()))
+
+    def look_ahead(self, env, rig, i: int) -> None:
+        """Take the next selection's picture now and let the worker read it while the arm goes on.
+        The loop calls this at every step of a carry. A look at the release holds the arm for
+        1.2 s and more. The first step with the tool outside the picking area takes the picture:
+        nothing moves on the desk from there to the release, and a part that the arm still hides
+        stays where the last look saw it."""
+        if not self.ahead or self._ahead is not None:
+            return
+        pick = rig.pick_point(i).tolist()
+        if all(
+            abs(p - c) <= side / 2
+            for p, c, side in zip(pick, env.rig.tray_centre, env.rig.tray_interior)
+        ):
+            return
+        self._settle()
+        look = self.overhead(env, rig, i)
+        self._call = self._pool.submit(self.client.call, "parts", look.header, look.arrays)
+        self._ahead = replace(look, arm=env.overhead_arm(), reply=self._call)
+
+    def drop_look(self) -> None:
+        """Forget the look taken ahead: the carry lost its part, which now lies somewhere else."""
+        self._ahead = None
 
     def wrist_look(self, env, rig, i: int, b: int):
         """The prior of the look: the frozen marker point, not a truth read. ``b`` is the target's
@@ -477,7 +527,22 @@ class RealPerception:
         except WorkerError as err:
             self.env.trip("perception", f"the warm-up: {err}")
 
+    def answer(self, reply: Future):
+        """The worker's answer to a look taken ahead. The arm holds while it is on its way."""
+        self.env.ticks.note_perception()
+        try:
+            return reply.result()
+        except WorkerError as err:
+            self.env.trip("perception", str(err))
+
+    def _settle(self) -> None:
+        """Wait for a call that is still out: the worker answers one at a time."""
+        if self._call is not None:
+            call, self._call = self._call, None
+            self.answer(call)
+
     def request(self, kind: str, header: dict, arrays: dict):
+        self._settle()
         self.env.ticks.note_perception()
         try:
             return self.client.call(kind, header, arrays)
