@@ -306,6 +306,17 @@ def test_a_late_wrist_look_answers_while_the_arm_goes_on(rig_parts):
         late.result()
 
 
+def test_a_close_waits_for_a_look_that_is_still_out(rig_parts):
+    """zmq aborts the process else (run 15's rehearsal: a Ctrl-C while the hand played on)."""
+    _, _, backend = rig_parts(wrist=[0.203, 0.031, 0.4], delay_s=0.15)
+    late = backend.wrist(1, 0, {}).ask((0.2, 0.03), math.nan, False)
+    time.sleep(0.05)
+    began = time.monotonic()
+    backend.client.close()
+    assert time.monotonic() - began > 0.05
+    assert late.result() == pytest.approx((0.203, 0.031, 0.4))
+
+
 class _LateWrist:
     """A wrist camera whose answer comes when the test says so."""
 

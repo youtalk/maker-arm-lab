@@ -38,6 +38,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import sys
+import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -120,6 +121,7 @@ class WorkerClient:
         self._socket = zmq.Context.instance().socket(zmq.REQ)
         self._socket.setsockopt(zmq.LINGER, 0)
         self._socket.connect(endpoint)
+        self._busy = threading.Lock()
         header, _ = self.call("hello", {"protocol": proto.PROTOCOL_VERSION})
         self.worker_id = str(header.get("worker_id", ""))
         self.serves = tuple(header.get("serves", ()))
@@ -133,21 +135,25 @@ class WorkerClient:
         timeout_ms: int | None = None,
     ):
         """``timeout_ms`` replaces the client's own for this one call."""
-        self._socket.setsockopt(zmq.RCVTIMEO, int(timeout_ms or self._timeout_ms))
-        proto.send_message(self._socket, {"type": kind, **(header or {})}, arrays)
-        try:
-            reply, out = proto.recv_message(self._socket)
-        except zmq.Again as err:
-            raise WorkerError(f"{kind}: no reply within the timeout") from err
-        except ValueError as err:
-            raise WorkerError(f"{kind}: malformed reply frame: {err}") from err
-        expected = {"hello": "hello_ack", "shutdown": "shutdown_ack"}.get(kind, kind)
-        if reply.get("type") != expected:
-            raise WorkerError(f"{kind}: {reply}")
+        with self._busy:
+            self._socket.setsockopt(zmq.RCVTIMEO, int(timeout_ms or self._timeout_ms))
+            proto.send_message(self._socket, {"type": kind, **(header or {})}, arrays)
+            try:
+                reply, out = proto.recv_message(self._socket)
+            except zmq.Again as err:
+                raise WorkerError(f"{kind}: no reply within the timeout") from err
+            except ValueError as err:
+                raise WorkerError(f"{kind}: malformed reply frame: {err}") from err
+            expected = {"hello": "hello_ack", "shutdown": "shutdown_ack"}.get(kind, kind)
+            if reply.get("type") != expected:
+                raise WorkerError(f"{kind}: {reply}")
         return reply, out
 
     def close(self) -> None:
-        self._socket.close(0)
+        """A call on another thread ends first: zmq aborts the process when its socket is closed under a
+        call, and a Ctrl-C during a late look then cost the run's records."""
+        with self._busy:
+            self._socket.close(0)
 
 
 FEW_HIDDEN = 5
