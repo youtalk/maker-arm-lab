@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from helpers import ROOT, load_script
+from maker_arm_lab.real import stand
 from maker_arm_lab.real.camera_model import Pinhole, Pose
 from maker_arm_lab.real.rig import RigConfig
 from maker_arm_lab.real.stand import StandReference, _pixels, _turn
@@ -171,3 +172,18 @@ def test_the_script_takes_the_picture_from_the_rigs_camera(tmp_path, monkeypatch
     args = ["--rig", str(tmp_path / "rig.json"), "--out", str(tmp_path / "ref.npz"), *BANDS]
     assert script.main(args) == 0
     assert (tmp_path / "ref.npz").exists() and (tmp_path / "ref.jpg").exists()
+
+
+def test_a_profile_is_what_its_own_places_in_the_picture_give():
+    """The fit reads each place across an edge once for all shifts. Every profile is still the one
+    that reading its own shift alone gives."""
+    rng = np.random.default_rng(0)
+    grey = cv2.GaussianBlur(rng.uniform(0, 255, (200, 300)).astype(np.float32), (0, 0), 2.0)
+    at = rng.uniform(60, 140, (20, 2))
+    angle = rng.uniform(0, 2 * np.pi, 20)
+    normals = np.c_[np.cos(angle), np.sin(angle)]
+    together = stand._profiles(grey, at, normals, stand.SEARCH_PX)
+    assert together.shape == (len(stand.SEARCH_PX), 20, len(stand.ACROSS))
+    for s in (0, 17, len(stand.SEARCH_PX) - 1):
+        alone = stand._profiles(grey, at, normals, stand.SEARCH_PX[s : s + 1])[0]
+        np.testing.assert_allclose(together[s], alone, atol=1e-3)

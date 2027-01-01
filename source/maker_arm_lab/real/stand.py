@@ -65,19 +65,24 @@ def _turn_vector(rot: np.ndarray) -> np.ndarray:
 
 
 def _profiles(grey, at: np.ndarray, normals: np.ndarray, shifts: np.ndarray) -> np.ndarray:
-    """(S, N, 13): the normalized profiles at ``at`` moved by each of ``shifts`` along the normals."""
+    """(S, N, 13): the normalized profiles at ``at`` moved by each of ``shifts`` along the normals.
+
+    The profiles of neighbouring shifts share most of their places in the picture (65 shifts of
+    13 places lie on 89 places across the edge), so each place is read from the picture once."""
     import cv2
 
     side = np.stack([-normals[:, 1], normals[:, 0]], axis=1)
     off = shifts[:, None] + ACROSS  # (S, 13)
+    reach, place = np.unique(off, return_inverse=True)  # every distance across the edge, once
     xy = (
-        at[None, :, None, None]
-        + normals[None, :, None, None] * off[:, None, None, :, None]
-        + side[None, :, None, None] * ALONG[None, None, :, None, None]
-    ).astype(np.float32)
-    flat = xy.reshape(len(shifts) * len(at), -1, 2)
-    values = cv2.remap(grey, flat[..., 0], flat[..., 1], cv2.INTER_LINEAR)
-    values = values.reshape(len(shifts), len(at), len(ALONG), len(ACROSS)).mean(axis=2)
+        at[:, None, None]
+        + normals[:, None, None] * reach[None, None, :, None]
+        + side[:, None, None] * ALONG[None, :, None, None]
+    ).astype(np.float32)  # (N, 5, R, 2)
+    flat = xy.reshape(len(at), -1, 2)
+    strip = cv2.remap(grey, flat[..., 0], flat[..., 1], cv2.INTER_LINEAR)
+    strip = strip.reshape(len(at), len(ALONG), len(reach)).mean(axis=1)  # (N, R)
+    values = strip[:, place.reshape(off.shape)].transpose(1, 0, 2)  # (S, N, 13)
     values = values - values.mean(axis=2, keepdims=True)
     return values / (values.std(axis=2, keepdims=True) + 1e-3)
 
