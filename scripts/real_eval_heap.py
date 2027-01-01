@@ -128,8 +128,20 @@ SERVED_PI05_INFERENCE = {
 """The same for the pi0.5 policies, as ``colab_rig_view.sh`` read them: a merged checkpoint
 whose ``config.json`` has ``n_action_steps`` 25, behind ``pi05_server.py --noise_scale 0
 --still_noise_scale 1.0 --jaw_noise_abs 1 --jaw_latch 15 --retry_noise_scale 1.0``."""
-SERVED_PI05_SWITCHES = {**SERVED_SWITCHES, "retry_noise_at": 20, "guard_margin": 0.020}
-"""S's switches and the two that the pi0.5 reads add (MS7h)."""
+SERVED_PI05_SWITCHES = {
+    **SERVED_SWITCHES,
+    "retry_noise_at": 20,
+    "guard_margin": 0.020,
+    "lift_budget": 300,
+    "square_above": 0.080,
+    "scripted_rake": False,
+}
+"""S's switches, the two that the pi0.5 reads add (MS7h), and three of the rig's first runs. A try with
+no lift ends after ``lift_budget`` steps, 26 s at half pace and not 70: on the simulator 99 % of the
+first grips come by step 525 and 95 % by 291. The wrist turns to the part from ``square_above`` m
+over it on and not from 0.040, so it touches fewer parts more than 20 degrees askew: 52 of 608
+against 100 of 605. With both, 544 of 600 parts were stowed, and 542 without them. No rake: with no
+grip possible the loop would sweep the closed jaws along the desk, which no real arm has done yet."""
 PI05_FORWARD_S = 0.9
 """What a refill of the pi0.5 queue may add to a tick. It runs up to two forwards, because a still
 chunk is drawn again. One took at most 166 ms on an idle RTX 5090
@@ -428,11 +440,31 @@ def check_wrist(config, without) -> None:
         )
 
 
+def selector(env, rng, budget: int):
+    """The factory of the ``HeapOracle`` that selects each target on ``env``, a rig."""
+    from maker_arm_lab.core.heap_oracle import HeapOracle
+
+    def factory(i, bl, episode_draw):
+        return HeapOracle(
+            bl,
+            env.parts,
+            env.destination_bins[i],
+            episode_draw,
+            rng=rng,
+            cycle_budget=budget,
+            boxes=env.desk_box_poses[i],
+            tray=env.rig.tray_walls,
+            tray_lean_deg=env.tray_lean_deg,
+            **SERVED_ORACLE,
+        )
+
+    return factory
+
+
 def build_world(args, world: dict) -> None:
     """Fill ``world`` step by step, so that a failure halfway still finds the arm to hold."""
     import policy_client
     from maker_arm_lab.core import oracle
-    from maker_arm_lab.core.heap_oracle import HeapOracle
     from maker_arm_lab.core.layout import sample_run_draw
     from maker_arm_lab.core.loop import cycle_budget, episode_length_s
     from maker_arm_lab.real import camera_model
@@ -491,22 +523,13 @@ def build_world(args, world: dict) -> None:
     env.perception_backend.warm_up()
     rng = random.Random(args.run_seed)
 
-    def factory(i, bl, episode_draw):
-        return HeapOracle(
-            bl,
-            env.parts,
-            env.destination_bins[i],
-            episode_draw,
-            rng=rng,
-            cycle_budget=budget,
-            boxes=env.desk_box_poses[i],
-            tray=True,
-            tray_lean_deg=env.tray_lean_deg,
-            **SERVED_ORACLE,
-        )
-
     world["rig"] = OracleRig(
-        env, env.cfg.bin_layout, oracle.OracleNoise(), rng, oracle_factory=factory, **SERVED_RIG
+        env,
+        env.cfg.bin_layout,
+        oracle.OracleNoise(),
+        rng,
+        oracle_factory=selector(env, rng, budget),
+        **SERVED_RIG,
     )
     world["policy"] = TimedPolicy(server, env.ticks, env.trip)
     # A full collection over the modules and the env built above takes about 0.09 s, most of a
@@ -533,6 +556,7 @@ def real_block(args, world: dict) -> dict:
         "dilation": args.dilation,
         "heap_k": args.heap_k,
         "slots": env.cfg.num_bricks,
+        "lift_budget": POLICIES[args.policy].switches.get("lift_budget", 0),
         "sheet": world["sheet"],
         "rig": asdict(world["config"]),
         "worker_id": world.get("worker_id"),

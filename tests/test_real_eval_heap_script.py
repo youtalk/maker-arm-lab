@@ -220,7 +220,9 @@ def test_pi05_is_served_as_its_reads_were():
     client = shlex.split(re.search(r'"(--retry_noise_at .*?)"', text)[1])
     added = {k.strip("-"): float(v) for k, v in zip(*[iter(client)] * 2)}
     pi05 = real_eval_heap.POLICIES["pi05_rig"]
-    assert pi05.switches == {**real_eval_heap.SERVED_SWITCHES, **added}
+    # since the rig's first runs, 2026-12-31
+    rig = {"lift_budget": 300, "square_above": 0.080, "scripted_rake": False}
+    assert pi05.switches == {**real_eval_heap.SERVED_SWITCHES, **added, **rig}
     assert pi05.view == "rig_view"
     for place in ("stand", "left", "right"):
         served = real_eval_heap.POLICIES[f"pi05_{place}"]
@@ -243,9 +245,17 @@ def test_the_policy_flag_picks_the_loops_switches(monkeypatch, capsys):
         assert real_eval_heap.main([*ARGS, *flags, "--release", "now"]) == 0
     act, pi05 = seen
     assert "retry_noise_at" not in act and "guard_margin" not in act
-    assert pi05 == {**act, "retry_noise_at": 20, "guard_margin": 0.020}
+    pi05_only = {
+        "retry_noise_at": 20,
+        "guard_margin": 0.020,
+        "lift_budget": 300,
+        "square_above": 0.080,
+        "scripted_rake": False,
+    }
+    assert pi05 == {**act, **pi05_only}
     payloads = [json.loads(t.split(" ", 1)[1]) for t in _tokens(capsys.readouterr().out)]
     assert [p["real"]["policy"] for p in payloads] == ["act_s", "pi05_rig"]
+    assert [p["real"]["lift_budget"] for p in payloads] == [0, 300]
 
 
 def test_without_turns_off_the_switches_of_the_calls_the_worker_lacks(monkeypatch, capsys):

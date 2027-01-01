@@ -11,7 +11,6 @@ import torch
 from helpers import load_script
 from maker_arm_lab.core import loop, oracle, perception
 from maker_arm_lab.core.global_ik import GlobalIK
-from maker_arm_lab.core.heap_oracle import HeapOracle
 from maker_arm_lab.core.parts import BASE_CLASSES, make_part
 from maker_arm_lab.real import tags
 from maker_arm_lab.real.env import LOOK_AGAIN_EVERY, LOOK_AGAIN_STEPS
@@ -77,6 +76,7 @@ def _real_rollout(
     read_lift=True,
     phone_moved=(0.0, 0.0),
     arm_in_view=False,
+    tray_walls=True,
     **worker_kwargs,
 ):
     torch.manual_seed(0)
@@ -84,7 +84,7 @@ def _real_rollout(
     env, arm, _ = make_env(
         class_to_box=SHEET["class_to_box"],
         episode_length_s=loop.episode_length_s(BUDGET),
-        rig=RigConfig(desk_z=desk_z, tag_id=7, tag_offset=(0.0, 0.05, 0.03)),
+        rig=RigConfig(desk_z=desk_z, tag_id=7, tag_offset=(0.0, 0.05, 0.03), tray_walls=tray_walls),
     )
 
     if not arm_in_view:  # the nominal camera stands over the tray, and the start pose hides it
@@ -106,20 +106,7 @@ def _real_rollout(
     env.perception_backend = RealPerception(env, client, env.cfg.num_bricks, read_lift)
     rng = random.Random(1)
 
-    def factory(i, bl, draw):
-        return HeapOracle(
-            bl,
-            env.parts,
-            env.destination_bins[i],
-            draw,
-            rng=rng,
-            cycle_budget=BUDGET,
-            boxes=env.desk_box_poses[i],
-            tray=True,
-            tray_lean_deg=env.tray_lean_deg,
-            **real_eval_heap.SERVED_ORACLE,
-        )
-
+    factory = real_eval_heap.selector(env, rng, BUDGET)
     rig = OracleRig(env, env.cfg.bin_layout, oracle.OracleNoise(), rng, oracle_factory=factory)
     served = []
     stepped = env.step
@@ -284,6 +271,18 @@ def test_no_decision_on_the_rig_reads_a_truth_accessor(monkeypatch, workers):
     assert [p[2] for p in arm.pushes] == [p[2] for p in blind_arm.pushes]
     for key in ("cycle_reasons", "cycle_targets", "cycle_steps", "done_reason"):
         assert first["episodes"][0][key] == second["episodes"][0][key], key
+
+
+@pytest.mark.parametrize("walls", [True, False])
+def test_a_brick_beside_a_wall_is_no_target_only_where_the_tray_stands(monkeypatch, workers, walls):
+    """The red brick of the first arm's runs on 2026-12-31, on a shelf without a tray."""
+    red = _detections()[:1]
+    red[0] |= {"centre": [0.2559, 0.0026, SIZE[2] / 2], "quat": [0.8902, 0.0, 0.0, -0.4556]}
+    switches = {**SERVED, "scripted_rake": False}
+    payload, *_ = _real_rollout(
+        monkeypatch, workers, detections=red, switches=switches, tray_walls=walls
+    )
+    assert (payload["episodes"][0]["cycles"] > 0) == (not walls)
 
 
 def test_an_empty_scene_ends_the_episode_no_candidate(monkeypatch, workers):

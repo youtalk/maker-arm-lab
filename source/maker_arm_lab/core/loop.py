@@ -28,7 +28,9 @@ teacher's REOPEN refresh; ``squeeze_floor`` caps a closing gap command at the te
 set point (``floored_gap``) and ``close_gate`` holds the jaws at the landing gap while the
 pick point is still descending onto the target (``gated_gap``), two serving-side gripper
 levers applied in that order, gate first; ``square_wrist`` turns the wrist roll command toward
-the served row's closing axis on the final approach (``squared_roll``). A seventh,
+the served row's closing axis on the final approach (``squared_roll``), from ``square_above`` m
+over the target's top on (default ``SQUARE_ABOVE``; the ``inference`` block records another height
+only). A seventh,
 ``scripted_place`` (MS7a design, the fallback), hands the cycle to the teacher once the policy
 holds a part ``SCRIPTED_PLACE_RISE`` above where it lay: the rig resumes at LIFT and carries
 the part to its own box (``OracleRig.resume`` with ``start_z``). An eighth, ``scripted_rake``
@@ -811,12 +813,15 @@ the descent had begun in half the cycles; 40 mm starts it with the descent in ab
 them. The policy's own roll moves little in there (a median 5 to 9 degrees from the radius to
 the close), so what the lever adds is the correction, not a race against the policy."""
 SQUARE_ABOVE = 0.040
-"""m: and while the pick point is below the row's top (centre plus half height) plus this."""
+"""m: and while the pick point is below the row's top (centre plus half height) plus this, the
+default of the ``square_above`` setting."""
 SQUARE_MAX_STEP = math.radians(3.0)
 """rad: the most ``square_wrist`` moves the served roll command in one control step."""
 
 
-def squared_roll(ik, q, row, pick, prev: float, limits, held: bool = False) -> float:
+def squared_roll(
+    ik, q, row, pick, prev: float, limits, held: bool = False, above: float = SQUARE_ABOVE
+) -> float:
     """``square_wrist``: the wrist roll command that squares the jaws to the served row. Pure.
 
     ``q`` is the (6,) arm command the policy served, ``row`` the served target row
@@ -825,7 +830,7 @@ def squared_roll(ik, q, row, pick, prev: float, limits, held: bool = False) -> f
     step before, ``limits`` the roll joint's (lower, upper) and ``held`` whether the cycle has
     already held a part or lifted one. Returns ``q[WRIST_ROLL_INDEX]`` unchanged with no live
     row (width 0), once the cycle has held or lifted a part, or while the pick point is more
-    than ``SQUARE_RADIUS`` from the row centre in xy or ``SQUARE_ABOVE`` above its top.
+    than ``SQUARE_RADIUS`` from the row centre in xy or ``above`` m above its top.
 
     Otherwise the jaw heading of ``q`` comes from FK (``JAW_AXIS_BODY`` in the tool frame,
     flattened to the world xy plane), and so does the sign of the roll joint's effect on it
@@ -847,7 +852,7 @@ def squared_roll(ik, q, row, pick, prev: float, limits, held: bool = False) -> f
     roll = float(q[WRIST_ROLL_INDEX])
     near = math.hypot(float(pick[0]) - float(row[0]), float(pick[1]) - float(row[1]))
     top = float(row[2]) + float(row[6])
-    if held or float(row[5]) <= 0.0 or near > SQUARE_RADIUS or float(pick[2]) >= top + SQUARE_ABOVE:
+    if held or float(row[5]) <= 0.0 or near > SQUARE_RADIUS or float(pick[2]) >= top + above:
         return roll
     q = torch.as_tensor(q, dtype=torch.float64)
     nudged = q.clone()
@@ -2512,6 +2517,7 @@ def rollout(
     release_handoff: bool = False,
     obs_delay: int = 0,
     level_desk: float = 0.0,
+    square_above: float = SQUARE_ABOVE,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
 
@@ -2581,6 +2587,8 @@ def rollout(
     off ``GUARD_BOX_MARGIN_M`` it needs ``carry_guard``.
     ``level_desk`` is the module docstring's, in meters; it is 0 or more and needs a policy that
     reads no context or the ``camera_box_target`` row.
+    ``square_above`` is the module docstring's, in meters; it is over 0, and off ``SQUARE_ABOVE``
+    it needs ``square_wrist``.
     ``record_all`` (MS7i) is the module docstring's; it needs a policy, desk boxes, the
     continuous gripper, a served target row and the env's recorder with ``record_all``.
     ``pi05_prompt`` (MS7i) is the module docstring's; it needs a policy and a served target row,
@@ -2700,6 +2708,8 @@ def rollout(
         raise EvalFailure("guard_margin", "must be a finite margin of 0 m or more")
     if guard_margin != GUARD_BOX_MARGIN_M and not carry_guard:
         raise EvalFailure("guard_margin", "is carry_guard's margin: it needs carry_guard")
+    if not 0.0 < square_above < math.inf or (square_above != SQUARE_ABOVE and not square_wrist):
+        raise EvalFailure("square_above", "is a height over 0 m for square_wrist and needs it")
     if release_handoff and not carry_guard:
         raise EvalFailure(
             "release_handoff", "hands carry_guard's rim steps to the rig: it needs carry_guard"
@@ -2938,6 +2948,8 @@ def rollout(
         switches["release_handoff"] = True
     if level_desk:
         switches["level_desk"] = float(level_desk)
+    if square_above != SQUARE_ABOVE:
+        switches["square_above"] = float(square_above)
     if clear_first:
         switches["clear_first"] = True
     if overhang_guard:
@@ -3411,6 +3423,7 @@ def rollout(
                             float(last_roll[i]),
                             limits[i, WRIST_ROLL_INDEX],
                             held=held_so_far,
+                            above=square_above,
                         )
                         if roll != float(action_cpu[i, WRIST_ROLL_INDEX]):
                             action_cpu[i, WRIST_ROLL_INDEX] = roll

@@ -68,6 +68,7 @@ from maker_arm_lab.core.loop import (
     HELD_NO_RISE_STEPS,
     MAX_CARRY_VOTES,
     MAX_CELL_FAILURE_CAP,
+    SQUARE_ABOVE,
     TakeoverConfig,
     cycle_budget,
     episode_length_s,
@@ -224,6 +225,13 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         action="store_true",
         help="turn the wrist roll command toward the served row's closing axis on the final "
         "approach, before the first hold (loop.squared_roll)",
+    )
+    parser.add_argument(
+        "--square_above",
+        type=float,
+        default=SQUARE_ABOVE,
+        help="with --square_wrist: the height of the pick point over the target's top, in meters, "
+        f"from which the wrist turns; default {SQUARE_ABOVE}",
     )
     parser.add_argument(
         "--scripted_place",
@@ -475,6 +483,10 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         parser.error("--guard_margin must be a finite margin of 0 m or more")
     if args.guard_margin != GUARD_BOX_MARGIN_M and not args.carry_guard:
         parser.error("--guard_margin needs --carry_guard")
+    if not 0.0 < args.square_above < math.inf or (
+        args.square_above != SQUARE_ABOVE and not args.square_wrist
+    ):
+        parser.error("--square_above is a height over 0 m for --square_wrist and needs it")
     if not 0.0 <= args.level_desk < math.inf or (args.level_desk and args.oracle_driver):
         parser.error("--level_desk is a drop of 0 m or more and serves a policy, not the oracle")
     if args.release_handoff and not args.carry_guard:
@@ -747,6 +759,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             pi05_prompt=args.pi05_prompt,
             release_handoff=args.release_handoff,
             level_desk=args.level_desk,
+            square_above=args.square_above,
             obs_delay=stress.obs_delay,
         )
         payload["parts_split"] = args.parts_split

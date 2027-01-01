@@ -89,6 +89,9 @@ class RigConfig:
     """SCHED_FIFO priority and core of the SDK loop: the Thor's T2 setting."""
     tracking_params: dict = field(default_factory=lambda: {"tau_th": [2.0] * 6})  # INITIAL: A1
     tray_lean_deg: float = 30.0
+    tray_walls: bool = True
+    """Whether the tray stands on the desk. False on a bare desk: the selector then refuses no grip for
+    a wall."""
     desk_z: float = 0.0
     """m: the desk top's z in the arm's base frame, measured on the rig. It is negative where the
     base stands over the desk, as on a mounting plate. ``RealEnv`` counts heights from it, and
