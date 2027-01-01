@@ -391,7 +391,7 @@ def test_build_world_checks_and_warms_the_server_before_it_connects_the_arm():
     assert body.index("check_worker_calls(client.serves, args.without)") < connect
     assert "env.perception_backend.warm_up()" in body
     assert body[-4:] == [
-        "world['policy'] = TimedPolicy(server, env.ticks, env.trip)",
+        "world['policy'] = TimedPolicy(server, env.ticks, env.trip, env.record)",
         "gc.collect()",
         "gc.freeze()",
         "env.pacer.restart()",
@@ -564,6 +564,31 @@ def test_a_finished_episode_prints_ok_with_the_real_block_and_releases(
     assert math.isnan(written["perception"].pop("marker_error_mm"))
     assert written == payload
     assert arm.holds == 0 and arm.stops == 1
+
+
+@pytest.mark.parametrize("ends", ["finished", "tripped"])
+def test_the_loop_record_is_written_on_every_exit_path(monkeypatch, capsys, tmp_path, ends):
+    def rollout(env, *args, **kwargs):
+        env.record.called(1, 2, 0.01, 0)
+        if ends == "tripped":
+            env.trip("tick", "a late tick")
+        return {"episodes": [], "steps_run": 0, "perception": {}}
+
+    _fake_world(monkeypatch, rollout)
+    path = tmp_path / "deep" / "loop.jsonl"
+    code = real_eval_heap.main([*ARGS, "--release", "now", "--loop_record", str(path)])
+    assert code == (0 if ends == "finished" else 1) and len(_tokens(capsys.readouterr().out)) == 1
+    header, row = (json.loads(line) for line in path.read_text().splitlines())
+    assert header["type"] == "loop_record" and row["obs_calls"] == 0
+
+
+def test_a_loop_record_that_cannot_be_written_costs_no_token(monkeypatch, capsys, tmp_path):
+    _fake_world(monkeypatch, lambda env, *a, **k: {"episodes": [], "steps_run": 0})
+    (tmp_path / "file").write_text("")
+    path = tmp_path / "file" / "loop.jsonl"  # under a file: no directory can be made
+    code = real_eval_heap.main([*ARGS, "--release", "now", "--loop_record", str(path)])
+    tokens = _tokens(capsys.readouterr().out)
+    assert code == 0 and len(tokens) == 1 and tokens[0].startswith("EVAL_OK ")
 
 
 class _InterruptedOnClear(list):

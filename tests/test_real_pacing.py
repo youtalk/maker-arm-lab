@@ -1,10 +1,12 @@
 """MS5 design sections 4.3 and 8: the step clock, the tick classes and their caps."""
 
+import time
+
 import numpy as np
 import pytest
 
 from maker_arm_lab.core.eval_loop import EvalFailure
-from maker_arm_lab.real import pacing
+from maker_arm_lab.real import loop_record, pacing
 from real_fakes import FakeClock
 
 PERIOD = 1.0 / 30.0
@@ -96,6 +98,25 @@ def test_the_timed_policy_tags_the_tick_and_passes_the_rest_through():
     policy = pacing.TimedPolicy(_Policy(), log, trip=None)
     assert policy.context_dim == 16 and policy.step("obs") == "action"
     assert log.close(0.03).policy_ms == 7.5
+
+
+def test_the_timed_policy_notes_each_call_that_came_back_in_the_loop_record():
+    record = loop_record.LoopRecord(1 / 15)
+    inner = _Policy()
+    policy = pacing.TimedPolicy(inner, pacing.TickLog(), trip=None, record=record)
+    record.seen(11, 12)
+    before = time.monotonic_ns()
+    policy.step("obs")  # a server that does not say how old the observation is
+    inner.last_obs_calls = [7]
+    policy.step("obs")
+    first, second = record.rows
+    assert before <= first["start_ns"] <= first["end_ns"] <= second["start_ns"]
+    assert (first["obs_calls"], second["obs_calls"]) == (None, 7)
+    assert (second["overhead_ns"], second["wrist_ns"], second["policy_ms"]) == (11, 12, 7.5)
+    inner.fail = True
+    with pytest.raises(TimeoutError):
+        pacing.TimedPolicy(inner, pacing.TickLog(), lambda *a: None, record).step("obs")
+    assert len(record.rows) == 2  # a call that raised is no row
 
 
 def test_a_failed_policy_step_trips():

@@ -193,6 +193,7 @@ def test_a_step_records_the_servers_policy_time_and_the_round_trip():
         client.step(*_obs(1))
         assert client.last_policy_ms >= 10.0
         assert client.last_rtt_ms >= client.last_policy_ms
+        assert client.last_obs_calls is None  # this server does not say
         client.close()
     finally:
         shutdown()
