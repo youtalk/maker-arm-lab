@@ -565,6 +565,18 @@ def test_a_place_seen_empty_stays_empty_unless_a_part_fell(run4, worker_calls, p
     assert state.covered == (not put)
 
 
+@pytest.mark.parametrize(("pose", "gap"), [("box", (0.160, -0.066)), ("way", (0.129, 0.0))])
+def test_the_desk_between_the_open_jaws_is_no_part(run4, pose, gap):
+    """Both places were served by the worker as bricks with the hand open after a release, in runs 6 and
+    8. A part that lay there before stays where it was."""
+    _, _, look = run4
+    q = [*{"box": OVER_BOX, "way": ON_THE_WAY}[pose][:6], 0.0524, 0.0524]
+    look(START, [RED])
+    assert _places(look(q, [RED, gap])) == [RED]
+    look(START, [gap])
+    assert _places(look(q, [(gap[0] + 0.005, gap[1])])) == [gap]
+
+
 def test_a_part_that_the_hand_pushed_away_may_lie_at_any_hidden_place(run4):
     perceiver, env, look = run4
     env.marker_points, perceiver.took, perceiver.put = torch.tensor([[*BLUE, 0.005]]), True, True
