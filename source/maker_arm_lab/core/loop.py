@@ -329,6 +329,7 @@ from functools import partial
 import torch
 
 from maker_arm_lab.core import checker, desk_boxes, grasp, layout, oracle, perception
+from maker_arm_lab.core.blend import Blend
 from maker_arm_lab.core.checker import HELD_MIN_FORCE, held_brick_from_forces
 from maker_arm_lab.core.dagger_loop import CLOSED_NO_PINCH_STEPS, DECLINE_COOLDOWN, trigger_reason
 from maker_arm_lab.core.eval_loop import GRASP_HOLD_WINDOW, EvalFailure, _nearest_brick_cm
@@ -2518,6 +2519,7 @@ def rollout(
     obs_delay: int = 0,
     level_desk: float = 0.0,
     square_above: float = SQUARE_ABOVE,
+    blend: float = 0.0,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
 
@@ -2589,6 +2591,8 @@ def rollout(
     reads no context or the ``camera_box_target`` row.
     ``square_above`` is the module docstring's, in meters; it is over 0, and off ``SQUARE_ABOVE``
     it needs ``square_wrist``.
+    ``blend`` smooths the policy's arm rows (``core.blend``), a Gaussian's sigma in control steps. It
+    needs a policy whose ``step`` takes ``ahead`` and leaves the rows after its own in ``ahead``.
     ``record_all`` (MS7i) is the module docstring's; it needs a policy, desk boxes, the
     continuous gripper, a served target row and the env's recorder with ``record_all``.
     ``pi05_prompt`` (MS7i) is the module docstring's; it needs a policy and a served target row,
@@ -2710,6 +2714,8 @@ def rollout(
         raise EvalFailure("guard_margin", "is carry_guard's margin: it needs carry_guard")
     if not 0.0 < square_above < math.inf or (square_above != SQUARE_ABOVE and not square_wrist):
         raise EvalFailure("square_above", "is a height over 0 m for square_wrist and needs it")
+    if not 0.0 <= blend < math.inf or (blend and policy is None):
+        raise EvalFailure("blend", "is a sigma of 0 or more control steps and needs a policy")
     if release_handoff and not carry_guard:
         raise EvalFailure(
             "release_handoff", "hands carry_guard's rim steps to the rig: it needs carry_guard"
@@ -2950,6 +2956,8 @@ def rollout(
         switches["level_desk"] = float(level_desk)
     if square_above != SQUARE_ABOVE:
         switches["square_above"] = float(square_above)
+    if blend:
+        switches["blend"] = float(blend)
     if clear_first:
         switches["clear_first"] = True
     if overhang_guard:
@@ -2959,6 +2967,7 @@ def rollout(
         if final:
             switches["vote_weights"]["stage"] = "final"
     replan = torch.zeros(num_envs, dtype=torch.bool)  # envs whose row changed since the last step
+    smooth = Blend(blend, lambda q: commanded_pick(rig.ik, q)[2]) if blend else None
     # The pick point's last GATE_WINDOW + 1 heights per env, the gate's descent read.
     pick_z_hist = [deque(maxlen=GATE_WINDOW + 1) for _ in range(num_envs)]
     # The roll command each env received on the last step, ``square_wrist``'s rate read.
@@ -3329,9 +3338,13 @@ def rollout(
                 extra["retry"] = torch.tensor(retrying, dtype=torch.bool).numpy()
             if pi05_prompt:  # the server reads a row's id only at its refill: no replan here
                 extra["prompt"] = torch.tensor(subtasks, dtype=torch.int16).numpy()
+            if smooth is not None:
+                extra["ahead"] = smooth.ahead
             policy_action = torch.from_numpy(
                 policy.step(state, wrist, overhead, context=context, **extra)
             )
+            if smooth is not None:
+                policy_action = smooth(policy_action, torch.from_numpy(policy.ahead))
             if level is not None:
                 policy_action = level.command(policy_action)
             replan.zero_()

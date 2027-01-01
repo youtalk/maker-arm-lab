@@ -1,6 +1,7 @@
 """pi05_server.py (the shared pi0.5 server, MS7h design 7.3) with a fake model, CPU only."""
 
 import importlib.util
+import itertools
 import json
 import re
 import socket
@@ -742,6 +743,7 @@ def test_the_policy_id_names_each_switch_off_its_default(
         ["--retry_noise_scale", "-1"],
         ["--retry_noise_scale", "nan"],
         ["--infer_delay", "-1"],
+        ["--background"],  # no calls for the forward to take
         ["--infer_delay_jitter", "1"],  # no delay to vary
         ["--infer_delay_jitter", "3", "--infer_delay", "2"],
         ["--infer_delay_jitter", "-1", "--infer_delay", "2"],
@@ -999,3 +1001,75 @@ def test_rtc_at_25_actions_guides_only_the_rows_the_line_plays(delay, horizon, c
     assert capsys.readouterr().out.splitlines()[-1].endswith(f" rtc={horizon}:1,24:1")
     assert ps.rtc_horizon(np.zeros((40, 14)), True, delay) == delay  # a replan: D, as before
     assert ps.rtc_horizon(np.zeros((1, 14)), True, delay) == delay  # an empty queue: D
+
+
+def test_a_background_forward_gives_the_emulated_delays_actions_and_holds_up_no_reply():
+    """The rig's server and the simulator's serve the same actions at the same calls."""
+
+    def serve(background, calls=130):
+        s = ps.SharedServer(
+            TagModel(), "pi05:/ckpt", N, {}, "continuous", infer_delay=12, background=background
+        )
+        rng, out = np.random.default_rng(5), []
+        for call in range(calls):
+            replan = [call in (30, 33)]  # the second replaces a forward that still runs
+            out.append(s.process([(b"a", *step(0.1, replan=replan, rng=rng))])[0][0][2]["action"])
+        return np.concatenate(out), s
+
+    emulated, _ = serve(False)
+    real, s = serve(True)
+    np.testing.assert_array_equal(real, emulated)
+    assert s.ready(0)["inference"] == {"action_warp": 1.0, "infer_delay": 12, "background": True}
+
+
+def test_a_background_forward_that_is_late_is_waited_for_and_its_wait_is_told():
+    model, gate, calls = TagModel(), threading.Event(), []
+
+    def slow(obs):
+        calls.append(obs)
+        if len(calls) > 1:
+            gate.wait(5.0)
+        return model(obs)
+
+    s = ps.SharedServer(slow, "pi05:/ckpt", N, {}, "continuous", infer_delay=2, background=True)
+    times = [s.process([(b"a", *step(0.1))])[0][0][1]["policy_ms"] for _ in range(N)]
+    assert max(times[1:]) < 20.0  # the forward of call 49 still runs
+    threading.Timer(0.05, gate.set).start()
+    times = [s.process([(b"a", *step(0.1))])[0][0][1]["policy_ms"] for _ in range(3)]
+    assert max(times) >= 20.0
+
+
+def test_a_background_forward_that_fails_reaches_its_lane():
+    model = FakeModel()
+    s = ps.SharedServer(model, "pi05:/ckpt", N, {}, "continuous", infer_delay=2, background=True)
+    s.process([(b"a", *step(0.1))])
+    model.fail = True
+    for _ in range(N):
+        (_, reply, _), *_ = s.process([(b"a", *step(0.1))])[0]
+        if reply["type"] == "error":
+            break
+    assert "forward failed" in reply["message"]
+    model.fail = False
+    assert s.process([(b"a", *step(0.1))])[0][0][1]["type"] == "action"
+
+
+@pytest.mark.parametrize("rtc", [False, True])
+def test_a_step_can_ask_for_the_rows_after_its_own(rtc):
+    class Model(TagModel):
+        def __call__(self, obs, *scale):
+            served = super().__call__(obs, *scale)
+            return np.concatenate([served, served - 100.0], axis=-1) if rtc else served
+
+    s = ps.SharedServer(Model(), "pi05:/ckpt", N, {}, "continuous", infer_delay=12, rtc=rtc)
+
+    def ask(k):
+        header, arrays = step(0.1)
+        return s.process([(b"a", header | ({"ahead": k} if k else {}), arrays)])[0][0][2]
+
+    assert "ahead" not in ask(0)
+    replies = [ask(15) for _ in range(30)]  # the next chunk is not here yet
+    for reply, later in itertools.pairwise(replies):
+        assert reply["ahead"].shape == (1, 15, 7)
+        np.testing.assert_array_equal(reply["ahead"][0, 0], later["action"][0])
+    assert replies[3]["ahead"][0, :, 1].tolist() == list(range(5, 20))  # call 0 asked for none
+    assert np.isnan(ask(40)["ahead"][0, N - 32 :]).all()

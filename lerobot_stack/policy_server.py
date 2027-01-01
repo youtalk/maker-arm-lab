@@ -276,7 +276,10 @@ class DelayLine:
     from a generator per row seeded with (JITTER_SEED, row). A new line or a new batch restarts
     the generators, so a row's delays depend on nothing but its own chunks. The chunk arrives d
     calls later without its first d actions, and at d = 0 it fills the queue at once and whole.
-    The forward rule and ``refill`` keep the nominal D: the client cannot know the next delay."""
+    The forward rule and ``refill`` keep the nominal D: the client cannot know the next delay.
+
+    ``put`` also takes a function in place of the actions, for a forward that still runs. ``due``
+    calls it when the chunk arrives, and it waits there for a forward that is late."""
 
     def __init__(self, delay: int, refill: int | None = None, jitter: int = 0):
         self.delay = delay
@@ -298,21 +301,24 @@ class DelayLine:
         self._call += 1
         for i, pending in enumerate(self._pending):
             if pending is not None and pending[0] == self._call:
-                self._queues[i], self._pending[i] = deque(pending[1]), None
+                actions = pending[1]() if callable(pending[1]) else pending[1]
+                self._queues[i], self._pending[i] = deque(actions), None
         return [
             i
             for i, queue in enumerate(self._queues)
             if replan[i] or (self._pending[i] is None and len(queue) <= self.refill)
         ]
 
-    def put(self, row: int, actions: np.ndarray) -> None:
+    def put(self, row: int, actions) -> None:
         d = self.delay
         if self.jitter:
             d += int(self._rngs[row].integers(-self.jitter, self.jitter, endpoint=True))
+        late = callable(actions)
         if self._last[row] is None or not d:  # at once, and the pending chunk is older
-            self._queues[row], self._pending[row] = deque(actions), None
+            self._queues[row], self._pending[row] = deque(actions() if late else actions), None
         else:
-            self._pending[row] = (self._call + d, actions[d:])
+            rest = (lambda: actions()[d:]) if late else actions[d:]
+            self._pending[row] = (self._call + d, rest)
 
     def left(self, row: int) -> np.ndarray | None:
         """What ``row`` plays from this call on, after ``due``: its queue, or its last action
@@ -320,6 +326,16 @@ class DelayLine:
         if self._queues[row]:
             return np.stack(self._queues[row])
         return None if self._last[row] is None else self._last[row][None]
+
+    def ahead(self, k: int) -> np.ndarray:
+        """The (rows, k, width) actions after the last ``pop``'s, as the queues hold them now: NaN past
+        their ends, and without a chunk that is still on its way."""
+        out = np.full((len(self._queues), k, *np.shape(self._last[0])), np.nan, np.float32)
+        for row, queue in zip(out, self._queues):
+            n = min(k, len(queue))
+            if n:
+                row[:n] = np.stack(list(queue)[:n])
+        return out
 
     def pop(self) -> np.ndarray:
         for i, queue in enumerate(self._queues):

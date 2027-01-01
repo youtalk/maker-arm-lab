@@ -234,6 +234,13 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         f"from which the wrist turns; default {SQUARE_ABOVE}",
     )
     parser.add_argument(
+        "--blend",
+        type=float,
+        default=0.0,
+        help="smooth the policy's arm rows over the rows still to come (core.blend): a Gaussian's "
+        "sigma in control steps, 0 off; needs the pi0.5 server",
+    )
+    parser.add_argument(
         "--scripted_place",
         action="store_true",
         help="MS7a fallback: at the cycle's first hold plus a 5 cm lift the teacher resumes at "
@@ -487,6 +494,8 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         args.square_above != SQUARE_ABOVE and not args.square_wrist
     ):
         parser.error("--square_above is a height over 0 m for --square_wrist and needs it")
+    if not 0.0 <= args.blend < math.inf or (args.blend and args.oracle_driver):
+        parser.error("--blend is a sigma of 0 or more control steps and needs --server")
     if not 0.0 <= args.level_desk < math.inf or (args.level_desk and args.oracle_driver):
         parser.error("--level_desk is a drop of 0 m or more and serves a policy, not the oracle")
     if args.release_handoff and not args.carry_guard:
@@ -760,6 +769,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             release_handoff=args.release_handoff,
             level_desk=args.level_desk,
             square_above=args.square_above,
+            blend=args.blend,
             obs_delay=stress.obs_delay,
         )
         payload["parts_split"] = args.parts_split

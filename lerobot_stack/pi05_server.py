@@ -69,6 +69,12 @@ horizon H (0: unguided). Its policy id part is ``+rtc``, last, and the inference
 25, for example), each chunk arrival triggers the next forward at once, so a chunk plays only D
 actions (a forward every D calls), where a chunked row at the same serving plays
 n_action_steps - D. Neither the policy id nor the inference block records this cadence.
+--background makes that delay real. The forward runs in a thread of its own while the lane plays
+on, and its chunk arrives at the same call as under the emulation, so the arm of a real rig moves
+through a forward and the simulator's read of the same D counts for it. A forward that is not
+done D calls after its observation holds up that one reply, whose policy_ms is the wait. One
+client only, of one env. The policy id ends in ``+bg`` and the inference block gains
+``"background": true``.
 MS7i Run A (the heap loop's ``--pi05_prompt``) sends each env's subtask id under the wire's
 optional ``prompt`` key. The server reads a row's id only when it refills that row's queue, so a
 new id between two refills changes nothing and never forces a replan: the chunk in play, its
@@ -100,6 +106,7 @@ import json
 import os
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import zmq
@@ -244,7 +251,9 @@ class SharedServer:
     obs["horizon"] (``rtc_horizon``) to each forward, which runs each horizon apart with the
     leftover cut there and drops both keys at 0, and
     ``predict_chunk`` returns the (n, n_action_steps, 14) chunk: the served actions, then the
-    normalized ones, which the lines keep."""
+    normalized ones, which the lines keep.
+    ``background`` (needs D > 0) runs each forward but a lane's first in a thread, while the lane
+    plays on."""
 
     def __init__(
         self,
@@ -260,6 +269,7 @@ class SharedServer:
         infer_delay: int = 0,
         rtc: bool = False,
         infer_delay_jitter: int = 0,
+        background: bool = False,
     ):
         if not ACTION_WARP_MIN <= action_warp <= ACTION_WARP_MAX:
             raise ValueError(
@@ -283,6 +293,13 @@ class SharedServer:
             self._inference["infer_delay_jitter"] = infer_delay_jitter
         if rtc:
             self._inference["rtc"] = RTC_HORIZON
+        if background:
+            if not infer_delay:
+                raise ValueError(
+                    "background needs an infer_delay: the calls that a forward may take"
+                )
+            self._inference["background"] = True
+        self._thread = ThreadPoolExecutor(1) if background else None  # one forward at a time
         self._still = still
         self._retry = retry_noise_scale
         self._latch = jaw_latch
@@ -325,7 +342,7 @@ class SharedServer:
     def process(self, requests: list) -> tuple[list, bool]:
         """[(lane, header, arrays)] -> ([(lane, header, arrays)], keep serving). One reply a
         request; the steps that need a forward share one."""
-        replies, steps, keep = [], [], True
+        replies, steps, ahead, keep = [], [], {}, True
         for lane, header, arrays in requests:
             kind = header.get("type")
             if kind == "hello":
@@ -337,6 +354,7 @@ class SharedServer:
                 problem = self._check_step(header, arrays)
                 if problem is None:
                     steps.append((lane, arrays))
+                    ahead[lane] = int(header.get("ahead", 0))
                 else:
                     replies.append((lane, _error("bad_obs", problem), None))
             elif kind == "shutdown":
@@ -345,7 +363,7 @@ class SharedServer:
             else:
                 replies.append((lane, _error("exception", f"unknown message type {kind!r}"), None))
         if steps:
-            replies.extend(self._step(steps))
+            replies.extend(self._step(steps, ahead))
         return replies, keep
 
     def _forward(self, obs: dict, *scale) -> np.ndarray:
@@ -371,8 +389,41 @@ class SharedServer:
             raise ValueError(f"predict_chunk returned {chunk.shape}, want {want}")
         return chunk
 
-    def _step(self, steps: list) -> list:
-        ms = 0.0  # the step's time in the forwards, which each reply carries (policy_ms)
+    def _chunks(self, obs: dict, retrying: list) -> np.ndarray:
+        """The warped chunks of one refill: its forwards, with the retry rows apart and the still
+        rows drawn again, and the latch. It prints the FORWARD line."""
+        rows = len(retrying)
+        start = time.perf_counter()
+        retried = np.flatnonzero(retrying) if self._retry is not None else []
+        if len(retried):  # the retry rows' arm noise at S, in a forward of their own
+            rest = np.setdiff1d(np.arange(rows), retried)
+            chunk = np.empty((rows, self._n, self._width), dtype=np.float32)
+            chunk[retried] = self._forward({k: v[retried] for k, v in obs.items()}, self._retry)
+            if len(rest):
+                chunk[rest] = self._forward({k: v[rest] for k, v in obs.items()})
+        else:
+            chunk = self._forward(obs)
+        if self._still is not None:  # one more forward over the still rows only
+            still = still_rows(chunk, obs["state"], *self._still[1:])
+            if len(still):
+                resample = {k: v[still] for k, v in obs.items()}
+                chunk[still] = self._forward(resample, self._still[0])
+        if self._latch:
+            chunk, latched = latch_jaw(chunk, obs["state"], self._latch)
+        self.forward_sizes.append(rows)
+        ms = 1000 * (time.perf_counter() - start)
+        log = f"FORWARD rows={rows} ms={ms:.1f}"  # the read's batch log
+        log += "" if self._retry is None else f" retry={len(retried)}"
+        log += "" if self._still is None else f" still={len(still)}"
+        log += f" latched={latched}" if self._latch else ""
+        if self._rtc:  # the rows at each horizon, 0 unguided
+            counts = zip(*np.unique(obs["horizon"], return_counts=True))
+            log += " rtc=" + ",".join(f"{h}:{n}" for h, n in counts)
+        print(log, flush=True)
+        return warp_chunk(chunk, self._warp)
+
+    def _step(self, steps: list, ahead: dict) -> list:
+        ms = 0.0  # the step's wait for the forwards, which each reply carries (policy_ms)
         need = []  # (lane, row) of every env row whose queue is refilled now
         retrying = []  # per need row: its retry flag is set
         replanned = []  # per need row: its replan flag is set
@@ -381,7 +432,14 @@ class SharedServer:
             replan = arrays.get(REPLAN_KEY, np.zeros(batch, dtype=bool))
             retry = arrays.get(RETRY_KEY, np.zeros(batch, dtype=bool))
             line = self._lines.setdefault(lane, DelayLine(self._delay, self._refill, self._jitter))
-            due = line.due(replan)
+            start = time.perf_counter()
+            try:
+                due = line.due(replan)  # under background it waits for a chunk that is late
+            except Exception:  # noqa: BLE001 -- the forward failed in its thread
+                error = _error("exception", traceback.format_exc())
+                self._lines.pop(lane, None)
+                return [(name, error, None) for name, _ in steps]
+            ms += 1000 * (time.perf_counter() - start) if self._thread else 0.0
             need += [(lane, i) for i in due]
             retrying += [bool(retry[i]) for i in due]
             replanned += [bool(replan[i]) for i in due]
@@ -407,49 +465,31 @@ class SharedServer:
                 ]
                 obs["leftover"] = np.stack([leftover(*x) for x in zip(lefts, horizons)])
                 obs["horizon"] = np.array(horizons)
-            start = time.perf_counter()
-            retried = np.flatnonzero(retrying) if self._retry is not None else []
-            try:
-                if len(retried):  # the retry rows' arm noise at S, in a forward of their own
-                    rest = np.setdiff1d(np.arange(len(need)), retried)
-                    chunk = np.empty((len(need), self._n, self._width), dtype=np.float32)
-                    chunk[retried] = self._forward(
-                        {k: v[retried] for k, v in obs.items()}, self._retry
-                    )
-                    if len(rest):
-                        chunk[rest] = self._forward({k: v[rest] for k, v in obs.items()})
-                else:
-                    chunk = self._forward(obs)
-                if self._still is not None:  # one more forward over the still rows only
-                    still = still_rows(chunk, obs["state"], *self._still[1:])
-                    if len(still):
-                        resample = {k: v[still] for k, v in obs.items()}
-                        chunk[still] = self._forward(resample, self._still[0])
-                if self._latch:
-                    chunk, latched = latch_jaw(chunk, obs["state"], self._latch)
-            except Exception:  # noqa: BLE001 -- every lane of the forward gets the error
-                error = _error("exception", traceback.format_exc())
-                for lane, _ in need:
-                    self._lines.pop(lane, None)
-                return [(lane, error, None) for lane, _ in steps]
-            self.forward_sizes.append(len(need))
-            ms = 1000 * (time.perf_counter() - start)
-            log = f"FORWARD rows={len(need)} ms={ms:.1f}"  # the read's batch log
-            log += "" if self._retry is None else f" retry={len(retried)}"
-            log += "" if self._still is None else f" still={len(still)}"
-            log += f" latched={latched}" if self._latch else ""
-            if self._rtc:  # the rows at each horizon, 0 unguided
-                counts = zip(*np.unique(obs["horizon"], return_counts=True))
-                log += " rtc=" + ",".join(f"{h}:{n}" for h, n in counts)
-            print(log, flush=True)
-            for (lane, i), actions in zip(need, warp_chunk(chunk, self._warp)):
-                self._lines[lane].put(i, actions)
+            if self._thread and all(self._lines[lane].left(i) is not None for lane, i in need):
+                chunks = self._thread.submit(self._chunks, obs, retrying)
+                for k, (lane, i) in enumerate(need):
+                    self._lines[lane].put(i, lambda k=k: chunks.result()[k])
+            else:
+                start = time.perf_counter()
+                try:
+                    chunks = self._chunks(obs, retrying)
+                except Exception:  # noqa: BLE001 -- every lane of the forward gets the error
+                    error = _error("exception", traceback.format_exc())
+                    for lane, _ in need:
+                        self._lines.pop(lane, None)
+                    return [(lane, error, None) for lane, _ in steps]
+                ms += 1000 * (time.perf_counter() - start)
+                for (lane, i), actions in zip(need, chunks):
+                    self._lines[lane].put(i, actions)
         replies = []
         for lane, arrays in steps:
             action = self._lines[lane].pop()[:, : ACTION_SHAPE[0]]  # RTC: the served half
             if np.isfinite(action).all():
                 header = {"type": "action", "policy_ms": round(ms, 3)}
-                replies.append((lane, header, {"action": action}))
+                out = {"action": action}
+                if ahead[lane]:  # the rows that the client may smooth this one with
+                    out["ahead"] = self._lines[lane].ahead(ahead[lane])[..., : ACTION_SHAPE[0]]
+                replies.append((lane, header, out))
             else:
                 message = "policy produced non-finite actions"
                 replies.append((lane, _error("nan_action", message), None))
@@ -658,6 +698,7 @@ def main() -> int:
     parser.add_argument("--infer_delay", type=int, default=0, help="MS7j: steps a chunk waits")
     parser.add_argument("--infer_delay_jitter", type=int, default=0, help="MS7k: delay +- J")
     parser.add_argument("--rtc", action="store_true", help="MS7j: real-time chunking")
+    parser.add_argument("--background", action="store_true", help="forward while the lane plays on")
     try:
         args = parser.parse_args()
         if args.num_steps is not None and args.num_steps < 1:
@@ -681,6 +722,8 @@ def main() -> int:
         if args.rtc and not (1 <= args.infer_delay <= RTC_HORIZON and args.action_warp == 1.0):
             # the leftover is cut at RTC_HORIZON, so a longer delay leaves frozen rows unguided
             parser.error(f"--rtc needs --infer_delay in [1, {RTC_HORIZON}] and --action_warp 1.0")
+        if args.background and not args.infer_delay:
+            parser.error("--background needs an --infer_delay, the calls that a forward may take")
         predict_chunk, n_action_steps, inference, gripper, sampling = load_pi05(
             args.checkpoint,
             args.device,
@@ -701,6 +744,7 @@ def main() -> int:
         policy_id += f"+delay{args.infer_delay}" if args.infer_delay else ""
         policy_id += f"+jitter{args.infer_delay_jitter}" if args.infer_delay_jitter else ""
         policy_id += "+rtc" if args.rtc else ""
+        policy_id += "+bg" if args.background else ""
         server = SharedServer(
             predict_chunk,
             policy_id,
@@ -714,6 +758,7 @@ def main() -> int:
             args.infer_delay,
             args.rtc,
             args.infer_delay_jitter,
+            args.background,
         )
         socket = zmq.Context.instance().socket(zmq.ROUTER)
         socket.bind(f"tcp://127.0.0.1:{args.port}")
