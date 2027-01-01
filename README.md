@@ -24,11 +24,11 @@ Each milestone has a report in [`docs/`](docs/), and the reports keep the failed
 
 ## What comes next
 
-MS5 moves this system to the physical Maker Arm. It covers real sensing, which maps an iPhone and a wrist camera to the simulator's views and to the perceived state. It also covers the control stack of maker-arm-rs: gravity compensation, admittance and a disturbance observer.
+MS5 moves this system to the physical Maker Arm. A π0.5 policy puts two LEGO bricks from a shelf into their box there ([`ms5-first-sorting-runs.md`](docs/ms5-first-sorting-runs.md)). A full heap, other parts and a success rate come next. MS5 covers real sensing, which maps an overhead camera and a wrist camera to the simulator's views and to the perceived state. It also covers the control stack of maker-arm-rs: gravity compensation, admittance and a disturbance observer.
 
 ## Milestones
 
-Two tracks run in this repository. The MA milestones prepare and identify the physical arm. The MS milestones build a sorting task in simulation and train policies on it. MS1 to MS4 sort six bricks into bins by color. MS6 and MS7 sort a heap of mixed parts into desk boxes by class. MS5 is the real-arm milestone and has no report yet.
+Two tracks run in this repository. The MA milestones prepare and identify the physical arm. The MS milestones build a sorting task in simulation and train policies on it. MS1 to MS4 sort six bricks into bins by color. MS6 and MS7 sort a heap of mixed parts into desk boxes by class. MS5 is the real-arm milestone, and it has no gate yet.
 
 | Milestone | Task | Result | Report |
 | --- | --- | --- | --- |
@@ -37,6 +37,7 @@ Two tracks run in this repository. The MA milestones prepare and identify the ph
 | MS2 | The first ACT training and rollout gate | Failed: 52/720 = 0.072 against 0.15. | [`ms2-act-gate.md`](docs/ms2-act-gate.md) |
 | MS3 | The MuJoCo port and the corpus recipe | Passed: 605/720 = 0.840 against 0.70. | [`ms3-mujoco-gate.md`](docs/ms3-mujoco-gate.md) |
 | MS4 | Corpus levers, then DAgger with the oracle as expert | Passed: DAgger round 1 reads 660/720 = 0.9167 against 0.90. | [`ms4-corpus-levers.md`](docs/ms4-corpus-levers.md), [`ms4-dagger.md`](docs/ms4-dagger.md) |
+| MS5 | The heap loop and a learned policy on the real arm | No gate yet. In each of the last four of nine runs a π0.5 policy put both 2x4 bricks into the right box. It saw no real picture in its training. | [`ms5-foundations.md`](docs/ms5-foundations.md), [`ms5-production-desk.md`](docs/ms5-production-desk.md), [`ms5-first-sorting-runs.md`](docs/ms5-first-sorting-runs.md) |
 | MS6 | A teacher, then an ACT policy, for a heap of 50 mixed parts | Goal met: the teacher stows 0.933 of held-out parts, and the ACT policy stows 2759/3000 = 0.920 at 1.198 cycles per stowed part, against 0.80. | [`ms6-bare-desk-heap.md`](docs/ms6-bare-desk-heap.md), [`ms6-square-wrist.md`](docs/ms6-square-wrist.md) and the reports before them |
 | MS7 | The heap sorted into 4 to 8 desk boxes by class. The loop reads only a perceived state, a classifier names each part, and a π0.5 policy runs beside ACT. | Passed with four boxes (5205/6000 = 0.868), with a perceived state (5521/6000 = 0.920) and with 8 classes (5299/6000 = 0.883). Failed on 150-part heaps (2522/3000 = 0.841) and in a head-to-head against the teacher. The π0.5 LoRA places 5126 of 6000 against 5073 for ACT, at about two thirds of its rate. | [`ms7-sorting.md`](docs/ms7-sorting.md) and the ten `docs/ms7*.md` reports after it |
 | MA2 | A MuJoCo bench for the tracking controller | `BENCH_FAIL`: 8 of 10 bars pass. | [`ma2-tracking-bench.md`](docs/ma2-tracking-bench.md) |
