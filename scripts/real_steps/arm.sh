@@ -8,13 +8,13 @@
 #   go [N]   walk, jaws, look, client, and home after a normal end or a refusal.
 #            After Ctrl-C, halt or a watchdog the arm HOLDS
 #   home     any pose -> start pose -> rest, also with warm motors (up to 58 C)
-#   look [N] the boxes and N bricks (default 3) in one picture, moves nothing
+#   look [N] the boxes and N bricks (no N: one or more) in one picture, moves nothing
 #   status   the state, no command                 halt   ends the moving step, the arm HOLDS
 # Ctrl-C does the same as halt. The e-stop cuts the power: the arm FALLS. A person is at the e-stop
 # from serve to release. ARM_IF=sim rehearses every step on the simulated arm.
 set -u
 STEP=${1:-}
-BRICKS=${2:-3}
+BRICKS=${2:-0}
 HERE=$(cd "$(dirname "$0")" && pwd)
 LAB=$(cd "$HERE/../.." && pwd)
 

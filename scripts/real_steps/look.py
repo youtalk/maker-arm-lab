@@ -32,7 +32,9 @@ SETTLE_PICTURES, EVERY, OVERHEAD_WAIT_S = 20, 5, 5.0
 """The exposure settles first, then every fifth picture is kept."""
 
 BOX_X_M, BOX_Y_M = (0.045, 0.215), (0.175, 0.225)
-"""Where a box's middle may be, y to each side: the boxes' places in the policy's demonstrations."""
+"""Where a box's middle lies in the policy's demonstrations, y to each side."""
+BOX_OFF_M = 0.010
+"""How far outside that a box may stand. In two tries of 2027-01-01 a box 3 mm outside stopped the run."""
 
 BESIDE_M = 0.03
 """How far beside the picking area a brick is looked for, to say that it lies outside."""
@@ -111,15 +113,16 @@ def mm(points) -> list[list[int]]:
 
 
 def faults(boxes: list, bricks: list, outside: list, want: int, rig: RigConfig) -> list[str]:
-    """Why the shelf is not ready: boxes, bricks and what lies beside the picking area, in m."""
+    """Why the shelf is not ready: boxes, bricks and what lies beside the picking area, in m. ``want``
+    is the number of bricks, or 0 for one or more."""
     why = []
     if len(boxes) != NUM_BOXES or sum(b[1] > 0 for b in boxes) != NUM_BOXES // 2:
         why.append(f"{len(boxes)} boxes, not two on each side")
-    (x0, x1), (y0, y1) = BOX_X_M, BOX_Y_M
+    (x0, x1), (y0, y1) = ((lo - BOX_OFF_M, hi + BOX_OFF_M) for lo, hi in (BOX_X_M, BOX_Y_M))
     if out := [b for b in boxes if not (x0 <= b[0] <= x1 and y0 <= abs(b[1]) <= y1)]:
         why.append(f"box out of its band {mm(out)}")
-    if len(bricks) != want:
-        why.append(f"{len(bricks)} bricks, not {want}")
+    if len(bricks) != want if want else not bricks:
+        why.append(f"{len(bricks)} bricks, not {want}" if want else "no brick")
         if outside:  # the second brick of a run lay 8 mm outside, and nothing said so (2026-12-31)
             (cx, cy), (lx, ly) = rig.tray_centre, rig.tray_interior
             (ax0, ay0), (ax1, ay1) = mm([(cx - lx / 2, cy - ly / 2), (cx + lx / 2, cy + ly / 2)])
@@ -161,7 +164,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--rig", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--bricks", type=int, required=True)
+    ap.add_argument("--bricks", type=int, default=0, help="how many; 0: one or more")
     ap.add_argument("--worker", default="tcp://127.0.0.1:5611")
     ap.add_argument("--image", type=Path)
     try:
