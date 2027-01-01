@@ -46,6 +46,8 @@ class ServerPolicy:
         # MS5 design P1: the last step's server time in the policy call and round trip, ms.
         self.last_policy_ms: float | None = None
         self.last_rtt_ms: float | None = None
+        # the rows after the last step's own, when it asked for them
+        self.ahead: np.ndarray | None = None
         self.reset()
 
     def reset(self) -> None:
@@ -82,11 +84,13 @@ class ServerPolicy:
         replan: np.ndarray | None = None,
         retry: np.ndarray | None = None,
         prompt: np.ndarray | None = None,
+        ahead: int = 0,
     ) -> np.ndarray:
         """``replan`` is the (batch,) bool per-env replan flag of ``--replan_on_switch``,
         ``retry`` the per-env retry flag of ``--retry_noise_at`` and ``prompt`` the per-env
         subtask id of ``--pi05_prompt``; None leaves each off the wire, which an older server
-        needs."""
+        needs. ``ahead`` K asks for the K rows that the policy will serve after this one, which go to
+        ``self.ahead``, (batch, K, 7), NaN past the last that it has."""
         arrays = {"state": state, "wrist": wrist, "overhead": overhead}
         if context is not None:
             arrays[policy_protocol.CONTEXT_KEY] = context
@@ -99,9 +103,10 @@ class ServerPolicy:
         if prompt is not None:
             arrays[policy_protocol.PROMPT_KEY] = np.asarray(prompt, dtype=np.int16)
         started = time.perf_counter()
-        policy_protocol.send_message(
-            self._socket, {"type": "step", "batch": int(state.shape[0])}, arrays
-        )
+        request = {"type": "step", "batch": int(state.shape[0])}
+        if ahead:
+            request["ahead"] = int(ahead)
+        policy_protocol.send_message(self._socket, request, arrays)
         header, out = policy_protocol.recv_message(self._socket)
         self.last_rtt_ms = 1e3 * (time.perf_counter() - started)
         # Cleared before the type check, so an error reply never leaves the previous step's
@@ -116,6 +121,12 @@ class ServerPolicy:
             or not np.isfinite(action).all()
         ):
             raise RuntimeError(f"bad action from server: shape={action.shape}")
+        self.ahead = out.get("ahead")
+        if ahead and (
+            self.ahead is None
+            or self.ahead.shape != (state.shape[0], ahead, *policy_protocol.ACTION_SHAPE)
+        ):
+            raise RuntimeError("the server gives no rows ahead of the one it serves")
         return action
 
     def close(self) -> None:

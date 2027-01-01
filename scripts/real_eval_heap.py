@@ -24,6 +24,7 @@ other settings before it connects the arm:
 - ``pi05_stand``: the same with the kit's USB camera on the kit's camera stand in front of the arm
   (``OVERHEAD=stand``);
 - ``pi05_left`` and ``pi05_right``: the same with that stand beside the arm (left is +y).
+- ``pi05_right_moving``: ``pi05_right`` with the forward in the background, so the arm moves on.
 
 Every policy so far learned over a desk level with the arm's base, so the loop serves it with
 ``level_desk`` at the drop of the rig's desk (``desk_z`` in the rig JSON). Measure that height: a
@@ -128,6 +129,9 @@ SERVED_PI05_INFERENCE = {
 """The same for the pi0.5 policies, as ``colab_rig_view.sh`` read them: a merged checkpoint
 whose ``config.json`` has ``n_action_steps`` 25, behind ``pi05_server.py --noise_scale 0
 --still_noise_scale 1.0 --jaw_noise_abs 1 --jaw_latch 15 --retry_noise_scale 1.0``."""
+SERVED_PI05_MOVING = {**SERVED_PI05_INFERENCE, "infer_delay": 12, "rtc": 25, "background": True}
+"""The same policy with the arm moving through each forward: ``--infer_delay 12 --rtc --background``.
+At half pace 12 steps are 0.8 s, and a guided forward has to fit in them (``pi05_server.py``)."""
 SERVED_PI05_SWITCHES = {
     **SERVED_SWITCHES,
     "retry_noise_at": 20,
@@ -177,6 +181,9 @@ POLICIES = {
     "pi05_stand": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "stand_view", PI05_FORWARD_S),
     "pi05_left": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "left_view", PI05_FORWARD_S),
     "pi05_right": Served(SERVED_PI05_INFERENCE, SERVED_PI05_SWITCHES, "right_view", PI05_FORWARD_S),
+    "pi05_right_moving": Served(
+        SERVED_PI05_MOVING, {**SERVED_PI05_SWITCHES, "blend": 1.5}, "right_view", PI05_FORWARD_S
+    ),
 }
 
 DESK_DROP_MAX_M = 0.10
@@ -297,7 +304,7 @@ def check_served_inference(server, need: dict = SERVED_INFERENCE) -> None:
     """Refuse a policy server whose inference settings are not ``need``: other chunking, warp or
     noise, or a setting that ``need`` does not name. An MS7j or MS7k emulation knob
     (``infer_delay``, ``rtc``, ``infer_delay_jitter``) is one of these: the real arm has its own
-    inference delay. A setting at None is off."""
+    inference delay, and the knobs are real only with ``background``. A setting at None is off."""
     served = {"action_warp": 1.0, **server.inference, "n_action_steps": server.n_action_steps}
     served = {k: v for k, v in served.items() if k != "chunk_size" and v is not None}
     if served != need:
