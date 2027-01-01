@@ -35,7 +35,7 @@ START=0,-1.766,2.138,-1.237,-0.251,0  # robots.frames.HOME_JOINT_POS less the fi
 WORKER_PORT=${WORKER_PORT:-5611}
 POLICY_PORT=${POLICY_PORT:-5555}
 POLICY=${POLICY:-pi05_right}
-CLIENT_FLAGS=(--heap_k 3 --dilation 0.5 --run_seed 20265100 --without lift,marker)
+CLIENT_FLAGS=(--heap_k 6 --dilation 0.5 --run_seed 20265100 --without lift,marker)
 WRAP=("$HERE/film.py")  # programs that run the client and add to it
 # shellcheck source=/dev/null
 [ -f "$ARM_DATA/arm.env" ] && . "$ARM_DATA/arm.env"
