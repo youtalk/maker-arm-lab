@@ -161,7 +161,7 @@ def _viewer(monkeypatch, tmp_path, error=None):
     script = load_script("real_view")
 
     class Sender:
-        def __init__(self, names):
+        def __init__(self, names, motors):
             if error is not None:
                 raise error
 
@@ -283,10 +283,14 @@ def test_the_arm_stays_in_the_panel_when_its_daemon_ends(monkeypatch):
     monkeypatch.setattr(script, "STATUS_S", 0.0)
     monkeypatch.setattr(script, "NO_DAEMON_S", 0.0)
     says = lambda line: ["sh", "-c", f"echo '{line}'"]
-    daemons = [None, says('STATUS {"q": [1, 1, 1, 1, 1, 1, 0.02]}'), ["false"], None]
+    line = 'STATUS {"q": [1, 1, 1, 1, 1, 1, 0.02], "temp_c": [31.5, 33, 44, 32, 31, 30, null]}'
+    daemons, hot = [None, says(line), ["false"], None], []
     monkeypatch.setattr(script, "status_command", lambda can: daemons.pop(0))
 
     class Sender:
+        def send_temperatures(self, celsius):
+            hot.append(celsius)
+
         def send_joints(self, names, q):
             sent.append(q)
             if len(sent) == 1:
@@ -304,6 +308,8 @@ def test_the_arm_stays_in_the_panel_when_its_daemon_ends(monkeypatch):
     assert sent[0] == pytest.approx([0, -0.056, 0.149, 0, 0, 0, 0])
     assert len(sent) >= 4
     assert all(q == pytest.approx([1, 1.1, 1, 1, 1, 1, 0.02]) for q in sent[1:])
+    # Nobody knows the temperatures without a daemon, nor that of a motor with no reply.
+    assert hot == [{"J1": 31.5, "J2": 33, "J3": 44, "J4": 32, "J5": 31, "J6": 30}]
 
 
 def test_the_arm_is_drawn_at_its_true_angles():

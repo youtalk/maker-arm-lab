@@ -31,7 +31,7 @@ from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import CameraInfo as CameraInfoMsg
-from sensor_msgs.msg import CompressedImage, Image, JointState
+from sensor_msgs.msg import CompressedImage, Image, JointState, Temperature
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
@@ -142,10 +142,11 @@ class ViewSender:
     """Publishes pictures for a person who watches in Conduit (``scripts/real_view.py``), as
     ``/view/<name>/image_raw/compressed``. Best effort with a queue of one: a slow network loses
     pictures and delays nobody. ``send_scene`` publishes shapes on ``/view/scene``, which a device
-    that joins later gets too, and ``send_joints`` the arm's pose for ``robot_state_publisher``. The
-    caller handles the signals."""
+    that joins later gets too, and ``send_joints`` the arm's pose for ``robot_state_publisher``.
+    ``send_temperatures`` publishes on ``/<motor>/temp``, one topic for each, because a plot names its
+    lines by their topics. The caller handles the signals."""
 
-    def __init__(self, names):
+    def __init__(self, names, motors=()):
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
         self._node = rclpy.create_node("maker_arm_view")
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
@@ -158,6 +159,9 @@ class ViewSender:
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._scene = self._node.create_publisher(MarkerArray, "/view/scene", latched)
         self._joints = self._node.create_publisher(JointState, "/joint_states", 1)
+        self._temps = {
+            motor: self._node.create_publisher(Temperature, f"/{motor}/temp", 1) for motor in motors
+        }
 
     def send(self, name: str, jpeg: bytes, at_ns: int) -> None:
         msg = CompressedImage(format="jpeg", data=array.array("B", jpeg))
@@ -187,6 +191,13 @@ class ViewSender:
         msg = JointState(name=list(names), position=[float(q) for q in positions])
         msg.header.stamp = self._node.get_clock().now().to_msg()
         self._joints.publish(msg)
+
+    def send_temperatures(self, celsius: dict[str, float]) -> None:
+        stamp = self._node.get_clock().now().to_msg()
+        for motor, value in celsius.items():
+            msg = Temperature(temperature=float(value))
+            msg.header.stamp = stamp
+            self._temps[motor].publish(msg)
 
     def close(self) -> None:
         self._node.destroy_node()

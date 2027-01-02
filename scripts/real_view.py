@@ -18,7 +18,9 @@ The topics are ``/view/overhead/image_raw/compressed`` and ``/view/wrist/image_r
 (JPEG, up to 5 a second). ``/view/scene`` holds the tray, the boxes and the parts as the running
 program perceived them last, for Conduit's 3D panel. ``/robot_description`` and ``/tf`` hold the
 arm, through ``robot_state_publisher``. With ``--arm`` the arm moves while its serve daemon runs: the
-viewer reads the daemon's status twice a second, as a monitor, which cannot command it.
+viewer reads the daemon's status twice a second, as a monitor, which cannot command it. From the
+same status it sends the winding temperature of each motor as ``/J1/temp`` to ``/J6/temp`` and
+``/jaw/temp``, for a plot. Without a daemon nobody reads them, so then it sends none.
 
 It runs until SIGINT or SIGTERM. It prints ``VIEW_READY`` and exactly one ``VIEW_OK {sent}`` or
 ``VIEW_FAIL {reason}`` line. ``scripts/conduit-view.service`` starts it with the Jetson.
@@ -54,6 +56,8 @@ NO_DAEMON_S = 2.0
 REST = 'STATUS {"q": [0, -0.156, 0.149, 0, 0, 0, 0]}'
 """What the daemon says at the arm's rest (``REST`` in ``real_steps/arm.sh``), shown before the first
 read."""
+MOTORS = ("J1", "J2", "J3", "J4", "J5", "J6", "jaw")
+"""The motors in the order of the daemon's rows, each with its temperature on ``/<name>/temp``."""
 DESK = "desk"
 """The frame of the scene: the arm's base frame, with its heights counted from the desk."""
 CLASS_COLORS = {
@@ -161,6 +165,13 @@ def joint_angles(line: str, zeros) -> list[float]:
     return [a + b for a, b in zip(q, (*zeros, 0.0))]
 
 
+def temperatures(line: str) -> dict[str, float]:
+    """The winding temperatures in C of ``maker-arm-cli status``'s line, without a motor that gave no
+    reply."""
+    celsius = json.loads(line.removeprefix("STATUS "))["temp_c"]
+    return {motor: c for motor, c in zip(MOTORS, celsius, strict=True) if c is not None}
+
+
 def status_command(interface: str, proc: Path = Path("/proc")) -> list[str] | None:
     """The command that reads the status of the serve daemon on ``interface``, with that daemon's own
     binary and socket, or None while no such daemon runs."""
@@ -196,6 +207,7 @@ def watch_arm(rig, sender, stop: threading.Event) -> None:
                 )
                 if out.returncode == 0:
                     q, wait_s = joint_angles(out.stdout, rig.zeros), STATUS_S
+                    sender.send_temperatures(temperatures(out.stdout))
                 else:
                     command = None  # that daemon ended
             sender.send_joints(names, q)
@@ -335,7 +347,7 @@ def _run(args) -> tuple[str, int]:
         os.environ["ZENOH_CONFIG_OVERRIDE"] = (
             f'mode="client";connect/endpoints=["tcp/127.0.0.1:{args.port}"]'
         )
-        sender = ros.ViewSender(tuple(sent))
+        sender = ros.ViewSender(tuple(sent), MOTORS)
         view.VIEW_DIR.mkdir(exist_ok=True)  # from now on the readers leave their copies
         params = describe_robot(rig, view.VIEW_DIR)
         exe = ros_program("robot_state_publisher", "robot_state_publisher")
