@@ -12,7 +12,8 @@ the two side bands and keeps the masks of a whole box's size, for a black box be
 has no outline of its own in the brightness. ``wrist`` finds one part again in
 a frame of the wrist camera: it prompts the model on a crop around the place where the overhead
 camera saw the part, and ``rules.wrist_look`` picks the mask of that part's size. ``lift`` replies
-``unsupported``: ``scripts/real_eval_heap.py --without lift`` runs the loop without it.
+``unsupported``: ``scripts/real_eval_heap.py --without lift`` runs the loop without it. With
+``--reader`` the trained network of ``reader.py`` answers ``parts`` in the segmenter's place.
 
     perception_stack/.venv/bin/python perception_stack/worker.py --rig rig.json
 
@@ -26,6 +27,7 @@ import argparse
 import importlib.util
 import io
 import json
+import math
 import os
 import sys
 import traceback
@@ -55,6 +57,8 @@ WRIST_CROP_MARGIN_M = 0.020  # INITIAL: the wrist read measures it
 tight crop gives the outline more of its pixels."""
 BOX_BANDS = ((0.05, 0.21, 0.18, 0.22), (0.05, 0.21, -0.22, -0.18))
 """(x_min, x_max, y_min, y_max) of the two box side bands (MS5 design section 4.1)."""
+READER_SEEN_MIN = 0.5  # INITIAL: the reader's first read on the rig measures it
+"""The share of a part that the camera must see for the trained reader's place to count."""
 WORKER_ID = "perception-worker-1"
 SERVES = ("parts", "boxes", "wrist")
 """The image calls that ``Worker.handle`` answers, as the ``hello_ack`` lists them."""
@@ -136,8 +140,9 @@ def _error(error: str, message: str) -> tuple[dict, dict]:
 
 
 class Worker:
-    def __init__(self, segmenter, rig: dict):
+    def __init__(self, segmenter, rig: dict, reader=None):
         self.segmenter = segmenter
+        self.reader = reader
         self.rig = rig
         self.calls = 0
 
@@ -202,6 +207,9 @@ class Worker:
         # not: each prompt takes time.
         m = float(header.get("margin", 0.0))
         wide = (region[0] - m, region[1] + m, region[2] - m, region[3] + m)
+        if self.reader is not None:
+            found = self.reader.parts(rgb, k, rot, pos, floor_z)
+            return self._read(found, region, wide), {}
         corners = np.array(
             [(x, y, z) for x in wide[:2] for y in wide[2:] for z in (floor_z, floor_z + 0.03)]
         )
@@ -244,6 +252,26 @@ class Worker:
                 det |= {"size": size, "cls": rules.classify(size)}
                 detections.append(det | {"score": min(float(scores[i]), 1.0)})
         return {"type": "parts", "detections": detections, "outside": outside}, {}
+
+    def _read(self, found: list[dict], region, wide) -> dict:
+        """The ``parts`` reply from the trained reader's ``found`` (``reader.Reader``). A part that
+        leans on another, or that the camera sees less than half of, is ``buried``: no place to take
+        it by yet, and a later look finds it level."""
+        detections, outside, buried = [], [], []
+        for p in found:
+            xy, size = p["centre"][:2], p["size"]
+            if not rules.in_region(xy, wide):
+                continue
+            if not rules.in_region(xy, region):
+                outside.append(xy)
+            elif p["state"] == "tilted" or p["seen"] < READER_SEEN_MIN:
+                buried.append(xy)
+            else:
+                half = p["yaw"] / 2
+                cls = p["kind"] if p["kind"] in proto.PART_CLASSES else rules.classify(size)
+                det = {"centre": p["centre"], "quat": [math.cos(half), 0.0, 0.0, math.sin(half)]}
+                detections.append(det | {"size": size, "cls": cls, "score": p["score"]})
+        return {"type": "parts", "detections": detections, "outside": outside, "buried": buried}
 
     def _wrist(self, header, arrays):
         rgb = arrays["wrist_rgb"]
@@ -288,10 +316,14 @@ def main(argv=None) -> int:
     parser.add_argument("--endpoint", default="tcp://127.0.0.1:5600")
     parser.add_argument("--rig", required=True, help="the rig JSON")
     parser.add_argument("--model", default="facebook/sam2.1-hiera-small")
+    parser.add_argument(
+        "--reader", help="weights of train_reader.py: the trained reader answers ``parts``"
+    )
     args = parser.parse_args(argv)
     try:
         rig = json.loads(Path(args.rig).read_text())
-        worker = Worker(Segmenter(args.model), rig)
+        reader = _sibling("reader").Reader(args.reader) if args.reader else None
+        worker = Worker(Segmenter(args.model), rig, reader)
         socket = zmq.Context.instance().socket(zmq.REP)
         socket.bind(args.endpoint)
         print(

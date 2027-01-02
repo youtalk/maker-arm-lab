@@ -1,7 +1,8 @@
-"""The brick reader's view, labels and decoding (perception_stack/reader.py), and the scenes of its
-training set (scripts/mj_reader_set.py)."""
+"""The brick reader's view, labels, targets and decoding (perception_stack/reader.py and
+train_reader.py), and the scenes of its training set (scripts/mj_reader_set.py)."""
 
 import importlib.util
+import json
 import math
 import random
 from pathlib import Path
@@ -23,6 +24,7 @@ def _load(path):
 
 
 reader = _load("perception_stack/reader.py")
+trainer = _load("perception_stack/train_reader.py")
 EYE = (0.29, -0.58, 0.615)
 
 
@@ -35,6 +37,27 @@ def _camera():
     x /= np.linalg.norm(x)
     k = np.array([[700.0, 0, 320.0], [0, 700.0, 240.0], [0, 0, 1.0]])
     return k, np.column_stack([x, np.cross(z, x), z]), pos
+
+
+def _part(x, y, yaw=0.3, size=(0.032, 0.016, 0.0096), z=None, seen=1.0, kind="wide", state="up"):
+    z = size[2] / 2 if z is None else z
+    part = {"centre": [x, y, z], "size": list(size), "yaw": yaw, "seen": seen}
+    return part | {"kind": kind, "state": state, "name": "brick"}
+
+
+def _perfect(row):
+    """The network's outputs that say exactly what the targets ask for."""
+    want, g = trainer.targets(row), reader.GRID
+    out = {k: torch.zeros(1, c, g * g) for k, c in reader.HEADS.items()}
+    heat = torch.from_numpy(want["heat"]).clamp(1e-4, 1 - 1e-4)
+    out["heat"][0, 0] = torch.logit(heat).flatten()
+    cells, real = want["cells"], torch.from_numpy(want["real"]).T
+    for name, rows in (("xy", (0, 2)), ("z", (2, 3)), ("size", (3, 6)), ("turn", (6, 8))):
+        out[name][0][:, cells] = real[slice(*rows)]
+    out["seen"][0][:, cells] = real[8:9]
+    for name in ("kind", "state"):
+        out[name][0][want[name], cells] = 5.0
+    return {k: v.reshape(1, -1, g, g) for k, v in out.items()}
 
 
 def test_the_view_shows_the_floor_where_it_lies():
@@ -80,6 +103,47 @@ def test_lying_tells_the_side(turn, state, size, heading):
     c, s = math.cos(0.4), math.sin(0.4)
     leaning = np.array([[1.0, 0, 0], [0, c, -s], [0, s, c]]) @ turn
     assert reader.lying(leaning, (0.016, 0.032, 0.0096))[0] == "tilted"
+
+
+def test_a_perfect_answer_is_read_back():
+    parts = [
+        _part(0.15, 0.05),
+        _part(
+            0.15 + 0.0162 * math.cos(0.3 + math.pi / 2), 0.05 + 0.0162 * math.sin(0.3 + math.pi / 2)
+        ),
+        _part(0.25, -0.05, yaw=-1.2, size=(0.016, 0.016, 0.0192), kind="tall", state="down"),
+        _part(0.2, -0.09, size=(0.008, 0.008, 0.0096), kind="narrow"),
+        _part(0.22, 0.1, z=0.02, size=(0.064, 0.016, 0.0096), state="tilted"),
+    ]
+    row = {"camera": EYE, "parts": [*parts, _part(0.1, -0.1, seen=0.1)]}
+    found = reader.decode(_perfect(row))[0]
+    assert len(found) == len(parts)
+    got = trainer.score([(found, row)])
+    assert got["recall"] == got["precision"] == got["footprint"] == got["kind"] == 1.0
+    assert got["state"] == 1.0
+    assert got["place_mm"] < 0.01 and got["size_mm"] < 0.01 and got["turn_deg"] < 0.01
+    for part, f in trainer.match(found, row)[: len(parts)]:
+        assert f["centre"] == pytest.approx(part["centre"], abs=1e-5)
+
+
+def test_a_square_part_may_answer_either_heading():
+    row = {"camera": EYE, "parts": [_part(0.2, 0.0, yaw=0.2, size=(0.0162, 0.016, 0.0096))]}
+    want = trainer.targets(row)
+    other = want["other"][0]
+    assert other[3:6] == pytest.approx([1.6, 1.62, 0.96])
+    assert other[6:8] == pytest.approx([-math.cos(0.4), -math.sin(0.4)], abs=1e-6)
+    want = {k: torch.from_numpy(np.asarray(v)) for k, v in want.items()}
+    want |= {k: want[k][None] for k in ("heat", "mask")}
+    want["of"] = torch.zeros(len(want["cells"]), dtype=torch.long)
+    out = _perfect(row)
+    loss = trainer.loss_of(out, want)[1]["numbers"]
+    swapped = want["other"].T
+    flat = {k: v.reshape(1, v.shape[1], -1) for k, v in out.items()}
+    flat["size"][0][:, want["cells"]], flat["turn"][0][:, want["cells"]] = (
+        swapped[3:6],
+        swapped[6:8],
+    )
+    assert loss < 1e-6 and trainer.loss_of(out, want)[1]["numbers"] < 1e-6
 
 
 def test_lay_puts_parts_flush_and_none_into_another(monkeypatch):
@@ -131,3 +195,9 @@ def test_the_reader_reads_its_saved_weights(tmp_path):
     torch.save({"net": net.state_dict(), "heads": {"heat": 1}}, tmp_path / "old.pt")
     with pytest.raises(ValueError, match="other heads"):
         reader.Reader(tmp_path / "old.pt", "cpu")
+
+
+def test_an_empty_line_in_a_set_is_no_picture(tmp_path):
+    row = {"picture": "1_00000.jpg", "parts": []}
+    (tmp_path / "1.jsonl").write_text("\n" + json.dumps(row) + "\n\n")
+    assert [r for _, r in trainer.Pictures([tmp_path]).rows] == [row]
