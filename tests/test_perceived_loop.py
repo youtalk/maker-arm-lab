@@ -7,6 +7,7 @@ import json
 import math
 import random
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -948,6 +949,71 @@ def test_a_part_missed_at_every_call_or_under_the_tool_is_never_selected(monkeyp
     ep = payload["episodes"][0]
     assert sorted(ep["cycle_targets"]) == [0, 0, 0, 2, 2, 2], ep
     assert ep["done_reason"] == "no_candidate"
+
+
+def _at_look_pose(action) -> bool:
+    return float((action[:6].double() - loop.LOOK_POSE).abs().max()) < 1e-6
+
+
+def test_the_first_look_is_from_where_the_arm_hides_nothing(monkeypatch):
+    """``look_pose``: part 1 lies under the tool at the home pose, where no look sees it. The arm
+    walks to the look pose first, jaws open, and is there when the first cycle starts. There the
+    still arm stays. Part 2 lies under it, and each time it is left alone a look from the pose
+    finds it."""
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 60)
+    env, rig = _env_and_rig(budget=9)
+    tool = rig.pick_point(0).tolist()
+    _place(env, [SPREAD[0], (tool[0], tool[1], 0.006, 0.0), SPREAD[2]])
+    served = _served(env)
+    payload = _rollout(
+        env, rig, _Still(), budget=9, perceived=True, noise_scales=ZERO, look_pose=True
+    )
+    env.close()
+    ep, seen = payload["episodes"][0], payload["perception"]
+    assert sorted(ep["cycle_targets"]) == [0, 0, 0, 1, 1, 1, 2, 2, 2], ep
+    assert payload["inference"]["loop"]["look_pose"] is True
+    steps = seen["look_pose_steps"]
+    rows = torch.stack([row[-1] for row in served[:steps]])
+    assert _at_look_pose(rows[-1]) and bool((rows[:, 6] == rows[-1, 6]).all())
+    assert float((rows[1:, :6] - rows[:-1, :6]).abs().max()) < 0.05  # a walk and no jump
+    assert seen["look_pose_walks"] == seen["look_pose_found"] == 3, seen
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_an_episode_ends_on_a_look_from_the_look_pose(monkeypatch, lost):
+    """One part that the policy never lifts, and the policy takes the arm home. After its failures
+    no target is left: one walk, one look, and the end. A part that a look from elsewhere missed
+    (``lost``) is found there, and its cycles go on."""
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 60)
+    out = (0.45, 0.05, 0.006, 0.0)
+    env, rig = _env_and_rig(budget=9)
+    _place(env, [SPREAD[0], out, (0.45, -0.05, 0.006, 0.0)])
+    perceive, looks = perception.Perceiver.perceive, []
+
+    def look(self, truth):
+        state = perceive(self, truth)
+        looks.append(math.isinf(truth.tool_xy[0]))
+        return replace(state, detections=[]) if lost and len(looks) == 2 else state
+
+    monkeypatch.setattr(perception.Perceiver, "perceive", look)
+    served = _served(env)
+    payload = _rollout(
+        env, rig, _Home(), budget=9, perceived=True, noise_scales=ZERO, look_pose=True
+    )
+    env.close()
+    ep, seen = payload["episodes"][0], payload["perception"]
+    assert ep["cycle_targets"] == [0, 0, 0] and ep["done_reason"] == "no_candidate", ep
+    assert seen["look_pose_walks"] == 1 + lost and seen["look_pose_found"] == lost, seen
+    assert seen["look_again_waits"] == 0
+    assert looks[0] and looks[-1] and looks.count(True) == 2 + lost
+    assert _at_look_pose(served[-1][-1])
+
+
+def test_the_look_pose_needs_perceived():
+    env, rig = _env_and_rig()
+    with pytest.raises(loop.EvalFailure, match="look_pose"):
+        _rollout(env, rig, _Still(), look_pose=True)
+    env.close()
 
 
 def _one_stuck_brick(monkeypatch):
