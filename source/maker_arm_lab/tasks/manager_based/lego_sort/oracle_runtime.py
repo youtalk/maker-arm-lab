@@ -246,7 +246,8 @@ TRANSPORT_PHASES = frozenset(
 )
 
 # The transport legs whose end is a point on the way: under `OracleRig.flow` the next leg starts
-# before they end. EXTEND is not one of them, the jaws open at its end.
+# before they end. EXTEND is not one of them, the jaws open at its end; `OracleRig.release_share`
+# lets them open a little before it.
 FLOW_PHASES = TRANSPORT_PHASES - {oracle.Phase.EXTEND}
 
 # The largest share of its walk a leg leaves to overlap the next.
@@ -554,11 +555,15 @@ class OracleRig:
         near_tracking: bool = False,
         flow: bool = False,
         wrist_max: float | None = None,
+        release_share: float = 0.0,
     ):
         self.env = env
         # The next leg starts before a FLOW_PHASES leg has ended, and what is left of that one is
         # added to it (`_flows_on`). Off: every leg ends at rest.
         self.flow = flow
+        # Under `flow`, the share of EXTEND's walk that is still to go when the jaws begin to open.
+        # At 0.2 a minimum-jerk walk has covered 94 % of its way. 0: EXTEND ends at rest.
+        self.release_share = release_share
         # MS7e rung B2: EXTEND leans toward its box (LEAN_AZIMUTH's note, `_leg_lean`).
         self.release_lean = release_lean
         # MS7e R12 T1: an EXTEND that would pass the base axis walks an arc (CARRY_MIN_RADIUS_M).
@@ -944,10 +949,12 @@ class OracleRig:
         between them, and the next leg still ends exactly on its own target once the tail is
         walked.
         """
-        if goal.phase not in FLOW_PHASES or not self.plans[i]:
+        share = self.release_share if goal.phase == oracle.Phase.EXTEND else FLOW_MAX_SHARE
+        flows = goal.phase in FLOW_PHASES or goal.phase == oracle.Phase.EXTEND and share > 0.0
+        if not flows or not self.plans[i]:
             return False
         left = self.walk_steps[i] - self.walk_step[i]
-        most = FLOW_MAX_SHARE * self.walk_steps[i]
+        most = share * self.walk_steps[i]
         if goal.phase == oracle.Phase.HOVER:
             down = goal.target_pos[2] - self.brick_start[i][2]
             descend = self.oracles[i].descend_goal(goal.yaw)

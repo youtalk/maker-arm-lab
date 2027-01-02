@@ -65,7 +65,8 @@ def _largest_step_change(rows):
 
 def test_a_flowing_cycle_stops_only_at_the_jaws(monkeypatch, tmp_path):
     meta, rows = _walk(monkeypatch, tmp_path, "--flow", "--descend_speed", "2.5")
-    assert meta["run_meta"]["teacher_motion"] == {"flow": True, "wrist_max_deg": None}
+    motion = {"flow": True, "wrist_max_deg": None, "release_share": 0.0}
+    assert meta["run_meta"]["teacher_motion"] == motion
     assert meta["run_stats"]["parts_stowed"] == 3
     # LIFT, and HOVER and RETREAT between two parts, hand over in motion.
     assert min(_handovers(rows, {"LIFT"})) > 0.05
@@ -77,9 +78,20 @@ def test_a_flowing_cycle_stops_only_at_the_jaws(monkeypatch, tmp_path):
     assert _largest_step_change(rows) < 0.0025
 
 
+def test_the_jaws_open_while_the_arm_still_walks(monkeypatch, tmp_path):
+    flags = ("--flow", "--descend_speed", "2.5", "--release_share", "0.2", "--release_steps", "4")
+    meta, rows = _walk(monkeypatch, tmp_path, *flags)
+    assert meta["run_meta"]["teacher_motion"]["release_share"] == 0.2
+    assert meta["run_stats"]["parts_stowed"] == 3
+    assert min(_handovers(rows, {"EXTEND"})) > 0.02
+    assert sum(name == "RELEASE" for name, _, _ in rows) == 3 * 4
+    assert _largest_step_change(rows) < 0.0025
+
+
 def test_without_the_switch_every_leg_ends_at_rest(monkeypatch, tmp_path):
     meta, rows = _walk(monkeypatch, tmp_path, "--descend_speed", "2.5")
-    assert meta["run_meta"]["teacher_motion"] == {"flow": False, "wrist_max_deg": None}
+    motion = {"flow": False, "wrist_max_deg": None, "release_share": 0.0}
+    assert meta["run_meta"]["teacher_motion"] == motion
     assert meta["run_stats"]["parts_stowed"] == 3
     assert max(_handovers(rows, {"LIFT", "RETREAT", "CLOSE", "RELEASE"})) < 0.02
     # And the DESCEND begins with a step, its rung's pick offset against the HOVER's.
@@ -120,6 +132,13 @@ def test_a_window_under_a_half_turn_is_refused(capsys):
     assert mj_generate_batch.parse_args([*argv, "26"]).wrist_max_deg == 26.0
     with pytest.raises(SystemExit):
         mj_generate_batch.parse_args([*argv, "20"])
+    assert "BATCH_FAIL" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("flags", [["--release_share", "0.2"], ["--flow", "--release_share", "1"]])
+def test_a_release_share_that_cannot_be_walked_is_refused(capsys, flags):
+    with pytest.raises(SystemExit):
+        mj_generate_batch.parse_args(["--out_dir", "/tmp/x", *flags])
     assert "BATCH_FAIL" in capsys.readouterr().out
 
 
