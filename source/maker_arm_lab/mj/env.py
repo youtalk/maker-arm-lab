@@ -1239,8 +1239,8 @@ class MjLegoSortEnv:
         radius = layout.SCATTER_MAX_RADIUS if self.stress.wide_area else math.inf
         poses = layout.sample_sparse_poses(self._rng, sizes, gap, radius)
         for b, lie in zip(batch, lies):
-            adr = h.brick_qpos[b]
-            d.qpos[adr : adr + 7] = (0.0, 0.0, 0.0, *lie)
+            adr = h.brick_qpos[b]  # apart: 40 parts in one place overflow the solver's memory
+            d.qpos[adr : adr + 7] = (HEAP_PARK_X, 0.1 * b, 0.0, *lie)
         mujoco.mj_forward(m, d)
         for b, lie, (x, y, yaw) in zip(batch, lies, poses):
             geoms = [g for g in h.body_geoms[b] if "_under_" not in m.geom(g).name]
