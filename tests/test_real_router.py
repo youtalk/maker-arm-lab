@@ -36,15 +36,23 @@ def test_the_router_ends_with_its_killed_program():
 
 
 def test_a_new_address_ends_the_router_and_a_short_loss_of_the_network_does_not(monkeypatch):
-    script, router = load_script("real_router"), subprocess.Popen(["sleep", "60"])
+    script = load_script("real_router")
     monkeypatch.setattr(script.os, "sched_setscheduler", lambda *_: None)
     monkeypatch.setattr(script.signal, "signal", lambda *_: None)
-    monkeypatch.setattr(script, "start_router", lambda *_: router)
-    seen = ["10.0.0.1", "10.0.0.1", None, "10.0.0.1", "10.0.0.2"]
-    monkeypatch.setattr(script, "address", lambda net: seen.pop(0))
-    token, code = script._run(script.build_parser().parse_args(["--net", "wlan0"]))
-    assert code == 1 and "has a new address, 10.0.0.1 is gone" in token
-    assert not seen and router.poll() is not None
+    args = script.build_parser().parse_args(["--net", "wlan0", "tailscale0"])
+    for later, reason in (
+        (
+            {"wlan0": ["10.0.0.1", None, "10.0.0.2"], "tailscale0": [None]},
+            "wlan0 has a new address",
+        ),
+        ({"wlan0": ["10.0.0.1"], "tailscale0": [None, None, "100.64.0.1"]}, "tailscale0 has a new"),
+    ):
+        router = subprocess.Popen(["sleep", "60"])
+        monkeypatch.setattr(script, "start_router", lambda *_, router=router: router)
+        address = lambda net, seen=later: seen[net].pop(0) if len(seen[net]) > 1 else seen[net][0]
+        monkeypatch.setattr(script, "address", address)
+        token, code = script._run(args)
+        assert code == 1 and reason in token and router.poll() is not None
 
 
 def test_the_address_of_an_interface():
@@ -54,7 +62,9 @@ def test_the_address_of_an_interface():
 
 def test_a_device_on_the_network_can_only_read():
     script = load_script("real_router")
-    settings = dict(s.split("=", 1) for s in script.router_config(7448, "wlan0").split(";"))
+    settings = dict(
+        s.split("=", 1) for s in script.router_config(7448, ["wlan0", "tailscale0"]).split(";")
+    )
     assert json.loads(settings["listen/endpoints"]) == ["tcp/0.0.0.0:7448"]
     access = json.loads(settings["access_control"])
     assert access["enabled"] and access["default_permission"] == "deny"
@@ -72,7 +82,7 @@ def test_a_device_on_the_network_can_only_read():
 def test_the_network_presses_buttons_only_when_asked():
     script, rules = load_script("real_router"), {}
     for buttons in (False, True):
-        config = script.router_config(7448, "wlan0", buttons).split("access_control=")[1]
+        config = script.router_config(7448, ["wlan0"], buttons).split("access_control=")[1]
         access = json.loads(config)
         policy = next(p for p in access["policies"] if p["subjects"] == ["net"])
         rules[buttons] = {r["id"]: r for r in access["rules"] if r["id"] in policy["rules"]}

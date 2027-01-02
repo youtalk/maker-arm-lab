@@ -1,17 +1,17 @@
 """The Zenoh router between the rig and Conduit, the address that a phone connects to.
 
     source /opt/ros/jazzy/setup.bash
-    python3 scripts/real_router.py --net wlP1p1s0 [--buttons]
+    python3 scripts/real_router.py --net wlP1p1s0 tailscale0 [--buttons]
 
 The viewer (``real_view.py``) and the buttons (``real_buttons.py``) send through it, and it goes on
 when one of them ends. The default ``--port`` is not 7447, where other ROS nodes look for a router.
-Devices on the network interface ``--net`` can only read: the router drops what they publish or call
+Devices on the network interfaces ``--net`` can only read: the router drops what they publish or call
 (``router_config``). ``--buttons`` also lets them call ``/arm/...``, the services of
 ``real_buttons.py``. It knows no other router, and it runs under SCHED_IDLE.
 
-It runs until SIGINT, SIGTERM, or a new IPv4 address of ``--net``: the router knows only the addresses
-of its start, and a device that comes in through another one gets nothing. ``conduit-router.service``
-starts it again at once. It prints ``ROUTER_READY`` and exactly one ``ROUTER_OK`` or ``ROUTER_FAIL
+It runs until SIGINT, SIGTERM, or a new IPv4 address of one of ``--net``: the router knows only the
+addresses of its start, and a device that comes in through another one gets nothing. An interface may
+come later than the others. ``conduit-router.service`` starts the router again at once. It prints ``ROUTER_READY`` and exactly one ``ROUTER_OK`` or ``ROUTER_FAIL
 {reason}`` line. The standard library only.
 """
 
@@ -37,7 +37,9 @@ class TokenArgumentParser(argparse.ArgumentParser):
 
 def build_parser() -> argparse.ArgumentParser:
     p = TokenArgumentParser(description=__doc__)
-    p.add_argument("--net", required=True, help="the network interface of the devices that watch")
+    p.add_argument(
+        "--net", required=True, nargs="+", help="the network interfaces of the devices that watch"
+    )
     p.add_argument(
         "--buttons", action="store_true", help="let the network press real_buttons.py's buttons"
     )
@@ -45,9 +47,9 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def router_config(port: int, net: str, buttons: bool = False) -> str:
+def router_config(port: int, nets: list[str], buttons: bool = False) -> str:
     """rmw_zenoh's ``ZENOH_CONFIG_OVERRIDE`` for the router: this host may do everything, a device on
-    ``net`` may look for topics and receive them, and everything else is refused. With ``buttons``
+    ``nets`` may look for topics and receive them, and everything else is refused. With ``buttons``
     it may also call the services ``/arm/...`` (``real_buttons.py``)."""
     everything = ["put", "delete", "declare_subscriber", "query", "reply", "declare_queryable",
                   "liveliness_token", "liveliness_query", "declare_liveliness_subscriber"]  # fmt: skip
@@ -73,7 +75,7 @@ def router_config(port: int, net: str, buttons: bool = False) -> str:
             # A device that is not told of the service sends its first call and no other.
             rule("offer", ["declare_queryable"], "egress", keys=["*/arm/**"]),
         ],
-        "subjects": [{"id": "host", "interfaces": ["lo"]}, {"id": "net", "interfaces": [net]}],
+        "subjects": [{"id": "host", "interfaces": ["lo"]}, {"id": "net", "interfaces": nets}],
         "policies": [
             {"rules": ["all"], "subjects": ["host"]},
             {"rules": [*reads, "press", "offer"] if buttons else reads, "subjects": ["net"]},
@@ -109,9 +111,9 @@ def address(net: str) -> str | None:
     return socket.inet_ntoa(got[20:24])
 
 
-def start_router(port: int, net: str, buttons: bool = False) -> subprocess.Popen:
+def start_router(port: int, nets: list[str], buttons: bool = False) -> subprocess.Popen:
     """The router, once it listens. It inherits the scheduling and the cores of this process."""
-    env = os.environ | {"ZENOH_CONFIG_OVERRIDE": router_config(port, net, buttons)}
+    env = os.environ | {"ZENOH_CONFIG_OVERRIDE": router_config(port, nets, buttons)}
     exe = ros_program("rmw_zenoh_cpp", "rmw_zenohd")
     router = subprocess.Popen([*WITH_PARENT, exe], env=env, stdout=sys.stderr)
     for _ in range(100):
@@ -130,19 +132,21 @@ def _run(args) -> tuple[str, int]:
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    at = address(args.net)
-    if at is None:
-        return "ROUTER_FAIL " + json.dumps({"reason": f"{args.net} has no IPv4 address"}), 1
+    at = {net: address(net) for net in args.net}
+    if not any(at.values()):
+        reason = f"{' and '.join(at)} without an IPv4 address"
+        return "ROUTER_FAIL " + json.dumps({"reason": reason}), 1
     router = start_router(args.port, args.net, args.buttons)
     try:
-        print(f"ROUTER_READY {at}:{args.port}", flush=True)
+        print("ROUTER_READY " + " ".join(f"{a}:{args.port}" for a in at.values() if a), flush=True)
         while not stop.wait(1.0):
             if router.poll() is not None:
                 reason = f"the router ended ({router.poll()})"
                 return "ROUTER_FAIL " + json.dumps({"reason": reason}), 1
-            if address(args.net) not in (at, None):  # None: the Wi-Fi is away for a moment
-                reason = f"{args.net} has a new address, {at} is gone"
-                return "ROUTER_FAIL " + json.dumps({"reason": reason}), 1
+            for net, old in at.items():
+                if address(net) not in (old, None):  # None: the Wi-Fi is away for a moment
+                    reason = f"{net} has a new address, before: {old}"
+                    return "ROUTER_FAIL " + json.dumps({"reason": reason}), 1
     finally:
         end(router)
     return "ROUTER_OK", 0

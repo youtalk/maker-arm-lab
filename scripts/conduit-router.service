@@ -11,7 +11,7 @@ WorkingDirectory=%h/src/maker-arm-lab-view
 Environment=PYTHONDONTWRITEBYTECODE=1 BUTTONS=
 CPUAffinity=1-4 6-13
 CPUSchedulingPolicy=idle
-ExecStart=/usr/bin/bash -c 'source /opt/ros/jazzy/setup.bash && exec /usr/bin/python3 scripts/real_router.py --net wlP1p1s0 $$BUTTONS'
+ExecStart=/usr/bin/bash -c 'source /opt/ros/jazzy/setup.bash && exec /usr/bin/python3 scripts/real_router.py --net wlP1p1s0 tailscale0 $$BUTTONS'
 Restart=always
 RestartSec=2
 KillMode=mixed
