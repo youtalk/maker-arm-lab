@@ -216,10 +216,11 @@ BRICKS_M = np.array(
 SCORE_MIN = 0.5
 """The least score of a part on the rig. In 16 looks at 77 bricks on the first arm's rig the mean of
 two networks found 74 of them within 10 mm, and two that were not there (2027-01-02)."""
-SETTLE_M = 0.004
-"""How far off half its height a level part's middle may be read and still be taken to lie on the
-floor. The thinnest part under another lifts it by 3.2 mm, and a hand that is that much too low still
-closes on it."""
+SETTLE_M = 0.008
+"""How far off half its height a part's middle may be read and still be taken to lie on the floor. On
+the first arm's rig 7 of 82 answers were read 4 to 8 mm too high (2027-01-02), all of them of bricks
+on the floor. A brick on another one has its middle 9.6 mm higher. A plate under a brick lifts it by
+3.2 mm, and a hand that is that much too low still closes on it."""
 
 
 def snap(size) -> list[float]:
@@ -257,12 +258,16 @@ def laid_flat(size) -> list[float]:
     return [length, *TWO_WIDE_M]
 
 
-def settle(part: dict) -> None:
-    """Give a part of ``decode`` its true size, and put it on the floor if it is read near it."""
+def settle(part: dict, eye) -> None:
+    """Give a part of ``decode`` its true size, and put it on the floor if it is read near it. ``eye``
+    is the camera's place, its z over the floor too. The part moves along the camera's ray: the
+    network sees well where a part is in the picture, so one that it reads 7 mm too high is about
+    6 mm beside its place as well."""
     part["size"] = snap(laid_flat(part["size"]))
-    half = part["size"][2] / 2
-    if abs(part["centre"][2] - half) < SETTLE_M:
-        part["centre"][2] = half
+    centre, half = part["centre"], part["size"][2] / 2
+    if abs(centre[2] - half) < SETTLE_M:
+        share = (centre[2] - half) / (eye[2] - centre[2])
+        part["centre"] = [c - float(e - c) * share for c, e in zip(centre[:2], eye)] + [half]
 
 
 def mean(outs: list[dict]) -> dict:
@@ -299,7 +304,8 @@ class Reader:
             torch.autocast(self.device, torch.bfloat16, enabled=self.device == "cuda"),
         ):
             found = decode(mean([one(x) for one in self.nets]), self.score_min)[0]
+        eye = (pos[0], pos[1], pos[2] - floor_z)
         for p in found:
-            settle(p)
+            settle(p, eye)
             p["centre"][2] += floor_z
         return found

@@ -192,9 +192,18 @@ def test_snap_gives_the_bricks_true_size():
 )
 def test_a_two_wide_brick_is_served_as_a_flat_one(read):
     part = {"centre": [0.2, 0.0, 0.0060], "size": list(read)}
-    reader.settle(part)
+    reader.settle(part, EYE)
     assert part["size"] == pytest.approx([0.0318, 0.0158, 0.0096])
     assert part["centre"][2] == pytest.approx(0.0048)
+
+
+def test_a_part_read_too_high_moves_back_along_the_ray():
+    eye, true = np.array(EYE), np.array((0.20, 0.05, 0.0048))
+    high = eye + (true - eye) * (eye[2] - 0.0120) / (eye[2] - true[2])
+    assert math.dist(high[:2], true[:2]) > 0.006
+    part = {"centre": high.tolist(), "size": [0.0318, 0.0158, 0.0096]}
+    reader.settle(part, EYE)
+    assert part["centre"] == pytest.approx(true.tolist())
 
 
 @pytest.mark.parametrize(
@@ -209,11 +218,11 @@ def test_another_brick_keeps_its_size(size):
 
 def test_a_level_part_lies_on_the_floor_or_on_another():
     near = {"centre": [0.2, 0.0, 0.0075], "size": [0.0305, 0.0168, 0.0088]}
-    reader.settle(near)
+    reader.settle(near, EYE)
     assert near["centre"][2] == pytest.approx(0.0048)
     assert near["size"] == pytest.approx([0.0318, 0.0158, 0.0096])
     upper = {"centre": [0.2, 0.0, 0.0140], "size": [0.0318, 0.0158, 0.0096]}
-    reader.settle(upper)
+    reader.settle(upper, EYE)
     assert upper["centre"][2] == 0.0140
 
 
