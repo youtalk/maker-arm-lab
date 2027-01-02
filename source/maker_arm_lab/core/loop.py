@@ -359,7 +359,10 @@ on while the look after a stow is read. A rig's look takes a second, and the arm
 it. Now the picture is taken at the release as before, and the policy plays the rows of its last chunk
 until the answer is in (``play_on``: it starts no forward, which would share the GPU with the look).
 Only then the next target is chosen. In the simulator the answer takes N steps. A rig's backend
-(``RealPerception.ask_look``) says itself when it is in, and needs no N.
+(``RealPerception.ask_look``) says itself when it is in, and needs no N. After a release of the rig's
+own carry (``carry_guard``) the look is taken at the release too, and read while the rig retreats. The
+target is chosen when the rig hands the arm back, never from the policy's old chunk: that is a plan
+from before the handoff.
 
 ``obs_delay`` O (MS7j readiness suite; 0 is off) hands the policy each env's camera frames
 from O control steps before, the real overhead frames' 91 to 114 ms. At each
@@ -3316,9 +3319,17 @@ def rollout(
                     c.handoff_over = over_box(top_picks[i][:2], p.box_poses, p.box_sizes)
         # 1. Grade and select on the envs the loop holds: episode live, rig idle.
         for i in range(num_envs):
-            if bool(tracker.done[i]) or not rig.idle[i]:
-                continue
             st = states[i]
+            if bool(tracker.done[i]):
+                continue
+            if not rig.idle[i]:
+                # ``late_look``: the rig has let its carry's part go over a box and retreats. The look
+                # that the selection after it needs is taken now and read on the way.
+                c = st.cycle
+                if c is not None and c.handoff == "carrying" and c.handoff_over:
+                    play_on[i] = look_is_out(st, i)
+                    st.counts["late_look_steps"] += bool(play_on[i])
+                continue
             stowed_now = {b for b in range(k) if bool(in_bin[i, b])}
             if st.cycle is not None and perceived:
                 c, d = st.cycle, detectors[i]
