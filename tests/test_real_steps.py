@@ -287,9 +287,7 @@ def test_conduits_buttons_take_the_arm_through_a_run(arm, put, tmp_path):
     put(f"REST={WAKES}")
     said, stop = [], threading.Event()
     env = {**os.environ, "ARM_DATA": str(tmp_path), "ARM_IF": "sim"}
-    steps = load_script("real_buttons").Steps(
-        ["bash", str(STEPS / "arm.sh")], env, tmp_path / "logs", said.append
-    )
+    steps = load_script("real_buttons").Steps(STEPS / "arm.sh", env, tmp_path / "logs", said.append)
 
     def listen():
         while not stop.wait(0.05):
