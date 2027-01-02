@@ -47,6 +47,7 @@ def _sibling(name: str):
 
 rules = _sibling("rules")
 proto = _sibling("perception_protocol")
+reader = _sibling("reader")
 
 CROP_MARGIN_PX = 20
 BOX_CROP_MARGIN_PX = 90  # INITIAL: the box read measures it
@@ -256,7 +257,8 @@ class Worker:
     def _read(self, found: list[dict], region, wide) -> dict:
         """The ``parts`` reply from the trained reader's ``found`` (``reader.Reader``). A part that
         leans on another, or that the camera sees less than half of, is ``buried``: no place to take
-        it by yet, and a later look finds it level."""
+        it by yet, and a later look finds it level. The rig has a box for each of
+        ``proto.PART_CLASSES``, and a part of another kind goes by its outline."""
         detections, outside, buried = [], [], []
         for p in found:
             xy, size = p["centre"][:2], p["size"]
@@ -264,7 +266,7 @@ class Worker:
                 continue
             if not rules.in_region(xy, region):
                 outside.append(xy)
-            elif p["state"] == "tilted" or p["seen"] < READER_SEEN_MIN:
+            elif p["lean"] > reader.LEAN_MAX or p["seen"] < READER_SEEN_MIN:
                 buried.append(xy)
             else:
                 half = p["yaw"] / 2
@@ -322,8 +324,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         rig = json.loads(Path(args.rig).read_text())
-        reader = _sibling("reader").Reader(args.reader) if args.reader else None
-        worker = Worker(Segmenter(args.model), rig, reader)
+        trained = reader.Reader(args.reader) if args.reader else None
+        worker = Worker(Segmenter(args.model), rig, trained)
         socket = zmq.Context.instance().socket(zmq.REP)
         socket.bind(args.endpoint)
         print(

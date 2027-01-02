@@ -415,12 +415,14 @@ def test_the_trained_reader_answers_parts():
     class FakeReader:
         def parts(self, rgb, k, rot, pos, floor_z):
             x, y = RIG["tray_centre"]
-            one = {"size": [0.0318, 0.0158, 0.0096], "yaw": 0.4, "state": "down", "seen": 0.9}
-            one |= {"kind": "wide", "score": 0.8, "centre": [x, y, floor_z + 0.0048]}
+            one = {"size": [0.0318, 0.0158, 0.0096], "yaw": 0.4, "state": "down", "lean": 0.1}
+            one |= {"seen": 0.9, "kind": "wide", "score": 0.8}
+            one |= {"centre": [x, y, floor_z + 0.0048]}
             return [
                 one,
                 one | {"kind": "plate", "size": [0.0318, 0.0078, 0.0032]},
-                one | {"state": "tilted"},
+                one | {"state": "tilted", "lean": 0.9},
+                one | {"state": "tilted", "lean": 0.6},  # not sure of it: a level part
                 one | {"seen": 0.2},
                 one | {"centre": [x + 1.0, y, floor_z]},
             ]
@@ -431,6 +433,6 @@ def test_the_trained_reader_answers_parts():
     assert reply["type"] == "parts", reply
     for d in reply["detections"]:
         proto.validate_detection(d)
-    assert [d["cls"] for d in reply["detections"]] == ["wide", "narrow"]
+    assert [d["cls"] for d in reply["detections"]] == ["wide", "narrow", "wide"]
     assert reply["detections"][0]["quat"] == pytest.approx([math.cos(0.2), 0, 0, math.sin(0.2)])
     assert len(reply["buried"]) == 2 and reply["outside"] == []
