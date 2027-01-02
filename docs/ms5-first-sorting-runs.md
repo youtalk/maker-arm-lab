@@ -3,11 +3,11 @@
 Date: 2027-01-01.
 
 From 2026-12-30 to 2027-01-01 a π0.5 policy drove the real Maker Arm through the heap loop of
-`core/loop.py`. It picked LEGO 2x4 bricks from a shelf and put them into a desk box. This report
-records the fifteen runs, what stopped or spoiled each one, and the change that followed. The policy
+`core/loop.py`. It picked LEGO 2x4 bricks from a shelf, later from a tray, and put them into a desk box.
+This report records the eighteen runs, what stopped or spoiled each one, and the change that followed. The policy
 saw no real picture in its training.
 
-These are single runs with two to six bricks, started and judged by a person. They show causes. They
+These are single runs with two to eleven bricks, started and judged by a person. They show causes. They
 show no success rate. Every rate in this report comes from the simulator and says so.
 
 Terms used below:
@@ -36,6 +36,8 @@ Terms used below:
    fail is checked before the torque is on.
 7. A policy can stand still with a good grip. The loop has to end that by itself, and it has to believe
    the wrist camera when that finds nothing.
+8. A place counts as empty only when a look sees it empty with the arm out of the way. Run 18 ended with a
+   brick in reach, because its last look was taken with the hand over the box.
 
 ## 2. Set-up
 
@@ -46,7 +48,7 @@ Terms used below:
 | Overhead camera | the kit's USB camera on the kit's stand at the arm's right, 1920 x 1080 at 30 Hz. Lens 0.62 m over the shelf, 44 degrees off the vertical |
 | Wrist camera | the same model in the kit's holder, 640 x 480 at 30 Hz |
 | Computer | a Jetson Thor for the daemon, the loop, the perception worker (SAM 2.1) and the policy server |
-| Parts | 2x4 bricks in six colours on the bare shelf, x 125 to 265 mm and y within 90 mm |
+| Parts | 2x4 bricks on the bare shelf, in runs 17 and 18 in a tray, x 125 to 265 mm and y within 90 mm |
 | Boxes | four black desk boxes, two on each side. The 2x4 belongs in one of them |
 
 The picture is warped to the overhead view that the policy learned. In the simulator the same policy
@@ -54,7 +56,7 @@ put 548 of 600 parts into the right box in this set-up, and 556 in its own view.
 
 Safety: a person stood at the e-stop from torque on to torque off. Runs 1 to 13 started under 45 C at the
 hottest motor and would have held the arm at 60 C. The limits protect the printed housing, which softens
-at 57 C. Section 9 has the ones of run 14. `keep_in` bounds the hand, because a wall and a display
+at 57 C. Section 9 has the ones from run 14 on. `keep_in` bounds the hand, because a wall and a display
 stand near the arm.
 
 ## 3. The runs
@@ -76,6 +78,9 @@ stand near the arm.
 | 13 | 01-01 10:38 | the shelf is read once before the first motion | 4 of 4 | 4 | 43 | by itself, 1.5 s after the last release, with the last of four tries |
 | 14 | 01-01 11:31 | both cameras checked before the torque, torque off by itself, a faster worker, eight tries | 5 of 6 | 6, and 5 more at an empty place | 44 | by itself, with the last of eight tries (section 10) |
 | 15 | 01-01 11:59 | the hand goes on while the look after a release is read | 3 of 6 | 12 closes, 3 of them held | 45 | by itself, with the last of eight tries (section 11) |
+| 16 | 01-01 14:40 | the rules of sections 10 and 11, and two more for a grip that stalls (section 12) | 2 of 6 | 2 closes, both held | 32 | by itself: it read no other brick in reach |
+| 17 | 01-01 15:05 | the same, in a tray | 6 of 11 | the first close held for each of the six, and about 4 more on a seventh | 40 | by itself, with the last of eight tries |
+| 18 | 01-01 17:47 | bricks with the underside up are read, 21 tries | 5 of 10 | 5 closes, all held | 38 | by itself, with a brick still in reach (section 12) |
 
 A descent counts when the measured tip goes under 28 mm over the shelf, and again only after it was over
 45 mm. The boxes were read from the films, because no grader sees them. One more start before run 6
@@ -297,8 +302,8 @@ Two rules follow:
 - `RealPerceiver.forget`: when the wrist camera finds nothing at a place from memory, or where the jaws
   closed before, the try ends and the next look reads the whole shelf.
 
-Neither has run on the real arm. In the simulator the first one took over ten tries of 210, and all ten
-ended in the right box (section 12).
+In the simulator the first one took over ten tries of 210, and all ten
+ended in the right box (section 13). On the real arm they are on since run 16.
 
 A rehearsal of both on the Jetson Thor, with the simulated arm, stopped on something older. The plan of a
 hand-off took 704 ms, and the watchdog's 100 ms ended the run. The rig planned its carry from a hand that
@@ -335,13 +340,63 @@ wrist looks at bricks that nobody had touched agree with the overhead camera to 
 `--late_look` the arm stood 1.2 to 1.3 s over the box after a release, and 1.7 to 1.9 s without it in
 run 14.
 
-Two changes follow. Neither has run on the real arm:
+Two changes follow, on since run 16:
 
 - `--close_on`: jaws that come to rest at their close command with nothing between them close on, 1 mm a
   step, until a part holds them 3.5 mm over the command.
 - The look names the bricks at the far edge and says how far to pull them.
 
-## 12. Reads in the simulator with the rig's error
+## 12. Runs 16 to 18: into a tray
+
+The version of run 16 has the four rules of sections 10 and 11 and two more, both for a grip that the
+policy does not finish. Each hands the part to the rig's own carry:
+
+- `--grip_guard`: the policy opens the jaws on a held part before it is 50 mm up.
+- `--up_limit 120`: a part is held low for 8 s and does not come up.
+
+| | run 16 | run 17 | run 18 |
+| --- | --- | --- | --- |
+| where the bricks lay | shelf | tray | tray |
+| bricks, taken as in reach by the first look | 6, 3 | 11, 6 | 10, 4 |
+| right box, tries | 2, 2 | 6, 8 | 5, 5 |
+| first command to release 1, then from release to release, s | 10.5, 13.8 | 10.0, 12.8, 13.4, 15.8, 14.3, 49.8 | 13.5, 15.2, 12.4, 15.3, 13.8 |
+| the arm stands after a release, s | 1.2 | 1.1 to 1.3 | 1.1 to 1.5 |
+| turns in the approach, bricks that came into the box | 1 | 4 | 4 |
+| turns in the carry | 0 | 0 | 0 |
+| jerk of the commanded tip, rms, m/s³ | 4.7 | 4.8 | 6.7 |
+| longest forward, ms | 297 | 360 | 358 |
+| daemon periods over 5.5 ms, the longest, ms | 0, 5.02 | 0, 5.19 | 0, 5.44 |
+| hottest motor at the start, at most, C | 26, 32 | 32, 40 | 34, 38 |
+
+All thirteen bricks that came into the box did so in their first try. The two tries that failed went to one
+red brick of run 17, which lay with its underside up. Once the jaws held it for 2.9 s and lost it 47 mm
+up. The 49.8 s of run 17 hold both of these tries.
+
+**Run 16** left four bricks. Two lay at the far edge, outside the area. A purple one lay with its underside
+up and read 27 x 11 mm, so the loop dropped it as no part of the rig. The worker splits a shadow off by
+the part's tint, and in such a brick the dark hollow has the most tint. It took the pale rim off as
+a shadow. Where the rig names its parts, the worker now tries weaker cuts until one leaves such a part.
+
+**Run 17** was the first in a tray: dark grey, 200 x 150 mm inside, with a rim 58 mm high and two ribs on its
+floor. One start before it was refused, because the tray's rim hid the foot of a box in the overhead
+picture. The box went 25 mm outward. `--grip_guard` took over one brick that lay on its side, and it came
+into the box. Five bricks stayed: the red one, two that were not read, one behind the tray's near wall and
+one 4 mm outside the area.
+
+**Run 18** put five of ten into the box. In its first try the hand stood for 3.5 s with the brick,
+and `--lift_limit` took it over. In the third a brick on its side went to the rig 50 mm up. Then the run ended by
+itself, and a blue brick still lay in reach. The last look was taken with the hand over the box, where
+the arm hides 40 of the area's 49 points from the overhead camera. The loop counted them as
+empty, because an earlier look had seen these places and had read no brick there.
+
+With `--look_pose` the arm now has one pose to look from. There it hides nothing of the area from the overhead
+camera, and the wrist camera has the whole tray in its picture. The first look is from there, and a run
+ends only after a look from there. It has not run on the real arm yet.
+
+The client does not record which rule took a part over. That of each try above is read from the height of the
+hand and the command of the jaws.
+
+## 13. Reads in the simulator with the rig's error
 
 200 parts each, four draws of 50, graded by the simulator's truth.
 
@@ -400,16 +455,35 @@ The four counts are too close to tell apart. The simulator does not have the clo
 because its rows match its parts, and it has few bricks that the policy does not know. So the reads say
 that the changes do no harm, and only the real arm can show their use.
 
-## 13. Open items
+White, clear and turned bricks have a read of their own. Its parts have the same seeds, with
+`--part_looks` (white to grey, clear, any colour) and 40 % of them turned (`--sparse_turned 0.4`):
+
+| | right box | tries | steps per part |
+| --- | --- | --- | --- |
+| old colours, turned | 193 | 208 | 251 |
+| new looks, turned | 184 | 222 | 313 |
+| the same, `--grip_guard` | 189 | 200 | 256 |
+| the same, `--grip_guard --up_limit 120 --carry_limit 450` | 191 | 207 | - |
+
+So the look of a brick costs this policy its time, and not the way the brick lies. All four have
+`--lift_limit 45` and `--close_on`. In the last one the rules handed 58 parts to the rig, and 56 of them
+ended in the right box.
+
+In a flat tray of 200 x 216 mm with walls of 12 mm (`--flat_tray`), which this policy never learned, it put
+38 of 40 parts into the right box from a tray near black and 40 of 40 from a white one.
+
+## 14. Open items
 
 - The rows are still played from pictures 0.6 to 0.9 s old. The policy's forward is the largest part.
 - The arm stands 3 to 4 mm off its command, and the loop corrects only the last way down. The correction
   belongs in the controller of maker-arm-rs.
-- `--look_ahead` and `--carry_limit` have not run on the real arm. The arm still stands over the box for
-  more than a second at each release.
+- `--look_ahead`, `--carry_limit` and `--look_pose` have not run on the real arm. The arm still stands over
+  the box for more than a second at each release.
 - The daemon's periods came late 19 times in run 15, by 2.6 ms at most, and 3 times in run 14. Of the 19,
-  17 came from a motor's reply that reached the loop up to 3.5 ms late. No reply was lost, and they
-  begin at one phase of the kernel's 4 ms tick. The USB interrupts of the cameras and of the CAN adapter
-  all go to core 0, where the rig's own programs could run too. From the next version on they keep off it.
-  Whether that is the cause is not shown yet.
-- All runs had 2x4 bricks that lay alone. Other parts, touching parts and a full heap are not tried.
+  17 came from a motor's reply that reached the loop up to 3.5 ms late. Since run 16 the rig's programs and
+  the camera viewer keep off core 0, which has the USB interrupts of the cameras and of the CAN adapter. No
+  period of runs 16 to 18 was over 5.5 ms. Late replies became fewer and did not go away.
+- A start of 63 s with zero gains recorded three times for each reply (`serve --stamps`). Its two slow
+  replies came from the motor on time and then waited 1.4 and 1.6 ms between the adapter and the kernel.
+- The jerk of run 18 is higher than that of the two runs before. The cause is not known.
+- All runs had 2x4 bricks only. Other parts and a full heap are not tried.
