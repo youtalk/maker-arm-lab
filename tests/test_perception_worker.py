@@ -41,8 +41,8 @@ RIM_Z = 0.04
 
 
 class FakeSegmenter:
-    """One mask per prompt: the bright part or the dark box under the point, or the whole floor for a
-    point beside them. The model is as sure of every mask as ``sure`` says."""
+    """One mask per prompt: the bright part or the dark box under the point, or the whole floor for
+    a point beside them. The model is as sure of every mask as ``sure`` says."""
 
     def __init__(self, sure=0.95):
         self.sure = sure
@@ -406,3 +406,31 @@ def test_touching_parts_each_give_one_detection():
     assert len(found) == len(CLUSTER), found
     for part in CLUSTER:
         assert min(math.dist(f, part[:2]) for f in found) < 0.003
+
+
+def test_the_trained_reader_answers_parts():
+    """With a reader the segmenter is not asked for the parts, and a leaning or buried one is named
+    beside the detections."""
+
+    class FakeReader:
+        def parts(self, rgb, k, rot, pos, floor_z):
+            x, y = RIG["tray_centre"]
+            one = {"size": [0.0318, 0.0158, 0.0096], "yaw": 0.4, "state": "down", "seen": 0.9}
+            one |= {"kind": "wide", "score": 0.8, "centre": [x, y, floor_z + 0.0048]}
+            return [
+                one,
+                one | {"kind": "plate", "size": [0.0318, 0.0078, 0.0032]},
+                one | {"state": "tilted"},
+                one | {"seen": 0.2},
+                one | {"centre": [x + 1.0, y, floor_z]},
+            ]
+
+    jpeg, _ = frame()
+    header = {"type": "parts", "camera": camera_block(RGB_CAM, POS, QUAT)}
+    reply, _ = worker.Worker(None, RIG, FakeReader()).handle(header, {"rgb_jpeg": jpeg})
+    assert reply["type"] == "parts", reply
+    for d in reply["detections"]:
+        proto.validate_detection(d)
+    assert [d["cls"] for d in reply["detections"]] == ["wide", "narrow"]
+    assert reply["detections"][0]["quat"] == pytest.approx([math.cos(0.2), 0, 0, math.sin(0.2)])
+    assert len(reply["buried"]) == 2 and reply["outside"] == []
