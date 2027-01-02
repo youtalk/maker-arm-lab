@@ -32,6 +32,11 @@ The variants are flags, so one run is one serving set:
   observation, noise and leftover: LeRobot's step twice, then the closed one (``same_chunk``, the
   largest difference of the arm's rows in rad, of the jaw and of the normalized rows). On a Jetson
   Thor that difference was 0.0, and a forward of 214 ms was 8 ms shorter with the closed step.
+- ``--graph on`` serves the forward that ``pi05_graph.py`` records once and replays (the server's
+  ``--cuda_graph``), and ``--graph alternate`` does so on every second forward, or on every third
+  one beside ``--rtc_closed alternate``: ``stages_ms_graph``, which has no inner stage, because
+  none can be read inside a replay. Its chunks join the comparison of ``--same_chunks``. On a
+  Jetson Thor a forward of 218 ms was 48 ms shorter replayed, with the same chunk.
 - ``--compile MODE`` compiles ``sample_actions`` with ``torch.compile``. The stages inside it
   cannot be read then, so only ``model``, ``wrap`` and ``total`` are reported.
 - ``--period_ms P`` starts each forward P ms after the start of the one before it, and at once
@@ -221,14 +226,20 @@ def run(args) -> tuple[bool, dict]:
     cuda = args.device.startswith("cuda")
     clock = StageClock(torch.cuda.synchronize if cuda else lambda: None)
     model, tower = policy.model, policy.model.paligemma_with_expert
+    graphed = {"now": False}  # no stage is read inside a forward that a graph records or replays
     if not args.compile:
-        tower.embed_image = clock.wrap(tower.embed_image, "vision")
-        model.embed_prefix = clock.wrap(model.embed_prefix, "embed")
+
+        def inner(name):
+            return lambda k: None if graphed["now"] else name
+
+        tower.embed_image = clock.wrap(tower.embed_image, inner("vision"))
+        model.embed_prefix = clock.wrap(model.embed_prefix, inner("embed"))
         # the steps call the same forward for the action expert alone: that is inside "step"
         tower.forward = clock.wrap(
-            tower.forward, lambda k: "prefix" if k["inputs_embeds"][1] is None else None
+            tower.forward,
+            lambda k: None if graphed["now"] or k["inputs_embeds"][1] is not None else "prefix",
         )
-        model.denoise_step = clock.wrap(model.denoise_step, "step")
+        model.denoise_step = clock.wrap(model.denoise_step, inner("step"))
     steps = {}
     if args.rtc_closed:  # LeRobot's guided step and the closed form of it, to swap
         import copy
@@ -237,6 +248,18 @@ def run(args) -> tuple[bool, dict]:
 
         steps = {False: model.rtc_processor}
         steps[True] = rtc_closed.install(copy.copy(model.rtc_processor))
+    replay = None
+    if args.graph:  # the forward as it is, and the one that pi05_graph.py replays, to swap
+        import pi05_graph
+
+        eager = model.sample_actions
+        replay = pi05_graph.install(policy)
+        replayed = model.sample_actions
+
+        def either(*a, **k):
+            return (replayed if graphed["now"] else eager)(*a, **k)
+
+        model.sample_actions = either
     model.sample_actions = clock.wrap(model.sample_actions, "model")
     predict = clock.wrap(predict, "total")
 
@@ -248,12 +271,18 @@ def run(args) -> tuple[bool, dict]:
     if cuda:
         torch.cuda.reset_peak_memory_stats()
     period_s, started = args.period_ms / 1e3, None
+    cycle = max(2, 1 + (args.rtc_closed == "alternate") + (args.graph == "alternate"))
     for i in range(args.warmup + args.forwards):
         if period_s and started is not None:
             time.sleep(max(0.0, started + period_s - time.monotonic()))
-        started = time.monotonic()
+        started, at = time.monotonic(), time.time()
         obs = dict(obs_of(i))
-        closed = args.rtc_closed == "on" or (args.rtc_closed == "alternate" and i % 2 == 1)
+        graphed["now"] = args.graph == "on" or (
+            args.graph == "alternate" and i % cycle == cycle - 1
+        )
+        closed = not graphed["now"] and (
+            args.rtc_closed == "on" or (args.rtc_closed == "alternate" and i % cycle == 1)
+        )
         if steps:
             model.rtc_processor = steps[closed]
         if args.rtc and left is not None:
@@ -263,22 +292,28 @@ def run(args) -> tuple[bool, dict]:
         left = chunk if args.rtc else None
         ns = clock.take()
         if i >= args.warmup:
-            forwards.append({**derive(ns), "closed": closed})
+            forwards.append({**derive(ns), "closed": closed, "graph": graphed["now"], "at": at})
 
     same = None
-    if steps and left is not None:  # one observation, noise and leftover to both steps
+    if (steps or replay) and left is not None:  # one observation, noise and leftover to each
         draws = torch.Generator().manual_seed(args.seed)
         shape = (1, inference["chunk_size"], policy.config.max_action_dim)
+        theirs = steps.get(False, model.rtc_processor)
+        others = [("lerobot_twice", theirs, False)]
+        if steps:
+            others.append(("closed", steps[True], False))
+        if replay:
+            others.append(("graph", theirs, True))
         worst = {}
         for k in range(args.same_chunks):
             noise = torch.randn(shape, generator=draws).to(args.device)
             obs = dict(obs_of(k))
             obs["leftover"] = left[:, args.infer_delay : args.infer_delay + horizon, width:]
             obs["horizon"] = np.full(1, obs["leftover"].shape[1])
-            model.rtc_processor = steps[False]
+            model.rtc_processor, graphed["now"] = theirs, False
             first = predict(dict(obs), noise=noise.clone())
-            for name, step in (("lerobot_twice", steps[False]), ("closed", steps[True])):
-                model.rtc_processor = step
+            for name, step, graph in others:
+                model.rtc_processor, graphed["now"] = step, graph
                 gap = np.abs(first - predict(dict(obs), noise=noise.clone()))
                 parts = {"arm_rad": gap[..., :6], "jaw": gap[..., 6], "normalized": gap[..., 7:]}
                 for part, values in parts.items():
@@ -287,7 +322,6 @@ def run(args) -> tuple[bool, dict]:
             left = first  # the next comparison's leftover is this chunk's
         clock.take()
         same = {"chunks": args.same_chunks, **worst}
-
     stages = summary(forwards)
     info = {
         "label": args.label,
@@ -304,8 +338,14 @@ def run(args) -> tuple[bool, dict]:
         "gpu_peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if cuda else None,
         "stages_ms": stages,
         "rtc_closed": args.rtc_closed,
-        "stages_ms_lerobot_step": summary([f for f in forwards if not f["closed"]]) or None,
+        "stages_ms_lerobot_step": summary(
+            [f for f in forwards if not f["closed"] and not f["graph"]]
+        )
+        or None,
         "stages_ms_closed_step": summary([f for f in forwards if f["closed"]]) or None,
+        "graph": args.graph,
+        "stages_ms_graph": summary([f for f in forwards if f["graph"]]) or None,
+        "graph_record": {k: replay[k] for k in ("replays", "plain", "off")} if replay else None,
         "same_chunk": same,
         "bar_ms": args.bar_ms,
     }
@@ -336,11 +376,23 @@ def main() -> int:
         help="under --rtc guided, the step of rtc_closed.py: on every forward, or every second",
     )
     parser.add_argument(
-        "--same_chunks", type=int, default=5, help="chunks compared on one noise (--rtc_closed)"
+        "--graph",
+        choices=("on", "alternate"),
+        help="under --rtc guided, the forward that pi05_graph.py replays: on every forward, or "
+        "on every second one (every third with --rtc_closed alternate)",
+    )
+    parser.add_argument(
+        "--same_chunks",
+        type=int,
+        default=5,
+        help="chunks compared on one noise (--rtc_closed, --graph)",
     )
     parser.add_argument("--label", default="", help="free text for the record")
     parser.add_argument("--bar_ms", type=float, help="fail when total's p99 is over it")
-    parser.add_argument("--out", help="JSON file with the summary and every forward")
+    parser.add_argument(
+        "--out",
+        help="JSON file with the summary and every forward, each with its start as a Unix time",
+    )
     args = parser.parse_args()
     if args.forwards < 1 or args.warmup < 0:
         parser.error("--forwards must be at least 1 and --warmup at least 0")
@@ -350,8 +402,8 @@ def main() -> int:
         parser.error(f"--rtc needs --infer_delay of at least 1, got {args.infer_delay}")
     if args.horizon is not None and (not args.rtc or args.horizon < 1):
         parser.error("--horizon goes with --rtc and is at least 1")
-    if args.rtc_closed and (args.rtc != "guided" or args.compile):
-        parser.error("--rtc_closed goes with --rtc guided and without --compile")
+    if (args.rtc_closed or args.graph) and (args.rtc != "guided" or args.compile):
+        parser.error("--rtc_closed and --graph go with --rtc guided and without --compile")
     if args.same_chunks < 0:
         parser.error(f"--same_chunks must not be negative, got {args.same_chunks}")
     if args.period_ms < 0:
