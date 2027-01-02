@@ -179,9 +179,18 @@ def test_the_network_answers_on_the_grid():
 def test_snap_gives_the_bricks_true_size():
     assert reader.snap((0.0305, 0.0168, 0.0088)) == pytest.approx([0.0318, 0.0158, 0.0096])
     assert reader.snap((0.031, 0.0102, 0.0149)) == pytest.approx([0.0318, 0.0096, 0.0158])  # a side
-    assert reader.snap((0.0318, 0.0158, 0.0032)) == pytest.approx(
-        [0.0318, 0.0158, 0.0032]
-    )  # a plate
+    plate = reader.snap((0.0325, 0.0151, 0.0040))
+    assert plate == pytest.approx([0.0318, 0.0158, 0.0032])
+
+
+def test_a_level_part_lies_on_the_floor_or_on_another():
+    near = {"centre": [0.2, 0.0, 0.0075], "size": [0.0305, 0.0168, 0.0088]}
+    reader.settle(near)
+    assert near["centre"][2] == pytest.approx(0.0048)
+    assert near["size"] == pytest.approx([0.0318, 0.0158, 0.0096])
+    upper = {"centre": [0.2, 0.0, 0.0140], "size": [0.0318, 0.0158, 0.0096]}
+    reader.settle(upper)
+    assert upper["centre"][2] == 0.0140
 
 
 def test_the_reader_reads_its_saved_weights(tmp_path):

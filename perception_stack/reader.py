@@ -164,7 +164,7 @@ def net(pretrained: bool = True):
 def decode(out: dict, score_min: float = 0.35, most: int = 80) -> list[list[dict]]:
     """The parts of each picture of a batch of the network's outputs, the surest first. A part is
     the cell that no neighbour beats: {centre (x, y, z over the floor), size, yaw, kind, state,
-    seen, score}, in m and radians."""
+    lean, seen, score}, in m and radians. ``lean`` is how sure the network is that it is tilted."""
     import torch
 
     heat = out["heat"].float().sigmoid()
@@ -189,6 +189,7 @@ def decode(out: dict, score_min: float = 0.35, most: int = 80) -> list[list[dict
                     "yaw": 0.5 * math.atan2(v["turn"][1, i], v["turn"][0, i]),
                     "kind": KINDS[int(v["kind"][:, i].argmax())],
                     "state": STATES[int(v["state"][:, i].argmax())],
+                    "lean": _share(v["state"][:, i], STATES.index("tilted")),
                     "seen": float(np.clip(v["seen"][0, i], 0.0, 1.0)),
                     "score": float(s),
                 }
@@ -197,14 +198,27 @@ def decode(out: dict, score_min: float = 0.35, most: int = 80) -> list[list[dict
     return pictures
 
 
+def _share(logits: np.ndarray, i: int) -> float:
+    """The softmax of ``logits`` at ``i``."""
+    up = np.exp(logits - logits.max())
+    return float(up[i] / up.sum())
+
+
 STUD_M, CLEARANCE_M, LAYER_M = 0.008, 0.0002, 0.0096
 SNAP_M = 0.003
 """How far a size may be from a brick's to be taken for it: all three sides together."""
-_BRICKS = [(n, w, h) for w in (1, 2, 4) for n in range(w, 9) for h in (1, 2, 3, 5)]
+_BRICKS = [(n, w, h) for w in (1, 2, 4) for n in range(w, 9) for h in (1 / 3, 1, 2, 3, 5)]
 BRICKS_M = np.array(
     [(n * STUD_M - CLEARANCE_M, w * STUD_M - CLEARANCE_M, h * LAYER_M) for n, w, h in _BRICKS]
 )
-"""(length, width, height) of the box bricks on their base."""
+"""(length, width, height) of the plates and the box bricks on their base."""
+LEAN_MAX = 0.8  # INITIAL: the reader's scores on the rig's pictures measure it
+"""From which ``lean`` on a part counts as tilted. In the rig's soft pictures the studs hardly show,
+and the network then often takes a level brick for a tilted one, but is not sure of it."""
+SETTLE_M = 0.004
+"""How far off half its height a level part's middle may be read and still be taken to lie on the
+floor. The thinnest part under another lifts it by 3.2 mm, and a hand that is that much too low still
+closes on it."""
 
 
 def snap(size) -> list[float]:
@@ -222,6 +236,15 @@ def snap(size) -> list[float]:
     return [float(v) for v in best]
 
 
+def settle(part: dict) -> None:
+    """Give a level part of ``decode`` its true size, and put it on the floor if it is read near
+    it."""
+    part["size"] = snap(part["size"])
+    half = part["size"][2] / 2
+    if abs(part["centre"][2] - half) < SETTLE_M:
+        part["centre"][2] = half
+
+
 class Reader:
     """The trained network behind one call: a picture and its camera in, the parts out."""
 
@@ -237,7 +260,7 @@ class Reader:
 
     def parts(self, rgb: np.ndarray, k, rot, pos, floor_z: float) -> list[dict]:
         """``decode``'s parts of the (H, W, 3) uint8 ``rgb``, their sizes snapped and their centres
-        in the base frame."""
+        in the base frame. A level part that is read near the floor lies on it."""
         import torch
 
         view = rectify(rgb, view_homography(k, rot, pos, floor_z))
@@ -248,7 +271,7 @@ class Reader:
         ):
             found = decode(self.net(x))[0]
         for p in found:
+            if p["lean"] <= LEAN_MAX:
+                settle(p)
             p["centre"][2] += floor_z
-            if p["state"] != "tilted":
-                p["size"] = snap(p["size"])
         return found
