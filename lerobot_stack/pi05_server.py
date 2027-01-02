@@ -75,6 +75,11 @@ chunk did not know it, and the hand turned back 67 mm. --eager, below, closes th
 --vision_autocast leaves LeRobot's bfloat16 autocast of the vision tower on (``load_pi05`` turns it
 off). The actions change a little, so it is a serving of its own: the policy id gets ``+visbf16``
 after ``+steps<N>``, and the inference block ``"vision_autocast": true``.
+--rtc_closed computes --rtc's guided step in closed form (``rtc_closed.py``). LeRobot calls the
+model before it marks x_t for autograd, so the correction that it takes from autograd is the error
+itself, and the step needs no autograd at all. The chunk is the same to the bit, and a forward is
+shorter: on a Jetson Thor by 8 ms of 214. The policy id gets ``+closed`` after ``+rtc``, and the
+inference block ``"rtc_closed": true``.
 --background makes that delay real. The forward runs in a thread of its own while the lane plays
 on, and its chunk arrives at the same call as under the emulation, so the arm of a real rig moves
 through a forward and the simulator's read of the same D counts for it. A forward that is not
@@ -555,6 +560,7 @@ def load_pi05(
     jaw_noise_abs: float | None = None,
     rtc_delay: int = 0,
     vision_autocast: bool = False,
+    rtc_closed: bool = False,
 ):
     """(predict_chunk, n_action_steps, inference, gripper, sampling) of a pi05 pretrained_model
     directory. ``sampling`` is the policy id's ``+steps<N>+noise<S>+jawnoise<J>+jawshared`` and
@@ -562,13 +568,16 @@ def load_pi05(
     checkpoint's own). ``rtc_delay`` D > 0 turns on LeRobot's RTC (MS7j --rtc): a forward whose
     obs holds "leftover" (n, H, 7) and "horizon" (n,), one value H, is guided toward
     the leftover's first H rows at inference_delay D and execution_horizon H, and every forward
-    returns the served chunk and then the model's normalized one, 14 wide.
+    returns the served chunk and then the model's normalized one, 14 wide. ``rtc_closed`` replaces
+    that guidance's step by ``rtc_closed.py``'s, which gives the same chunk without autograd.
 
     The server reads only local files: the checkpoint and the tokenizer, in the checkpoint if
     LeRobot 0.7 saved it, else in the Hugging Face cache (the gated google/paligemma-3b-pt-224
     files). transformers 5.3's AutoTokenizer also reads the repo's config.json, which an offline
     host does not cache, so the tokenizer step gets the class that the cached
     tokenizer_config.json names, GemmaTokenizer, loaded here."""
+    if rtc_closed and not rtc_delay:
+        raise ValueError("rtc_closed is the step of RTC's guidance: it needs an rtc_delay")
     os.environ.setdefault("HF_HUB_OFFLINE", "1")  # before lerobot imports huggingface_hub
     import torch
     from lerobot.policies.factory import make_pre_post_processors
@@ -603,6 +612,10 @@ def load_pi05(
         config.rtc_config = RTCConfig(enabled=True, execution_horizon=RTC_HORIZON)
         policy.init_rtc_processor()
         policy.requires_grad_(False)  # the guidance's gradient is through x_t only
+        if rtc_closed:  # and not through the model: the same step with no autograd
+            import rtc_closed as closed_form
+
+            closed_form.install(policy.rtc_processor)
     policy.to(device)
     policy.eval()
     with open(os.path.join(checkpoint, "policy_preprocessor.json")) as f:
@@ -664,7 +677,8 @@ def load_pi05(
             left = np.pad(obs["leftover"][:, :horizon], ((0, 0), (0, 0), (0, pad)))
             guide = {"inference_delay": rtc_delay, "execution_horizon": horizon}
             guide["prev_chunk_left_over"] = torch.from_numpy(left).to(device)
-        # RTC's guidance turns grad on inside, which inference_mode refuses
+        # LeRobot's guided step turns grad on inside, which inference_mode refuses. The closed
+        # one needs neither, and was timed under no_grad as well.
         with torch.no_grad() if rtc_delay else torch.inference_mode():
             chunk = policy.predict_action_chunk(pre(batch), **kwargs, **noise, **guide)
             chunk = chunk[:, : config.n_action_steps]
@@ -679,6 +693,7 @@ def load_pi05(
         "chunk_size": int(config.chunk_size),
         "num_inference_steps": int(kwargs.get("num_steps", config.num_inference_steps)),
         **({"vision_autocast": True} if vision_autocast else {}),
+        **({"rtc_closed": True} if rtc_closed else {}),
         **({"noise_scale": noise_scale} if noise_scale != 1.0 else {}),
         **({"jaw_noise_scale": jaw_noise_scale} if jaw_noise_scale != 1.0 else {}),
         **({"jaw_noise_shared": True} if jaw_noise_shared else {}),
@@ -721,6 +736,9 @@ def main() -> int:
     parser.add_argument("--infer_delay_jitter", type=int, default=0, help="MS7k: delay +- J")
     parser.add_argument("--rtc", action="store_true", help="MS7j: real-time chunking")
     parser.add_argument(
+        "--rtc_closed", action="store_true", help="--rtc's step in closed form: the same chunk"
+    )
+    parser.add_argument(
         "--vision_autocast", action="store_true", help="the vision tower in bfloat16, as LeRobot"
     )
     parser.add_argument("--background", action="store_true", help="forward while the lane plays on")
@@ -748,6 +766,8 @@ def main() -> int:
         if args.rtc and not (1 <= args.infer_delay <= RTC_HORIZON and args.action_warp == 1.0):
             # the leftover is cut at RTC_HORIZON, so a longer delay leaves frozen rows unguided
             parser.error(f"--rtc needs --infer_delay in [1, {RTC_HORIZON}] and --action_warp 1.0")
+        if args.rtc_closed and not args.rtc:
+            parser.error("--rtc_closed needs --rtc: it is the step of that guidance")
         if args.eager and not args.infer_delay:
             parser.error("--eager needs an --infer_delay: a forward at each step otherwise")
         if args.background and not args.infer_delay:
@@ -762,6 +782,7 @@ def main() -> int:
             jaw_abs,
             args.infer_delay if args.rtc else 0,
             args.vision_autocast,
+            rtc_closed=args.rtc_closed,
         )
         policy_id = f"pi05:{args.checkpoint}" + (
             f"+warp{args.action_warp}" if args.action_warp != 1.0 else ""
@@ -773,6 +794,7 @@ def main() -> int:
         policy_id += f"+delay{args.infer_delay}" if args.infer_delay else ""
         policy_id += f"+jitter{args.infer_delay_jitter}" if args.infer_delay_jitter else ""
         policy_id += "+rtc" if args.rtc else ""
+        policy_id += "+closed" if args.rtc_closed else ""
         policy_id += "+bg" if args.background else ""
         policy_id += "+eager" if args.eager else ""
         server = SharedServer(
