@@ -22,6 +22,8 @@ BRICK_HEIGHT_M = 0.0096
 """One brick, the height that every detection gets. The phone's depth does not show a part: a 9.6 mm
 brick on the tray floor read 0 mm (docs/ms5-production-desk.md section 8.1)."""
 NARROW_MAX_M = 0.012  # INITIAL: plan task 9 (the sparse read) measures it
+PART_SIZE_TOL_M = 0.001
+"""``real.rig.PART_SIZE_TOL_M``, pinned by tests/test_perception_rules.py."""
 BOX_SIZE_TOL_M = 0.015  # INITIAL: plan task 9 (the sparse read) measures it
 BOX_WALL_M = (
     0.005  # INITIAL: plan task 9 (the sparse read) measures it; the real boxes have 1-2 mm walls
@@ -69,6 +71,10 @@ than 6 mm fills its outline: the rule keeps both. It reads no brightness, so a b
 any other."""
 TINT_MIN = 0.10  # INITIAL: on the rig's shelf a black part has 0.04, orange 0.13, red 0.34
 """How far a part's shares of red, green and blue must be from the shelf's for ``without_shadow``."""
+TINT_CUTS = (0.5, 0.25, None)  # INITIAL: the masks of seven runs of 2027-01-01 set them
+"""The shares of a part's own tint at which ``cut_detection`` cuts a shadow off, None for no cut. A
+shadow has -0.2 to 0.15 of it. The rim and the lit side of a brick with its underside up have 0.1 to
+0.7, since the dark hollow has the most."""
 WRIST_PROMPT_M = 0.006  # INITIAL: the wrist read measures it
 """A wrist look prompts the target's top at its prior centre and this far from it, along x and y:
 the prior is off by the overhead camera's error, and a narrow part is 8 mm wide."""
@@ -233,10 +239,11 @@ def min_area_rect(xy: np.ndarray) -> tuple[float, float, float, float, float]:
     return (mu * c - mv * s, mu * s + mv * c, yaw, max(e1, e2), min(e1, e2))
 
 
-def without_shadow(pixels: np.ndarray, rgb: np.ndarray) -> np.ndarray:
+def without_shadow(pixels: np.ndarray, rgb: np.ndarray, cut: float = TINT_CUTS[0]) -> np.ndarray:
     """The (N, 2) (row, col) ``pixels`` of a part's mask in the picture ``rgb`` without the shadow
     that the mask took along. A shadow has the tint of the shelf around the mask, the part has its
-    own, and the edge between them is half way. A part with no tint of its own keeps its mask."""
+    own, and the edge between them is half way, or at the share ``cut`` of the part's tint. A part
+    with no tint of its own keeps its mask."""
     (r0, c0), (r1, c1) = np.maximum(pixels.min(0) - 10, 0), pixels.max(0) + 11
     around = np.ones(rgb.shape[:2], bool)[r0:r1, c0:c1]
     around[tuple((pixels - [r0, c0]).T)] = False
@@ -252,7 +259,7 @@ def without_shadow(pixels: np.ndarray, rgb: np.ndarray) -> np.ndarray:
     own = np.median(off[far >= np.percentile(far, 60)], axis=0)  # the most tinted part of the mask
     if np.linalg.norm(own) < TINT_MIN:
         return pixels
-    return pixels[off @ own > 0.5 * (own @ own)]
+    return pixels[off @ own > cut * (own @ own)]
 
 
 def classify(size) -> str:
@@ -301,6 +308,22 @@ def part_detection(pixels: np.ndarray, k, rot, pos, floor_z: float) -> dict:
         "size": size,
         "cls": classify(size),
     }
+
+
+def cut_detection(pixels: np.ndarray, rgb: np.ndarray, k, rot, pos, floor_z: float, parts=()):
+    """``part_detection`` of a mask's ``pixels`` without its shadow. ``parts`` are the footprints
+    (length, width) that can lie there. Of ``TINT_CUTS`` the first that leaves one of them counts,
+    and where none does, the first. So a brick with a broad shadow keeps the strong cut, and one
+    with its underside up is not cut down to its hollow."""
+    first = None
+    for cut in TINT_CUTS if parts else TINT_CUTS[:1]:
+        kept = pixels if cut is None else without_shadow(pixels, rgb, cut)
+        det = part_detection(kept, k, rot, pos, floor_z)
+        size = catalogue_size(det["size"])
+        if size and any(math.dist(size[:2], part) <= PART_SIZE_TOL_M for part in parts):
+            return det
+        first = first or det
+    return first
 
 
 def catalogue_size(size) -> list[float] | None:
