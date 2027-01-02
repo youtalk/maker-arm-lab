@@ -2,7 +2,9 @@
 # README says how to install it. rig.json is a link to the rig file in use. CPUs 0 and 5 stay free:
 # they serve the CAN adapter's interrupts and the arm's loop.
 [Unit]
-Description=The rig's cameras and scene for Conduit, port 7448
+Description=The rig's cameras and scene for Conduit
+Wants=conduit-router.service
+After=conduit-router.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -13,8 +15,8 @@ CPUSchedulingPolicy=idle
 # It never starts in the middle of a run: it waits for the end of the run.
 ExecStartPre=/usr/bin/bash -c 'while pgrep -f "^[^ ]*maker-arm-cli serve --interface can|^[^ ]*python[^ ]* [^ ]*real_eval_heap.py|^bash [^ ]*real_steps/arm.sh" > /dev/null; do sleep 2; done'
 TimeoutStartSec=infinity
-ExecStart=/usr/bin/bash -c 'source /opt/ros/jazzy/setup.bash && PYTHONPATH=$$PWD/source:$$PYTHONPATH exec .venv/bin/python scripts/real_view.py --rig %h/data/conduit-view/rig.json --net wlP1p1s0 --arm'
-# No address yet, a new address, or an error: again after 10 s, for ever.
+ExecStart=/usr/bin/bash -c 'source /opt/ros/jazzy/setup.bash && PYTHONPATH=$$PWD/source:$$PYTHONPATH exec .venv/bin/python scripts/real_view.py --rig %h/data/conduit-view/rig.json --arm'
+# After an error again in 10 s, for ever.
 Restart=always
 RestartSec=10
 KillMode=mixed

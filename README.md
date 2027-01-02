@@ -473,32 +473,32 @@ Without `overhead_device` the loop reads the overhead view and its depth from Co
 
 The rig key `parts` names the footprints that lie on the desk, `[[length, width], ...]` in m, for example `[[0.0318, 0.0158]]` for 2x4 bricks. A detection of another size is then no part. Without it a shadow that looks like a brick of another size can become a target.
 
-`scripts/real_view.py` shows both USB cameras in Conduit, on the topics `/view/overhead/image_raw/compressed` and `/view/wrist/image_raw/compressed`, up to 5 pictures a second. For Conduit's 3D panel it sends the arm (`/robot_description`, `/tf`) and `/view/scene`, which holds the tray and the boxes and parts that the running program perceived last. With `--arm` the arm moves while its serve daemon runs. The viewer finds that daemon by itself and reads its status twice a second as a monitor, which cannot command the arm. With no daemon the panel shows the arm where the last daemon left it, or at its rest. For the arm's real shape, run the [mesh helper](https://conduit.direct/robot-shape/) of Conduit once on the same host. It can run all the time beside the loop. While a program reads a camera, the viewer sends the copies that the program leaves in memory (`real/view.py`). While no program reads it, the viewer opens the camera itself, and lets go of it within a second when a program asks for it. It runs only on idle CPU time. A script that opens a camera without `real/uvc.py` must hold the same lock: `flock /dev/shm/maker_arm_camera_<name>.lock python3 script.py`, where `<name>` is the last part of the device path. It starts its own Zenoh router on port 7448, and Conduit connects to that address with the same domain ID. A device on the interface `--net` can only read, but every device there can see the pictures.
+`scripts/real_view.py` shows both USB cameras in Conduit, on the topics `/view/overhead/image_raw/compressed` and `/view/wrist/image_raw/compressed`, up to 5 pictures a second. For Conduit's 3D panel it sends the arm (`/robot_description`, `/tf`) and `/view/scene`, which holds the tray and the boxes and parts that the running program perceived last. With `--arm` the arm moves while its serve daemon runs. The viewer finds that daemon by itself and reads its status twice a second as a monitor, which cannot command the arm. With no daemon the panel shows the arm where the last daemon left it, or at its rest. For the arm's real shape, run the [mesh helper](https://conduit.direct/robot-shape/) of Conduit once on the same host. It can run all the time beside the loop. While a program reads a camera, the viewer sends the copies that the program leaves in memory (`real/view.py`). While no program reads it, the viewer opens the camera itself, and lets go of it within a second when a program asks for it. It runs only on idle CPU time. A script that opens a camera without `real/uvc.py` must hold the same lock: `flock /dev/shm/maker_arm_camera_<name>.lock python3 script.py`, where `<name>` is the last part of the device path. It sends through the Zenoh router of `scripts/real_router.py` on port 7448, and Conduit connects to that address with the same domain ID. A device on the interface `--net` can only read, but every device there can see the pictures.
 
 ```bash
 source /opt/ros/jazzy/setup.bash
+taskset -c 1-4,6-13 python3 scripts/real_router.py --net wlP1p1s0 &   # Thor; ROUTER_READY
 ROS_DOMAIN_ID=123 PYTHONPATH=$PWD/source:$PYTHONPATH taskset -c 1-4,6-13 \
-    .venv/bin/python scripts/real_view.py --rig rig.json --net wlP1p1s0 --arm   # Thor; VIEW_READY, at the end VIEW_OK
+    .venv/bin/python scripts/real_view.py --rig rig.json --arm   # VIEW_READY, at the end VIEW_OK
 ```
 
-To keep the viewer on, install `scripts/real_view.service` on the Jetson. It starts the viewer at every boot, without a login, and again 10 s after each end. It waits while a run is under way. The viewer ends by itself when the Wi-Fi gets a new IPv4 address, because its router refuses every device that comes in through an address it did not see at its start. The unit reads the code from `~/src/maker-arm-lab-view`. After you change the code there or the link `rig.json`, restart the unit.
+To keep both on, install the systemd user units `scripts/conduit-router.service` and `scripts/conduit-view.service` on the Jetson. They start at every boot, without a login, and again after each end. The viewer waits while a run is under way. The router ends by itself and starts again when the Wi-Fi gets a new IPv4 address, because it refuses every device that comes in through an address it did not see at its start. The units read the code from `~/src/maker-arm-lab-view`. After you change the code there or the link `rig.json`, restart the viewer.
 
 ```bash
 ln -sfn <rig.json in use> ~/data/conduit-view/rig.json
-cp scripts/real_view.service ~/.config/systemd/user/conduit-view.service
-systemctl --user daemon-reload && systemctl --user enable --now conduit-view
+cp scripts/conduit-*.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now conduit-router conduit-view
 loginctl enable-linger                 # the user's services start at boot and stay without a login
 journalctl --user -u conduit-view -f   # VIEW_READY, and a line for each camera that is lost
 ```
 
-`scripts/real_buttons.py` makes the steps of the arm's script buttons in Conduit: the services `/arm/status`, `/arm/look`, `/arm/halt`, `/arm/serve`, `/arm/go`, `/arm/home` and `/arm/confirm`. `serve`, `go` and `home` only ask. The torque or the motion starts when `confirm` follows within 30 s. `halt` works at any time, also beside a running step. What the steps say is on `/arm/state`. A step goes on when the phone or this program is gone. The services are closed to the network unless `real_view.py` runs with `--buttons`.
+`scripts/real_buttons.py` makes the steps of the arm's script buttons in Conduit: the services `/arm/status`, `/arm/look`, `/arm/halt`, `/arm/serve`, `/arm/go`, `/arm/home` and `/arm/confirm`. `serve`, `go` and `home` only ask. The torque or the motion starts when `confirm` follows within 30 s. `halt` works at any time, also beside a running step. What the steps say is on `/arm/state`. A step goes on when the phone or this program is gone. The newest line comes again every second with the time. When that clock stands still, no button works. The services are closed to the network unless `real_router.py` runs with `--buttons`.
 
-WARNING: With `--buttons`, every device on that network can move the arm, because nothing proves who presses. A button is no e-stop: a Wi-Fi loss takes `halt` away. Make sure that a person is at the e-stop from `serve` to the end of `home`.
+WARNING: With `--buttons`, every device on that network can move the arm, because nothing proves who presses. `halt` is no e-stop: the arm holds with its torque on, and a Wi-Fi loss takes the button away. In danger press the red button. Make sure that a person is at the e-stop from `serve` to the end of `home`.
 
 ```bash
 ln -sfn ~/src/maker-arm-lab/scripts/real_steps/arm.sh ~/data/conduit-view/arm
-cp scripts/real_buttons.service ~/.config/systemd/user/conduit-buttons@.service
-systemctl --user daemon-reload && systemctl --user start conduit-buttons@sim   # the simulated arm
+systemctl --user start conduit-buttons@sim   # the simulated arm
 # after a change of the link: systemctl --user restart conduit-buttons@sim
 ```
 

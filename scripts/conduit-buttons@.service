@@ -1,9 +1,10 @@
-# The buttons of scripts/real_buttons.py, as a systemd user unit. Install it as
-# conduit-buttons@.service. The name's end is the arm: conduit-buttons@sim is the simulated one.
+# The buttons of scripts/real_buttons.py, as a systemd user unit. The
+# name's end is the arm: conduit-buttons@sim is the simulated one.
 # ~/data/conduit-view/arm is a link to the arm's script in use.
 [Unit]
 Description=Conduit's buttons for the arm on %i
-After=conduit-view.service
+Wants=conduit-router.service
+After=conduit-router.service
 
 [Service]
 WorkingDirectory=%h/src/maker-arm-lab-view

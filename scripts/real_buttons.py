@@ -4,9 +4,10 @@
     ROS_DOMAIN_ID=123 PYTHONPATH=$PWD/source:$PYTHONPATH \\
         .venv/bin/python scripts/real_buttons.py --script ~/arm --arm_if sim
 
-It serves ``/arm/<step>`` (``std_srvs/Trigger``) on the router of ``real_view.py``, which lets the
+It serves ``/arm/<step>`` (``std_srvs/Trigger``) on the router of ``real_router.py``, which lets the
 network call them only with ``--buttons``. Nothing proves who presses: every device on that network
-can. A press is no e-stop. A person stands at the e-stop from ``serve`` to the end of ``home``.
+can. ``halt`` is no e-stop: the arm holds with its torque on, and a lost Wi-Fi takes the button away.
+A person stands at the red button from ``serve`` to the end of ``home``.
 
 - ``status`` and ``look`` move nothing. ``halt`` ends the motion and the arm holds. It asks nothing
   and waits for no other button.
@@ -15,7 +16,8 @@ can. A press is no e-stop. A person stands at the e-stop from ``serve`` to the e
 - One step runs at a time, one from a terminal counts too. A step is a process of its own, so a lost
   phone, or the end of this program, neither stops it nor drops the arm.
 
-What a step says goes to ``/arm/state`` and the ROS log. This program runs until SIGINT or SIGTERM.
+What a step says goes to ``/arm/state`` and the ROS log. The newest line comes again every second with
+the time, so a clock that stands still says that no button works. This program runs until SIGINT or SIGTERM.
 It prints ``BUTTONS_READY`` and exactly one ``BUTTONS_OK`` or ``BUTTONS_FAIL {reason}`` line.
 """
 
@@ -40,7 +42,11 @@ ANSWER_S = 4.0
 """For an answer with a result. Conduit gives up after 5 s."""
 QUESTION = "Type yes"
 """In the script's question before the torque comes on."""
-AT_THE_STOP = f"Is a person at the e-stop, and is the shelf clear? confirm within {CONFIRM_S:.0f} s"
+AT_THE_STOP = (
+    "Is a person at the red e-stop, and is the shelf clear? In danger press that, not halt. "
+    f"confirm within {CONFIRM_S:.0f} s"
+)
+HOLDS = "No e-stop: the arm HOLDS WITH TORQUE. In danger press the red button."
 ASKS = {"go": "The arm will MOVE and sort", "home": "The arm will MOVE to its rest and let go"}
 MOVING = "^bash [^ ]*real_steps/arm.sh (check|serve|walk|jaws|client|up|back|go|home)"
 """A running step, as ``pgrep -f`` finds it."""
@@ -88,11 +94,12 @@ class Steps:
             with self._lock:
                 self._asks = None
                 self._answer("no")
-            return self._now("halt")
+            ok, now = self._now("halt")
+            return ok, f"{HOLDS} {now}"
         with self._lock:
             if step == "confirm":
                 return self._confirm()
-            if busy := self._busy():
+            if busy := self.busy():
                 return False, busy
             self._asks = None
             if step in ASKS:
@@ -111,11 +118,11 @@ class Steps:
         self.poll()  # so that the next press finds no step that runs
         return child.returncode == 0, _last_line(log.read_text(errors="replace"))
 
-    def _busy(self) -> str:
+    def busy(self) -> str:
         if self._child is not None:
             return f"{self._step} still runs. halt ends its motion"
         seen = subprocess.run(["pgrep", "-f", MOVING], capture_output=True, check=False).stdout
-        return "a step runs in a terminal" if seen else ""
+        return "a step runs that these buttons did not start" if seen else ""
 
     def _now(self, step: str) -> tuple[bool, str]:
         """A step that ends at once, beside whatever runs."""
@@ -160,7 +167,7 @@ class Steps:
         if asks[0] == "serve":
             self._answer("yes")
             return True, "The TORQUE comes on"
-        if busy := self._busy():
+        if busy := self.busy():
             return False, busy
         self._start(asks[0])
         return True, f"{asks[0]} starts. halt ends the motion, and the arm holds"
@@ -220,10 +227,14 @@ def _run(args) -> tuple[str, int]:
     )
     server = ros.ButtonServer(STEPS, steps.press)
     try:
-        server.say(f"ready, on {args.arm_if}")
+        server.say(f"{steps.busy() or 'ready'}, on {args.arm_if}")
         print("BUTTONS_READY", flush=True)
+        beat = 0.0
         while not stop.wait(0.2):
             steps.poll()
+            if time.monotonic() > beat:
+                beat = time.monotonic() + 1.0
+                server.beat()
     finally:
         server.close()
     return "BUTTONS_OK", 0

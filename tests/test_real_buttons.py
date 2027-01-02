@@ -107,7 +107,8 @@ def test_halt_works_beside_a_step_and_takes_back_a_question(arm):
     arm.press("halt")
     assert arm.press("confirm")[0] is False
     arm.press("serve")
-    assert arm.press("halt") == (True, "the arm holds")  # before the question came
+    ok, says = arm.press("halt")  # before the question came
+    assert ok and says.startswith("No e-stop") and says.endswith("the arm holds")
     arm.hears("NO: nothing started")
     assert "torque" not in arm.did() and "go" not in arm.did()
 
@@ -115,7 +116,7 @@ def test_halt_works_beside_a_step_and_takes_back_a_question(arm):
 def test_a_step_in_a_terminal_counts(arm, monkeypatch):
     arm.press("go")
     monkeypatch.setattr(arm.module, "MOVING", f"^{sys.executable}")
-    assert arm.press("confirm") == (False, "a step runs in a terminal")
+    assert arm.press("confirm") == (False, "a step runs that these buttons did not start")
     assert arm.press("home")[0] is False and arm.did() == []
 
 

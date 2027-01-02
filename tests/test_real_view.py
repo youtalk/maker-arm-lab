@@ -157,9 +157,8 @@ def test_the_folder_goes_although_a_reader_writes_into_it():
 
 
 def _viewer(monkeypatch, tmp_path, error=None):
-    """``real_view``'s script with a fake router and no ROS, that router, and the arguments."""
+    """``real_view``'s script with no ROS, and the arguments."""
     script = load_script("real_view")
-    router = subprocess.Popen(["sleep", "60"])
 
     class Sender:
         def __init__(self, names):
@@ -179,67 +178,29 @@ def _viewer(monkeypatch, tmp_path, error=None):
     monkeypatch.setitem(sys.modules, "maker_arm_lab.real.ros", fake)
     monkeypatch.setattr(maker_arm_lab.real, "ros", fake, raising=False)
     monkeypatch.setattr(script, "stand_aside", lambda rig: None)
-    monkeypatch.setattr(script, "start_router", lambda *_: router)
     monkeypatch.setattr(script.signal, "signal", lambda *a: None)
     monkeypatch.setenv("ZENOH_CONFIG_OVERRIDE", "")
     monkeypatch.setenv("RMW_IMPLEMENTATION", "")
     rig = RigConfig(overhead_device=DEV, overhead_size=(1920, 1080), wrist_size=(640, 480))
     (tmp_path / "rig.json").write_text(rig.to_json())
-    args = script.build_parser().parse_args(["--rig", str(tmp_path / "rig.json"), "--net", "lo"])
-    return script, router, args
+    args = script.build_parser().parse_args(
+        [
+            "--rig",
+            str(tmp_path / "rig.json"),
+        ]
+    )
+    return script, args
 
 
 @pytest.mark.parametrize("fails", ["sender", "folder"])
-def test_an_error_leaves_no_router_and_no_folder(monkeypatch, tmp_path, fails):
+def test_an_error_leaves_no_folder(monkeypatch, tmp_path, fails):
     error = RuntimeError("no session") if fails == "sender" else None
-    script, router, args = _viewer(monkeypatch, tmp_path, error)
+    script, args = _viewer(monkeypatch, tmp_path, error)
     if fails == "folder":
         view.VIEW_DIR.write_text("a file in its place")
     with pytest.raises((RuntimeError, FileExistsError)):
         script._run(args)
-    assert router.poll() is not None and not view.VIEW_DIR.exists()
-
-
-def test_a_new_address_ends_the_viewer_and_a_short_loss_of_the_network_does_not(
-    monkeypatch, tmp_path, device
-):
-    """The router lets nobody in through an address that it did not see at its start."""
-    device()
-    script, router, args = _viewer(monkeypatch, tmp_path)
-    monkeypatch.setattr(script, "ros_program", lambda *_: "true")
-    seen = ["10.0.0.1", "10.0.0.1", None, "10.0.0.1", "10.0.0.2"]
-    monkeypatch.setattr(script, "address", lambda net: seen.pop(0))
-    token, code = script._run(args)
-    assert code == 1 and "has a new address, 10.0.0.1 is gone" in token
-    assert not seen and router.poll() is not None and not view.VIEW_DIR.exists()
-
-
-def test_the_address_of_an_interface():
-    address = load_script("real_view").address
-    assert address("lo") == "127.0.0.1" and address("no_such_net") is None
-
-
-def test_the_router_ends_with_a_killed_viewer():
-    code = (
-        "import importlib.util, subprocess, sys, time\n"
-        "s = importlib.util.spec_from_file_location('v', 'scripts/real_view.py')\n"
-        "v = importlib.util.module_from_spec(s); s.loader.exec_module(v)\n"
-        "c = subprocess.Popen([*v.WITH_PARENT, 'sleep', '60'])\n"
-        "print(c.pid, flush=True); time.sleep(60)"
-    )
-    viewer = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
-    child = Path("/proc", viewer.stdout.readline().strip(), "stat")
-    assert child.exists()
-    viewer.kill()
-    viewer.communicate()
-
-    def gone():
-        try:
-            return child.read_text().split()[2] == "Z"
-        except (FileNotFoundError, ProcessLookupError):
-            return True
-
-    _until(gone)
+    assert not view.VIEW_DIR.exists()
 
 
 def test_the_log_says_when_a_camera_is_lost_and_when_it_is_back(monkeypatch, capsys):
@@ -279,37 +240,6 @@ def test_a_usage_error_prints_the_fail_token():
         check=False,
     )
     assert out.returncode == 2 and out.stdout.startswith("VIEW_FAIL ")
-
-
-def test_a_device_on_the_network_can_only_read():
-    script = load_script("real_view")
-    settings = dict(s.split("=", 1) for s in script.router_config(7448, "wlan0").split(";"))
-    assert json.loads(settings["listen/endpoints"]) == ["tcp/0.0.0.0:7448"]
-    access = json.loads(settings["access_control"])
-    assert access["enabled"] and access["default_permission"] == "deny"
-    rules = {r["id"]: r for r in access["rules"]}
-    policy = next(p for p in access["policies"] if p["subjects"] == ["net"])
-    assert rules["latched"]["key_exprs"] == ["**/@adv/**"]  # no service call gets through
-    policy["rules"].remove("latched")
-    sends = [
-        m for r in policy["rules"] if "ingress" in rules[r]["flows"] for m in rules[r]["messages"]
-    ]
-    assert "declare_subscriber" in sends
-    assert not {"put", "delete", "query", "reply", "declare_queryable"} & set(sends)
-
-
-def test_the_network_presses_buttons_only_when_asked():
-    script, rules = load_script("real_view"), {}
-    for buttons in (False, True):
-        config = script.router_config(7448, "wlan0", buttons).split("access_control=")[1]
-        access = json.loads(config)
-        policy = next(p for p in access["policies"] if p["subjects"] == ["net"])
-        rules[buttons] = {r["id"]: r for r in access["rules"] if r["id"] in policy["rules"]}
-    press, offer = rules[True].pop("press"), rules[True].pop("offer")
-    assert rules[True] == rules[False]
-    assert press["key_exprs"] == ["*/arm/**"]
-    assert press["messages"] == ["query"] and press["flows"] == ["ingress"]
-    assert offer["key_exprs"] == ["*/arm/**"] and offer["flows"] == ["egress"]
 
 
 def test_the_scene_goes_from_the_perceiver_to_the_3d_panel():

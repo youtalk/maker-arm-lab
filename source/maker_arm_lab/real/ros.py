@@ -196,14 +196,16 @@ class ViewSender:
 class ButtonServer:
     """A ``std_srvs/Trigger`` service ``/arm/<name>`` for each of Conduit's buttons
     (``scripts/real_buttons.py``). ``press(name)`` gives (success, message), and several calls can
-    run at once. ``say`` publishes a line on ``/arm/state``, which a device that joins later gets
-    too, and in the ROS log. The caller handles the signals."""
+    run at once. ``say`` publishes a line with the time on ``/arm/state``, which a device that joins
+    later gets too, and in the ROS log. ``beat`` sends the newest line again with the time now. The
+    caller handles the signals."""
 
     def __init__(self, names, press):
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
         self._node = rclpy.create_node("maker_arm_buttons")
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._state = self._node.create_publisher(String, "/arm/state", latched)
+        self._line = ""
         group = ReentrantCallbackGroup()
 
         def serve(name):
@@ -226,7 +228,11 @@ class ButtonServer:
 
     def say(self, line: str) -> None:
         self._node.get_logger().info(line)
-        self._state.publish(String(data=line))
+        self._line = line
+        self.beat()
+
+    def beat(self) -> None:
+        self._state.publish(String(data=f"{time.strftime('%T')}  {self._line}"))
 
     def close(self) -> None:
         self._executor.shutdown(timeout_sec=5.0)

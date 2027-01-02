@@ -1,0 +1,20 @@
+# The Zenoh router of scripts/real_router.py for Conduit, as a systemd user unit. The viewer and the
+# buttons send through it. It starts again at once, also during a run, so that `halt` keeps its road.
+# `systemctl --user edit conduit-router` with Environment=BUTTONS=--buttons under [Service] opens the
+# buttons of scripts/real_buttons.py to the network.
+[Unit]
+Description=Conduit's Zenoh router, port 7448
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/src/maker-arm-lab-view
+Environment=PYTHONDONTWRITEBYTECODE=1 BUTTONS=
+CPUAffinity=1-4 6-13
+CPUSchedulingPolicy=idle
+ExecStart=/usr/bin/bash -c 'source /opt/ros/jazzy/setup.bash && exec /usr/bin/python3 scripts/real_router.py --net wlP1p1s0 $$BUTTONS'
+Restart=always
+RestartSec=2
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

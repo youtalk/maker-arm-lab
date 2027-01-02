@@ -2,7 +2,7 @@
 
     source /opt/ros/jazzy/setup.bash
     ROS_DOMAIN_ID=123 PYTHONPATH=$PWD/source:$PYTHONPATH \\
-        .venv/bin/python scripts/real_view.py --rig rig.json --net wlP1p1s0
+        .venv/bin/python scripts/real_view.py --rig rig.json
 
 It must never cost the loop anything. While a program holds a camera (``real.uvc.UvcReader``), this
 one sends the copies that the program leaves in memory (``real.view``). While nobody holds the
@@ -11,11 +11,8 @@ it. It runs under SCHED_IDLE, so it gets only CPU time that nobody else wants, a
 the arm's loop (``rt`` in the rig). Start it with ``taskset`` to keep it off more cores. It uses no
 GPU and commands nothing.
 
-It starts its own Zenoh router on ``--port``, the address for Conduit. The default is not 7447,
-where other ROS nodes look for a router. Devices on the network interface ``--net`` can only read:
-the router drops what they publish or call (``router_config``). It knows no other router, and it
-ends with this program. ``--buttons`` also lets them call ``/arm/...``, the services of
-``real_buttons.py``.
+It sends to the Zenoh router of ``real_router.py`` on ``--port``, the address for Conduit. That
+router keeps running when this program ends.
 
 The topics are ``/view/overhead/image_raw/compressed`` and ``/view/wrist/image_raw/compressed``
 (JPEG, up to 5 a second). ``/view/scene`` holds the tray, the boxes and the parts as the running
@@ -23,21 +20,16 @@ program perceived them last, for Conduit's 3D panel. ``/robot_description`` and 
 arm, through ``robot_state_publisher``. With ``--arm`` the arm moves while its serve daemon runs: the
 viewer reads the daemon's status twice a second, as a monitor, which cannot command it.
 
-It runs until SIGINT, SIGTERM, the end of the router, or a new IPv4 address of ``--net``: the router
-knows only the addresses of its start, and a device that comes in through another one gets nothing.
-It prints ``VIEW_READY`` and exactly one ``VIEW_OK {sent}`` or ``VIEW_FAIL {reason}`` line.
-``scripts/real_view.service`` starts it with the Jetson and again after each end.
+It runs until SIGINT or SIGTERM. It prints ``VIEW_READY`` and exactly one ``VIEW_OK {sent}`` or
+``VIEW_FAIL {reason}`` line. ``scripts/conduit-view.service`` starts it with the Jetson.
 """
 
 import argparse
-import fcntl
 import itertools
 import json
 import math
 import os
 import signal
-import socket
-import struct
 import subprocess
 import sys
 import threading
@@ -80,50 +72,9 @@ class TokenArgumentParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     p = TokenArgumentParser(description=__doc__)
     p.add_argument("--rig", required=True)
-    p.add_argument("--net", required=True, help="the network interface of the devices that watch")
     p.add_argument("--arm", action="store_true", help="move the arm as the serve daemon says")
-    p.add_argument(
-        "--buttons", action="store_true", help="let the network press real_buttons.py's buttons"
-    )
     p.add_argument("--port", type=int, default=7448, help="of the Zenoh router")
     return p
-
-
-def router_config(port: int, net: str, buttons: bool = False) -> str:
-    """rmw_zenoh's ``ZENOH_CONFIG_OVERRIDE`` for the router: this host may do everything, a device on
-    ``net`` may look for topics and receive them, and everything else is refused. With ``buttons``
-    it may also call the services ``/arm/...`` (``real_buttons.py``)."""
-    everything = ["put", "delete", "declare_subscriber", "query", "reply", "declare_queryable",
-                  "liveliness_token", "liveliness_query", "declare_liveliness_subscriber"]  # fmt: skip
-    asks = ["declare_subscriber", "liveliness_token", "liveliness_query",
-            "declare_liveliness_subscriber"]  # fmt: skip
-    # ``**`` leaves out names that begin with @: rmw_zenoh's graph, and its store of latched topics.
-    # A service call is a query too, so the network gets no query but the store's.
-    store = ["**/@adv/**"]
-    keys = ["**", "@ros2_lv/**", *store]
-    rule = lambda name, messages, *flows, keys=keys: {
-        "id": name, "messages": messages, "flows": flows, "permission": "allow", "key_exprs": keys,
-    }  # fmt: skip
-    reads = ["ask", "latched", "receive"]
-    access = {
-        "enabled": True,
-        "default_permission": "deny",
-        "rules": [
-            rule("all", everything, "ingress", "egress"),
-            rule("ask", asks, "ingress"),
-            rule("latched", ["query"], "ingress", keys=store),
-            rule("receive", ["put", "delete", "reply", "liveliness_token"], "egress"),
-            rule("press", ["query"], "ingress", keys=["*/arm/**"]),  # the * is the domain
-            # A device that is not told of the service sends its first call and no other.
-            rule("offer", ["declare_queryable"], "egress", keys=["*/arm/**"]),
-        ],
-        "subjects": [{"id": "host", "interfaces": ["lo"]}, {"id": "net", "interfaces": [net]}],
-        "policies": [
-            {"rules": ["all"], "subjects": ["host"]},
-            {"rules": [*reads, "press", "offer"] if buttons else reads, "subjects": ["net"]},
-        ],
-    }
-    return f'listen/endpoints=["tcp/0.0.0.0:{port}"];access_control={json.dumps(access)}'
 
 
 WITH_PARENT = ("setpriv", "--pdeathsig", "TERM")
@@ -141,32 +92,6 @@ def end(child: subprocess.Popen) -> None:
 def ros_program(package: str, name: str) -> Path:
     prefixes = os.environ["AMENT_PREFIX_PATH"].split(":")
     return next(p for d in prefixes if (p := Path(d, "lib", package, name)).exists())
-
-
-def address(net: str) -> str | None:
-    """The IPv4 address of the network interface ``net``, or None while it has none."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as any_socket:
-        try:
-            got = fcntl.ioctl(any_socket, 0x8915, struct.pack("256s", net.encode()))  # SIOCGIFADDR
-        except OSError:
-            return None
-    return socket.inet_ntoa(got[20:24])
-
-
-def start_router(port: int, net: str, buttons: bool = False) -> subprocess.Popen:
-    """The router, once it listens. It inherits the scheduling and the cores of this process."""
-    env = os.environ | {"ZENOH_CONFIG_OVERRIDE": router_config(port, net, buttons)}
-    exe = ros_program("rmw_zenoh_cpp", "rmw_zenohd")
-    router = subprocess.Popen([*WITH_PARENT, exe], env=env, stdout=sys.stderr)
-    for _ in range(100):
-        time.sleep(0.1)
-        if router.poll() is not None:
-            break
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", port)) == 0:
-                return router
-    router.kill()
-    raise RuntimeError(f"the Zenoh router does not listen on port {port}")
 
 
 def describe_robot(rig, folder: Path) -> Path:
@@ -405,11 +330,7 @@ def _run(args) -> tuple[str, int]:
         Camera("overhead", rig.overhead_device, rig.overhead_size),
         Camera("wrist", rig.wrist_device, rig.wrist_size),
     ]
-    at = address(args.net)
-    if at is None:
-        raise ValueError(f"the network interface {args.net!r} has no IPv4 address")
-    router = start_router(args.port, args.net, args.buttons)
-    sender, threads, robot, reason = None, [], None, None
+    sender, threads, robot = None, [], None
     try:
         os.environ["ZENOH_CONFIG_OVERRIDE"] = (
             f'mode="client";connect/endpoints=["tcp/127.0.0.1:{args.port}"]'
@@ -429,23 +350,16 @@ def _run(args) -> tuple[str, int]:
             threads.append(threading.Thread(target=target, args=arguments))
             threads[-1].start()
         print("VIEW_READY", flush=True)
-        while reason is None and not stop.wait(1.0):
-            if router.poll() is not None:
-                reason = f"the router ended ({router.poll()})"
-            elif address(args.net) not in (at, None):  # None: the Wi-Fi is away for a moment
-                reason = f"{args.net} has a new address, {at} is gone"
-    finally:  # an error too leaves no router and no folder behind
+        stop.wait()
+    finally:  # an error too leaves no folder behind
         stop.set()
         for t in threads:
             t.join(timeout=3.0)
         view.remove_folder()
         if sender is not None:
             sender.close()
-        for child in (robot, router):
-            if child is not None:
-                end(child)
-    if reason is not None:
-        return "VIEW_FAIL " + json.dumps({"reason": reason, "sent": sent}), 1
+        if robot is not None:
+            end(robot)
     return "VIEW_OK " + json.dumps({"sent": sent}), 0
 
 
