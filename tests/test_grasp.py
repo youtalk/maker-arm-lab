@@ -1,6 +1,7 @@
 """Grasp synthesis on part geometry (design section 7.1) and the open-jaw landing model."""
 
 import math
+import random
 
 import pytest
 import torch
@@ -149,6 +150,32 @@ def test_polygon_distance_is_the_gap_or_minus_the_overlap():
     assert grasp.polygon_distance(unit, diagonal) == pytest.approx(math.sqrt(2.0))
     overlap = [(0.5, 0.5), (1.5, 0.5), (1.5, 1.5), (0.5, 1.5)]
     assert grasp.polygon_distance(unit, overlap) == pytest.approx(-0.5)
+
+
+def _random_tray(seed: int, parked: int = 6):
+    """A tray of random parts, some on top of each other, and slots with no part far away."""
+    rng, n = random.Random(seed), 2 + seed % 9
+    size = [
+        _size(parts.make_part("brick", *rng.choice([(1, 2), (2, 2), (2, 4)]))) for _ in range(n)
+    ]
+    at = [[rng.uniform(0.12, 0.30), rng.uniform(-0.11, 0.11), rng.uniform(0, 0.03)] for _ in size]
+    turn = [[math.cos(a), 0.0, 0.0, math.sin(a)] for a in (rng.uniform(0, math.pi) for _ in size)]
+    size += [_size(BRICK)] * parked
+    at, turn = at + [[3.0, 0.0, 1.0]] * parked, turn + [[1.0, 0.0, 0.0, 0.0]] * parked
+    mask = torch.tensor([True] * n + [False] * parked)
+    return torch.stack(size), torch.tensor(at), torch.tensor(turn), mask
+
+
+def test_what_is_far_away_is_left_out_and_changes_no_grasp(monkeypatch):
+    """The choice of a target held the real arm for 0.08 to 0.22 s, nearly all of it the distances to
+    walls and neighbors that no finger comes near (2027-01-01)."""
+    walls, counted, distance = grasp.tray_walls(16.0), [], grasp.polygon_distance
+    monkeypatch.setattr(grasp, "polygon_distance", lambda *a: counted.append(1) or distance(*a))
+    heaps = [_random_tray(seed) for seed in range(60)]
+    quick, asked = [grasp.rank_grasps(*heap, walls=walls) for heap in heaps], len(counted)
+    monkeypatch.setattr(grasp, "boxes_gap", lambda a, b: -math.inf)  # leaves nothing out
+    assert quick == [grasp.rank_grasps(*heap, walls=walls) for heap in heaps]
+    assert sum(len(ranked) for ranked in quick) > 300 and asked < (len(counted) - asked) / 3
 
 
 def _neighbors(*rows):
