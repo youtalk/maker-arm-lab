@@ -2,7 +2,7 @@
 
     source /opt/ros/jazzy/setup.bash
     ROS_DOMAIN_ID=123 PYTHONPATH=$PWD/source:$PYTHONPATH \\
-        .venv/bin/python scripts/real_view.py --rig rig.json --net wlP1p1s0
+        .venv/bin/python scripts/real_view.py --rig rig.json
 
 It must never cost the loop anything. While a program holds a camera (``real.uvc.UvcReader``), this
 one sends the copies that the program leaves in memory (``real.view``). While nobody holds the
@@ -11,25 +11,25 @@ it. It runs under SCHED_IDLE, so it gets only CPU time that nobody else wants, a
 the arm's loop (``rt`` in the rig). Start it with ``taskset`` to keep it off more cores. It uses no
 GPU and commands nothing.
 
-It starts its own Zenoh router on ``--port``, the address for Conduit. The default is not 7447,
-where other ROS nodes look for a router. Devices on the network interface ``--net`` can only read:
-the router drops what they publish or call (``router_config``). It knows no other router, and it
-ends with this program.
+It sends to the Zenoh router on ``--port``, the address for Conduit. That router is a program of its
+own (``router`` of ``maker_arm_remote`` in maker_arm_ros2) and keeps running when this one ends.
 
 The topics are ``/view/overhead/image_raw/compressed`` and ``/view/wrist/image_raw/compressed``
 (JPEG, up to 5 a second). ``/view/scene`` holds the tray, the boxes and the parts as the running
 program perceived them last, for Conduit's 3D panel. ``/robot_description`` and ``/tf`` hold the
-arm, through ``robot_state_publisher``. With ``--cli`` the arm moves: the viewer reads the serve
-daemon's status twice a second, as a monitor, which cannot command it. It runs until SIGINT, SIGTERM or the end of the router. It prints
-``VIEW_READY`` and exactly one ``VIEW_OK {sent}`` or ``VIEW_FAIL {reason}`` line.
+arm, through ``robot_state_publisher``. With ``--arm`` the arm moves while its serve daemon runs: the
+viewer reads the daemon's status twice a second, as a monitor, which cannot command it.
+
+It runs until SIGINT or SIGTERM. It prints ``VIEW_READY`` and exactly one ``VIEW_OK {sent}`` or
+``VIEW_FAIL {reason}`` line. ``scripts/conduit-view.service`` starts it with the Jetson.
 """
 
 import argparse
+import itertools
 import json
 import math
 import os
 import signal
-import socket
 import subprocess
 import sys
 import threading
@@ -51,6 +51,9 @@ STATUS_S = 0.5
 """Between two reads of the daemon's status, and ``NO_DAEMON_S`` while there is none. Each read is a
 process here and a new connection and thread in the daemon, so they stay rare."""
 NO_DAEMON_S = 2.0
+REST = 'STATUS {"q": [0, -0.156, 0.149, 0, 0, 0, 0]}'
+"""What the daemon says at the arm's rest (``REST`` in ``real_steps/arm.sh``), shown before the first
+read."""
 DESK = "desk"
 """The frame of the scene: the arm's base frame, with its heights counted from the desk."""
 CLASS_COLORS = {
@@ -69,42 +72,9 @@ class TokenArgumentParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     p = TokenArgumentParser(description=__doc__)
     p.add_argument("--rig", required=True)
-    p.add_argument("--net", required=True, help="the network interface of the devices that watch")
-    p.add_argument("--cli", default="", help="maker-arm-cli of the serve daemon's build")
+    p.add_argument("--arm", action="store_true", help="move the arm as the serve daemon says")
     p.add_argument("--port", type=int, default=7448, help="of the Zenoh router")
     return p
-
-
-def router_config(port: int, net: str) -> str:
-    """rmw_zenoh's ``ZENOH_CONFIG_OVERRIDE`` for the router: this host may do everything, a device on
-    ``net`` may look for topics and receive them, and everything else is refused."""
-    everything = ["put", "delete", "declare_subscriber", "query", "reply", "declare_queryable",
-                  "liveliness_token", "liveliness_query", "declare_liveliness_subscriber"]  # fmt: skip
-    asks = ["declare_subscriber", "liveliness_token", "liveliness_query",
-            "declare_liveliness_subscriber"]  # fmt: skip
-    # ``**`` leaves out names that begin with @: rmw_zenoh's graph, and its store of latched topics.
-    # A service call is a query too, so the network gets no query but the store's.
-    store = ["**/@adv/**"]
-    keys = ["**", "@ros2_lv/**", *store]
-    rule = lambda name, messages, *flows, keys=keys: {
-        "id": name, "messages": messages, "flows": flows, "permission": "allow", "key_exprs": keys,
-    }  # fmt: skip
-    access = {
-        "enabled": True,
-        "default_permission": "deny",
-        "rules": [
-            rule("all", everything, "ingress", "egress"),
-            rule("ask", asks, "ingress"),
-            rule("latched", ["query"], "ingress", keys=store),
-            rule("receive", ["put", "delete", "reply", "liveliness_token"], "egress"),
-        ],
-        "subjects": [{"id": "host", "interfaces": ["lo"]}, {"id": "net", "interfaces": [net]}],
-        "policies": [
-            {"rules": ["all"], "subjects": ["host"]},
-            {"rules": ["ask", "latched", "receive"], "subjects": ["net"]},
-        ],
-    }
-    return f'listen/endpoints=["tcp/0.0.0.0:{port}"];access_control={json.dumps(access)}'
 
 
 WITH_PARENT = ("setpriv", "--pdeathsig", "TERM")
@@ -122,24 +92,6 @@ def end(child: subprocess.Popen) -> None:
 def ros_program(package: str, name: str) -> Path:
     prefixes = os.environ["AMENT_PREFIX_PATH"].split(":")
     return next(p for d in prefixes if (p := Path(d, "lib", package, name)).exists())
-
-
-def start_router(port: int, net: str) -> subprocess.Popen:
-    """The router, once it listens. It inherits the scheduling and the cores of this process."""
-    if net not in (name for _, name in socket.if_nameindex()):
-        raise ValueError(f"this host has no network interface {net!r}")
-    env = os.environ | {"ZENOH_CONFIG_OVERRIDE": router_config(port, net)}
-    exe = ros_program("rmw_zenoh_cpp", "rmw_zenohd")
-    router = subprocess.Popen([*WITH_PARENT, exe], env=env, stdout=sys.stderr)
-    for _ in range(100):
-        time.sleep(0.1)
-        if router.poll() is not None:
-            break
-        with socket.socket() as probe:
-            if probe.connect_ex(("127.0.0.1", port)) == 0:
-                return router
-    router.kill()
-    raise RuntimeError(f"the Zenoh router does not listen on port {port}")
 
 
 def describe_robot(rig, folder: Path) -> Path:
@@ -209,22 +161,46 @@ def joint_angles(line: str, zeros) -> list[float]:
     return [a + b for a, b in zip(q, (*zeros, 0.0))]
 
 
-def watch_arm(rig, cli: str, sender, stop: threading.Event) -> None:
+def status_command(interface: str, proc: Path = Path("/proc")) -> list[str] | None:
+    """The command that reads the status of the serve daemon on ``interface``, with that daemon's own
+    binary and socket, or None while no such daemon runs."""
+    for entry in proc.glob("[0-9]*"):
+        try:
+            argv = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
+        except OSError:  # it ended
+            continue
+        if Path(argv[0]).name != "maker-arm-cli" or argv[1:2] != ["serve"]:
+            continue
+        options = dict(itertools.pairwise(argv[2:]))
+        if options.get("--interface") == interface:
+            socket_path = ["--socket", options["--socket"]] if "--socket" in options else []
+            binary = str((entry / "exe").resolve())
+            return [binary, "status", "--interface", interface, *socket_path]
+    return None
+
+
+def watch_arm(rig, sender, stop: threading.Event) -> None:
+    """Send the arm's joint angles. With no daemon they are the last ones, or its rest: a device that
+    joins then still gets the whole arm. Nobody knows whether a hand moved it since."""
     from maker_arm_lab.assets.urdf_prep import ARM_JOINT_NAMES, GRIPPER_JOINT_NAMES
 
     names = (*ARM_JOINT_NAMES, GRIPPER_JOINT_NAMES[0])
-    wait_s = 0.0
+    wait_s, command, q = 0.0, None, joint_angles(REST, rig.zeros)
     while not stop.wait(wait_s):
         wait_s = NO_DAEMON_S
         try:
-            out = subprocess.run(
-                [cli, "status", "--interface", rig.can_interface],
-                capture_output=True, text=True, timeout=2.0, check=False,
-            )  # fmt: skip
-            if out.returncode == 0:
-                sender.send_joints(names, joint_angles(out.stdout, rig.zeros))
-                wait_s = STATUS_S
+            command = command or status_command(rig.can_interface)
+            if command is not None:
+                out = subprocess.run(
+                    command, capture_output=True, text=True, timeout=2.0, check=False
+                )
+                if out.returncode == 0:
+                    q, wait_s = joint_angles(out.stdout, rig.zeros), STATUS_S
+                else:
+                    command = None  # that daemon ended
+            sender.send_joints(names, q)
         except Exception:  # noqa: BLE001 -- the next read goes on
+            command = None
             traceback.print_exc()
 
 
@@ -342,6 +318,7 @@ def _run(args) -> tuple[str, int]:
     stand_aside(rig)
     import cv2
 
+    os.environ["RMW_IMPLEMENTATION"] = "rmw_zenoh_cpp"  # rclpy's import loads the one named here
     from maker_arm_lab.real import ros
 
     cv2.setNumThreads(1)
@@ -353,10 +330,8 @@ def _run(args) -> tuple[str, int]:
         Camera("overhead", rig.overhead_device, rig.overhead_size),
         Camera("wrist", rig.wrist_device, rig.wrist_size),
     ]
-    router = start_router(args.port, args.net)
     sender, threads, robot = None, [], None
     try:
-        os.environ["RMW_IMPLEMENTATION"] = "rmw_zenoh_cpp"
         os.environ["ZENOH_CONFIG_OVERRIDE"] = (
             f'mode="client";connect/endpoints=["tcp/127.0.0.1:{args.port}"]'
         )
@@ -369,27 +344,22 @@ def _run(args) -> tuple[str, int]:
         )
         jobs = [(watch, (camera, sender.send, stop, sent)) for camera in cameras]
         jobs.append((watch_scene, (rig, sender, stop)))
-        if args.cli:
-            jobs.append((watch_arm, (rig, args.cli, sender, stop)))
+        if args.arm:
+            jobs.append((watch_arm, (rig, sender, stop)))
         for target, arguments in jobs:
             threads.append(threading.Thread(target=target, args=arguments))
             threads[-1].start()
         print("VIEW_READY", flush=True)
-        while not stop.wait(1.0) and router.poll() is None:
-            pass
-        ended = router.poll()
-    finally:  # an error too leaves no router and no folder behind
+        stop.wait()
+    finally:  # an error too leaves no folder behind
         stop.set()
         for t in threads:
             t.join(timeout=3.0)
         view.remove_folder()
         if sender is not None:
             sender.close()
-        for child in (robot, router):
-            if child is not None:
-                end(child)
-    if ended is not None:
-        return "VIEW_FAIL " + json.dumps({"reason": f"the router ended ({ended})", "sent": sent}), 1
+        if robot is not None:
+            end(robot)
     return "VIEW_OK " + json.dumps({"sent": sent}), 0
 
 

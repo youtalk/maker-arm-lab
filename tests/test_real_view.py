@@ -156,15 +156,19 @@ def test_the_folder_goes_although_a_reader_writes_into_it():
     view.remove_folder()  # none is fine
 
 
-@pytest.mark.parametrize("fails", ["sender", "folder"])
-def test_an_error_leaves_no_router_and_no_folder(monkeypatch, tmp_path, fails):
+def _viewer(monkeypatch, tmp_path, error=None):
+    """``real_view``'s script with no ROS, and the arguments."""
     script = load_script("real_view")
-    router = subprocess.Popen(["sleep", "60"])
 
     class Sender:
         def __init__(self, names):
-            if fails == "sender":
-                raise RuntimeError("no session")
+            if error is not None:
+                raise error
+
+        def send(self, *_):
+            pass
+
+        send_scene = send
 
         def close(self):
             pass
@@ -174,22 +178,32 @@ def test_an_error_leaves_no_router_and_no_folder(monkeypatch, tmp_path, fails):
     monkeypatch.setitem(sys.modules, "maker_arm_lab.real.ros", fake)
     monkeypatch.setattr(maker_arm_lab.real, "ros", fake, raising=False)
     monkeypatch.setattr(script, "stand_aside", lambda rig: None)
-    monkeypatch.setattr(script, "start_router", lambda port, net: router)
     monkeypatch.setattr(script.signal, "signal", lambda *a: None)
     monkeypatch.setenv("ZENOH_CONFIG_OVERRIDE", "")
     monkeypatch.setenv("RMW_IMPLEMENTATION", "")
-    if fails == "folder":
-        view.VIEW_DIR.write_text("a file in its place")
     rig = RigConfig(overhead_device=DEV, overhead_size=(1920, 1080), wrist_size=(640, 480))
     (tmp_path / "rig.json").write_text(rig.to_json())
+    args = script.build_parser().parse_args(
+        [
+            "--rig",
+            str(tmp_path / "rig.json"),
+        ]
+    )
+    return script, args
+
+
+@pytest.mark.parametrize("fails", ["sender", "folder"])
+def test_an_error_leaves_no_folder(monkeypatch, tmp_path, fails):
+    error = RuntimeError("no session") if fails == "sender" else None
+    script, args = _viewer(monkeypatch, tmp_path, error)
+    if fails == "folder":
+        view.VIEW_DIR.write_text("a file in its place")
     with pytest.raises((RuntimeError, FileExistsError)):
-        script._run(
-            script.build_parser().parse_args(["--rig", str(tmp_path / "rig.json"), "--net", "lo"])
-        )
-    assert router.poll() is not None and not view.VIEW_DIR.exists()
+        script._run(args)
+    assert not view.VIEW_DIR.exists()
 
 
-def test_the_router_ends_with_a_killed_viewer():
+def test_a_child_ends_with_a_killed_viewer():
     code = (
         "import importlib.util, subprocess, sys, time\n"
         "s = importlib.util.spec_from_file_location('v', 'scripts/real_view.py')\n"
@@ -251,23 +265,6 @@ def test_a_usage_error_prints_the_fail_token():
     assert out.returncode == 2 and out.stdout.startswith("VIEW_FAIL ")
 
 
-def test_a_device_on_the_network_can_only_read():
-    script = load_script("real_view")
-    settings = dict(s.split("=", 1) for s in script.router_config(7448, "wlan0").split(";"))
-    assert json.loads(settings["listen/endpoints"]) == ["tcp/0.0.0.0:7448"]
-    access = json.loads(settings["access_control"])
-    assert access["enabled"] and access["default_permission"] == "deny"
-    rules = {r["id"]: r for r in access["rules"]}
-    policy = next(p for p in access["policies"] if p["subjects"] == ["net"])
-    assert rules["latched"]["key_exprs"] == ["**/@adv/**"]  # no service call gets through
-    policy["rules"].remove("latched")
-    sends = [
-        m for r in policy["rules"] if "ingress" in rules[r]["flows"] for m in rules[r]["messages"]
-    ]
-    assert "declare_subscriber" in sends
-    assert not {"put", "delete", "query", "reply", "declare_queryable"} & set(sends)
-
-
 def test_the_scene_goes_from_the_perceiver_to_the_3d_panel():
     script = load_script("real_view")
     part = Detection((0.2, 0.05, 0.01), (1.0, 0.0, 0.0, 0.0), (0.0318, 0.0158, 0.0096), "wide", 0)
@@ -282,6 +279,54 @@ def test_the_scene_goes_from_the_perceiver_to_the_3d_panel():
     assert tuple(drawn[3]["pos"]) == part.centre and tuple(drawn[3]["size"]) == part.size
     assert [s["text"] for s in drawn if "text" in s] == ["A", "wide"]
     assert set(script.CLASS_COLORS) == set(PART_CLASSES)
+
+
+def test_the_status_comes_from_the_running_daemon_with_its_own_socket(tmp_path):
+    command = lambda: load_script("real_view").status_command("can4", tmp_path)
+    for pid, line in {
+        "1": "zsh -c pgrep maker-arm-cli serve --interface can4",
+        "2": "/opt/a/maker-arm-cli serve --interface sim --socket /s/sim",
+        "3": "/opt/a/maker-arm-cli status --interface can4",
+    }.items():
+        (tmp_path / pid).mkdir()
+        (tmp_path / pid / "cmdline").write_text(line.replace(" ", "\0") + "\0")
+    (tmp_path / "4").mkdir()  # a process that just ended has no command line
+    assert command() is None
+    (tmp_path / "4" / "cmdline").write_text("maker-arm-cli\0serve\0--interface\0can4\0")
+    exe = [f"{tmp_path}/4/exe", "status", "--interface", "can4"]
+    assert command() == exe
+    (tmp_path / "4" / "cmdline").write_text(
+        "/opt/b/maker-arm-cli\0serve\0--rt\0--interface\0can4\0--socket\0/s/can4.sock\0"
+    )
+    assert command() == [*exe, "--socket", "/s/can4.sock"]
+
+
+def test_the_arm_stays_in_the_panel_when_its_daemon_ends(monkeypatch):
+    script, stop, sent = load_script("real_view"), threading.Event(), []
+    monkeypatch.setattr(script, "STATUS_S", 0.0)
+    monkeypatch.setattr(script, "NO_DAEMON_S", 0.0)
+    says = lambda line: ["sh", "-c", f"echo '{line}'"]
+    daemons = [None, says('STATUS {"q": [1, 1, 1, 1, 1, 1, 0.02]}'), ["false"], None]
+    monkeypatch.setattr(script, "status_command", lambda can: daemons.pop(0))
+
+    class Sender:
+        def send_joints(self, names, q):
+            sent.append(q)
+            if len(sent) == 1:
+                return
+            # The running daemon's command is kept, so its end is one failed read.
+            if len(sent) == 2:
+                monkeypatch.setattr(
+                    script.subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=1)
+                )
+            if not daemons:
+                stop.set()
+
+    zeros = (0.0, 0.1, 0.0, 0.0, 0.0, 0.0)
+    script.watch_arm(types.SimpleNamespace(can_interface="can4", zeros=zeros), Sender(), stop)
+    assert sent[0] == pytest.approx([0, -0.056, 0.149, 0, 0, 0, 0])
+    assert len(sent) >= 4
+    assert all(q == pytest.approx([1, 1.1, 1, 1, 1, 1, 0.02]) for q in sent[1:])
 
 
 def test_the_arm_is_drawn_at_its_true_angles():
