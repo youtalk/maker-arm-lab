@@ -256,9 +256,11 @@ class Worker:
 
     def _read(self, found: list[dict], region, wide) -> dict:
         """The ``parts`` reply from the trained reader's ``found`` (``reader.Reader``). A part that
-        leans on another, or that the camera sees less than half of, is ``buried``: no place to take
-        it by yet, and a later look finds it level. The rig has a box for each of
-        ``proto.PART_CLASSES``, and a part of another kind goes by its outline."""
+        the camera sees less than half of is ``buried``: no place to take it by yet, and a later look
+        sees more of it. One that is read as leaning counts as level, as with the segmenter: the
+        network read 3 of 4 bricks on their side so on the first arm's rig, and the arm took all
+        four. The rig has a box for each of ``proto.PART_CLASSES``, and a part of another kind goes
+        by its outline."""
         detections, outside, buried = [], [], []
         for p in found:
             xy, size = p["centre"][:2], p["size"]
@@ -266,7 +268,7 @@ class Worker:
                 continue
             if not rules.in_region(xy, region):
                 outside.append(xy)
-            elif p["lean"] > reader.LEAN_MAX or p["seen"] < READER_SEEN_MIN:
+            elif p["seen"] < READER_SEEN_MIN:
                 buried.append(xy)
             else:
                 half = p["yaw"] / 2

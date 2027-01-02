@@ -409,8 +409,8 @@ def test_touching_parts_each_give_one_detection():
 
 
 def test_the_trained_reader_answers_parts():
-    """With a reader the segmenter is not asked for the parts, and a leaning or buried one is named
-    beside the detections."""
+    """With a reader the segmenter is not asked for the parts, and a buried one is named beside the
+    detections."""
 
     class FakeReader:
         def parts(self, rgb, k, rot, pos, floor_z):
@@ -421,8 +421,7 @@ def test_the_trained_reader_answers_parts():
             return [
                 one,
                 one | {"kind": "plate", "size": [0.0318, 0.0078, 0.0032]},
-                one | {"state": "tilted", "lean": 0.9},
-                one | {"state": "tilted", "lean": 0.6},  # not sure of it: a level part
+                one | {"state": "tilted", "lean": 0.9},  # so the network reads a brick on its side
                 one | {"seen": 0.2},
                 one | {"centre": [x + 1.0, y, floor_z]},
             ]
@@ -435,4 +434,4 @@ def test_the_trained_reader_answers_parts():
         proto.validate_detection(d)
     assert [d["cls"] for d in reply["detections"]] == ["wide", "narrow", "wide"]
     assert reply["detections"][0]["quat"] == pytest.approx([math.cos(0.2), 0, 0, math.sin(0.2)])
-    assert len(reply["buried"]) == 2 and reply["outside"] == []
+    assert len(reply["buried"]) == 1 and reply["outside"] == []

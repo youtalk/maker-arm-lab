@@ -207,14 +207,12 @@ def _share(logits: np.ndarray, i: int) -> float:
 STUD_M, CLEARANCE_M, LAYER_M = 0.008, 0.0002, 0.0096
 SNAP_M = 0.003
 """How far a size may be from a brick's to be taken for it: all three sides together."""
-_BRICKS = [(n, w, h) for w in (1, 2, 4) for n in range(w, 9) for h in (1 / 3, 1, 2, 3, 5)]
+_LENGTHS = (1, 2, 3, 4, 6, 8)  # no brick is 5 or 7 studs long
+_BRICKS = [(n, w, h) for w in (1, 2, 4) for n in _LENGTHS if n >= w for h in (1 / 3, 1, 2, 3, 5)]
 BRICKS_M = np.array(
     [(n * STUD_M - CLEARANCE_M, w * STUD_M - CLEARANCE_M, h * LAYER_M) for n, w, h in _BRICKS]
 )
 """(length, width, height) of the plates and the box bricks on their base."""
-LEAN_MAX = 0.8  # INITIAL: the reader's scores on the rig's pictures measure it
-"""From which ``lean`` on a part counts as tilted. In the rig's soft pictures the studs hardly show,
-and the network then often takes a level brick for a tilted one, but is not sure of it."""
 SCORE_MIN = 0.5
 """The least score of a part on the rig. In 16 looks at 77 bricks on the first arm's rig the mean of
 two networks found 74 of them within 10 mm, and two that were not there (2027-01-02)."""
@@ -239,10 +237,29 @@ def snap(size) -> list[float]:
     return [float(v) for v in best]
 
 
+TWO_WIDE_M = (0.0158, 0.0096)
+"""The width and the height of a brick two studs wide that lies flat."""
+
+
+def laid_flat(size) -> list[float]:
+    """The size of a brick two studs wide as if it lay flat, also where it is read on its side or in
+    between, and any other size as it is.
+
+    The rig's soft pictures do not tell the two apart: the two networks read 5 of 8 bricks on their
+    side right there, and some flat ones in between (2027-01-02). So the jaws come down open for the
+    wider of the two, and the loop's ``close_on`` shuts them further on a brick on its side. All five
+    grips that were surely of such a brick in the last runs of 2027-01-01 held that way."""
+    length, width, height = size
+    if not 0.0086 < min(width, height) <= max(width, height) < 0.0172:
+        return list(size)  # one stud wide, a plate, a tall or a four wide brick
+    if abs(width + height - sum(TWO_WIDE_M)) > SNAP_M or length < TWO_WIDE_M[0] - SNAP_M:
+        return list(size)
+    return [length, *TWO_WIDE_M]
+
+
 def settle(part: dict) -> None:
-    """Give a level part of ``decode`` its true size, and put it on the floor if it is read near
-    it."""
-    part["size"] = snap(part["size"])
+    """Give a part of ``decode`` its true size, and put it on the floor if it is read near it."""
+    part["size"] = snap(laid_flat(part["size"]))
     half = part["size"][2] / 2
     if abs(part["centre"][2] - half) < SETTLE_M:
         part["centre"][2] = half
@@ -272,7 +289,7 @@ class Reader:
 
     def parts(self, rgb: np.ndarray, k, rot, pos, floor_z: float) -> list[dict]:
         """``decode``'s parts of the (H, W, 3) uint8 ``rgb``, their sizes snapped and their centres
-        in the base frame. A level part that is read near the floor lies on it."""
+        in the base frame. A part that is read near the floor lies on it."""
         import torch
 
         view = rectify(rgb, view_homography(k, rot, pos, floor_z))
@@ -283,7 +300,6 @@ class Reader:
         ):
             found = decode(mean([one(x) for one in self.nets]), self.score_min)[0]
         for p in found:
-            if p["lean"] <= LEAN_MAX:
-                settle(p)
+            settle(p)
             p["centre"][2] += floor_z
         return found
