@@ -171,6 +171,7 @@ SERVED_PI05_SWITCHES = {
     "up_limit": 120,
     "close_on": True,
     "grip_guard": True,
+    "look_pose": True,
     "square_above": 0.080,
     "scripted_rake": False,
 }
@@ -186,7 +187,8 @@ stow. One held for ``up_limit`` steps in a row and not 5 cm up, 8 s at half pace
 ``close_on`` grips a brick that lies on its long side, 10 mm between the jaws and not 12.
 ``grip_guard`` keeps a part that the policy would let go on its way up: with white and clear bricks,
 40 % of them turned over or on a side, 189 of 200 parts went into the right box with it and 184
-without, in 200 tries and not 222. No rake: with no grip possible the loop would sweep the closed
+without, in 200 tries and not 222. ``look_pose``: a run with nothing left to take ends on a look
+from where the arm hides nothing. No rake: with no grip possible the loop would sweep the closed
 jaws along the desk, which no real arm has done yet."""
 PI05_FORWARD_S = 0.9
 """What a refill of the pi0.5 queue may add to a tick. It runs up to two forwards, because a still

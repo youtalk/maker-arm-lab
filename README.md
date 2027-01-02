@@ -492,7 +492,7 @@ uv run python scripts/real_episode_sheet.py --seed 20265000 --episode 0 \
 maker-arm-cli serve --interface can0 --profile PROFILE --dynamics MODEL --gripper_map=A,B   # SERVE_READY
 echo '[{"hold": 1.0}]' > hold.json
 maker-arm-cli run --interface can0 --plan hold.json --profile PROFILE --marks walk.marks.json \
-    --home 0,-0.156,0.149,0,0,0 --park 0,-1.766,2.138,-1.237,-0.251,0 --jaw 0.0398
+    --home 0,-0.156,0.149,0,0,0 --park -0.22,-1.54,2.03,-1.385,-0.03,0.05 --jaw 0.0398
 
 # The heap gate client: one process runs one real episode under the MS7d served switches.
 source /opt/ros/jazzy/setup.zsh

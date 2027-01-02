@@ -225,7 +225,7 @@ def test_pi05_is_served_as_its_reads_were():
     pi05 = real_eval_heap.POLICIES["pi05_rig"]
     # since the rig's first runs, 2026-12-31
     rig = {"lift_budget": 300, "lift_limit": 45, "up_limit": 120}
-    rig |= {"close_on": True, "grip_guard": True}
+    rig |= {"close_on": True, "grip_guard": True, "look_pose": True}
     rig |= {"square_above": 0.080, "scripted_rake": False}
     assert pi05.switches == {**real_eval_heap.SERVED_SWITCHES, **added, **rig}
     assert pi05.view == "rig_view"
@@ -277,6 +277,7 @@ def test_the_policy_flag_picks_the_loops_switches(monkeypatch, capsys):
         "up_limit": 120,
         "close_on": True,
         "grip_guard": True,
+        "look_pose": True,
         "square_above": 0.080,
         "scripted_rake": False,
     }
