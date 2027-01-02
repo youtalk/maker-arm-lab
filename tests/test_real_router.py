@@ -79,18 +79,31 @@ def test_a_device_on_the_network_can_only_read():
     assert not {"put", "delete", "query", "reply", "declare_queryable"} & set(sends)
 
 
-def test_the_network_presses_buttons_only_when_asked():
-    script, rules = load_script("real_router"), {}
-    for buttons in (False, True):
-        config = script.router_config(7448, ["wlan0"], buttons).split("access_control=")[1]
+def test_only_the_home_network_presses_the_buttons_and_the_others_halt():
+    script = load_script("real_router")
+
+    def services(nets, buttons):
+        """The services that a device on each interface may call and is told of."""
+        config = script.router_config(7448, nets, buttons).split("access_control=")[1]
         access = json.loads(config)
-        policy = next(p for p in access["policies"] if p["subjects"] == ["net"])
-        rules[buttons] = {r["id"]: r for r in access["rules"] if r["id"] in policy["rules"]}
-    press, offer = rules[True].pop("press"), rules[True].pop("offer")
-    assert rules[True] == rules[False]
-    assert press["key_exprs"] == ["*/arm/**"]
-    assert press["messages"] == ["query"] and press["flows"] == ["ingress"]
-    assert offer["key_exprs"] == ["*/arm/**"] and offer["flows"] == ["egress"]
+        rules = {r["id"]: r for r in access["rules"]}
+        found = {}
+        for net in nets:
+            who = {s["id"] for s in access["subjects"] if net in s["interfaces"]}
+            mine = [
+                rules[r] for p in access["policies"] if who & set(p["subjects"]) for r in p["rules"]
+            ]
+            calls = {k for r in mine if "query" in r["messages"] for k in r["key_exprs"]}
+            told = {k for r in mine if "declare_queryable" in r["messages"] for k in r["key_exprs"]}
+            assert calls - {"**/@adv/**"} == told
+            found[net] = told
+        return found
+
+    assert services(["wlan0", "tailscale0"], []) == {"wlan0": set(), "tailscale0": set()}
+    assert services(["wlan0", "tailscale0"], ["wlan0"]) == {
+        "wlan0": {"*/arm/halt/**", "*/arm/**"},
+        "tailscale0": {"*/arm/halt/**"},
+    }
 
 
 def test_no_address_yet_is_a_fail_token():

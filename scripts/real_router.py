@@ -1,13 +1,14 @@
 """The Zenoh router between the rig and Conduit, the address that a phone connects to.
 
     source /opt/ros/jazzy/setup.bash
-    python3 scripts/real_router.py --net wlP1p1s0 tailscale0 [--buttons]
+    python3 scripts/real_router.py --net wlP1p1s0 tailscale0 [--buttons wlP1p1s0]
 
 The viewer (``real_view.py``) and the buttons (``real_buttons.py``) send through it, and it goes on
 when one of them ends. The default ``--port`` is not 7447, where other ROS nodes look for a router.
 Devices on the network interfaces ``--net`` can only read: the router drops what they publish or call
-(``router_config``). ``--buttons`` also lets them call ``/arm/...``, the services of
-``real_buttons.py``. It knows no other router, and it runs under SCHED_IDLE.
+(``router_config``). ``--buttons`` names the interfaces whose devices may also call ``/arm/...``, the
+services of ``real_buttons.py``: the home network, where a person can stand at the e-stop. The others
+of ``--net`` then get ``/arm/halt`` alone. It knows no other router, and it runs under SCHED_IDLE.
 
 It runs until SIGINT, SIGTERM, or a new IPv4 address of one of ``--net``: the router knows only the
 addresses of its start, and a device that comes in through another one gets nothing. An interface may
@@ -41,16 +42,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--net", required=True, nargs="+", help="the network interfaces of the devices that watch"
     )
     p.add_argument(
-        "--buttons", action="store_true", help="let the network press real_buttons.py's buttons"
+        "--buttons", nargs="+", default=[], help="those of --net that may press real_buttons.py's"
     )
     p.add_argument("--port", type=int, default=7448)
     return p
 
 
-def router_config(port: int, nets: list[str], buttons: bool = False) -> str:
+def router_config(port: int, nets: list[str], buttons: list[str] = ()) -> str:
     """rmw_zenoh's ``ZENOH_CONFIG_OVERRIDE`` for the router: this host may do everything, a device on
-    ``nets`` may look for topics and receive them, and everything else is refused. With ``buttons``
-    it may also call the services ``/arm/...`` (``real_buttons.py``)."""
+    ``nets`` may look for topics and receive them, and everything else is refused. A device on
+    ``buttons`` may also call the services ``/arm/...`` (``real_buttons.py``), and one on any of
+    ``nets`` then ``/arm/halt``."""
     everything = ["put", "delete", "declare_subscriber", "query", "reply", "declare_queryable",
                   "liveliness_token", "liveliness_query", "declare_liveliness_subscriber"]  # fmt: skip
     asks = ["declare_subscriber", "liveliness_token", "liveliness_query",
@@ -71,16 +73,26 @@ def router_config(port: int, nets: list[str], buttons: bool = False) -> str:
             rule("ask", asks, "ingress"),
             rule("latched", ["query"], "ingress", keys=store),
             rule("receive", ["put", "delete", "reply", "liveliness_token"], "egress"),
-            rule("press", ["query"], "ingress", keys=["*/arm/**"]),  # the * is the domain
-            # A device that is not told of the service sends its first call and no other.
-            rule("offer", ["declare_queryable"], "egress", keys=["*/arm/**"]),
         ],
         "subjects": [{"id": "host", "interfaces": ["lo"]}, {"id": "net", "interfaces": nets}],
         "policies": [
             {"rules": ["all"], "subjects": ["host"]},
-            {"rules": [*reads, "press", "offer"] if buttons else reads, "subjects": ["net"]},
+            {"rules": reads, "subjects": ["net"]},
         ],
     }
+    if buttons:
+        access["subjects"].append({"id": "home", "interfaces": list(buttons)})
+        for who, services in (
+            ("net", ["*/arm/halt/**"]),
+            ("home", ["*/arm/**"]),
+        ):  # * is the domain
+            access["rules"] += [
+                rule(f"press_{who}", ["query"], "ingress", keys=services),
+                # A device that is not told of a service sends its first call and no other.
+                rule(f"offer_{who}", ["declare_queryable"], "egress", keys=services),
+            ]
+            rules = [f"press_{who}", f"offer_{who}"]
+            access["policies"].append({"rules": rules, "subjects": [who]})
     return f'listen/endpoints=["tcp/0.0.0.0:{port}"];access_control={json.dumps(access)}'
 
 
@@ -111,7 +123,7 @@ def address(net: str) -> str | None:
     return socket.inet_ntoa(got[20:24])
 
 
-def start_router(port: int, nets: list[str], buttons: bool = False) -> subprocess.Popen:
+def start_router(port: int, nets: list[str], buttons: list[str]) -> subprocess.Popen:
     """The router, once it listens. It inherits the scheduling and the cores of this process."""
     env = os.environ | {"ZENOH_CONFIG_OVERRIDE": router_config(port, nets, buttons)}
     exe = ros_program("rmw_zenoh_cpp", "rmw_zenohd")
@@ -132,6 +144,8 @@ def _run(args) -> tuple[str, int]:
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
+    if stray := set(args.buttons) - set(args.net):
+        return "ROUTER_FAIL " + json.dumps({"reason": f"--buttons {stray} is not in --net"}), 2
     at = {net: address(net) for net in args.net}
     if not any(at.values()):
         reason = f"{' and '.join(at)} without an IPv4 address"
