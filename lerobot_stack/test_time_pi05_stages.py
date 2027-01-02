@@ -125,6 +125,8 @@ def run(*argv):
         ["--checkpoint", "x", "--rtc", "trained", "--rtc_closed", "on"],
         ["--checkpoint", "x", "--rtc", "guided", "--rtc_closed", "on", "--compile", "default"],
         ["--checkpoint", "x", "--rtc", "guided", "--rtc_closed", "sometimes"],
+        ["--checkpoint", "x", "--graph", "on"],
+        ["--checkpoint", "x", "--rtc", "guided", "--graph", "on", "--compile", "default"],
         ["--checkpoint", "x", "--rtc", "guided", "--rtc_closed", "on", "--same_chunks", "-1"],
     ],
 )
@@ -286,6 +288,7 @@ def arguments(checkpoint, **changed):
         "compile": None,
         "period_ms": 0.0,
         "rtc_closed": None,
+        "graph": None,
         "same_chunks": 5,
         "label": "test",
         "bar_ms": None,
@@ -306,6 +309,8 @@ def test_a_run_reads_every_stage_of_every_forward(staged, tmp_path):
     assert policy.model.calls == [{"num_steps": 5}] * 4
     record = json.loads(out.read_text())
     assert len(record["per_forward_ms"]) == 3 and record["label"] == "test"
+    starts = [forward["at"] for forward in record["per_forward_ms"]]  # by the wall clock
+    assert starts == sorted(starts) and 0.0 <= time.time() - starts[-1] < 600.0
     for forward in record["per_forward_ms"]:
         assert 2.0 <= forward["vision"] < forward["vision"] + forward["language"]
         assert 1.0 <= forward["prefix"] and 1.0 <= forward["step"]
@@ -410,6 +415,35 @@ def test_without_the_closed_step_the_record_names_none(staged):
     assert [info[name] for name in names] == [None] * 3
 
 
+def test_the_replayed_forward_takes_every_third_one_and_shows_no_inner_stage(staged, monkeypatch):
+    _, _, checkpoint = staged
+    record = {"replays": 0, "plain": 0, "off": None, "graph": object()}
+
+    def install(policy):
+        plain = policy.model.sample_actions
+
+        def replayed(*args, **kwargs):
+            record["replays"] += 1
+            return plain(*args, **kwargs)
+
+        policy.model.sample_actions = replayed
+        return record
+
+    monkeypatch.setitem(sys.modules, "pi05_graph", SimpleNamespace(install=install))
+    asked = {"rtc": "guided", "rtc_closed": "alternate", "graph": "alternate"}
+    ok, info = stages.run(arguments(checkpoint, **asked, forwards=6, warmup=0, same_chunks=1))
+    assert ok and info["graph"] == "alternate"
+    assert info["graph_record"] == {
+        "replays": 3,
+        "plain": 0,
+        "off": None,
+    }  # two timed, one compared
+    assert set(info["stages_ms_graph"]) == {"model", "wrap", "total"}
+    for name in ("stages_ms_lerobot_step", "stages_ms_closed_step"):
+        assert set(info[name]) == set(stages.STAGES)
+    assert info["same_chunk"]["graph_arm_rad_max_abs"] == 0.0
+
+
 def test_a_compiled_forward_reports_only_what_can_be_read(staged, monkeypatch):
     _, _, checkpoint = staged
     modes = []
@@ -432,7 +466,10 @@ def test_a_period_starts_each_forward_that_long_after_the_one_before(staged, mon
         return clock["now"]
 
     ticking = SimpleNamespace(
-        sleep=sleep, monotonic=monotonic, perf_counter_ns=stages.time.perf_counter_ns
+        sleep=sleep,
+        monotonic=monotonic,
+        time=lambda: clock["now"],
+        perf_counter_ns=stages.time.perf_counter_ns,
     )
     monkeypatch.setattr(stages, "time", ticking)
     ok, info = stages.run(arguments(checkpoint, period_ms=467.0, forwards=2, warmup=1))

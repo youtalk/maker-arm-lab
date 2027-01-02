@@ -917,6 +917,98 @@ def test_rtc_closed_names_the_policy_after_rtc(stand_in, monkeypatch, capsys):
     assert (ready["inference"]["rtc"], ready["inference"]["rtc_closed"]) == (25, True)
 
 
+def graph_stand_in(monkeypatch):
+    """``pi05_graph.at_load`` replaced by a record of its calls: each (policy, forward)."""
+    import pi05_graph
+
+    calls = []
+
+    def at_load(policy, forward):
+        calls.append((policy, forward))
+        return {"replays": 2, "plain": 0, "off": None, "load_max_abs": 0.0}
+
+    monkeypatch.setattr(pi05_graph, "at_load", at_load)
+    return calls
+
+
+def test_cuda_graph_records_at_load_only_when_asked(stand_in, monkeypatch):
+    policy, ckpt = stand_in
+    forwards = rtc_stand_in(policy, monkeypatch)
+    processor_stand_in(policy, monkeypatch)
+    loads = graph_stand_in(monkeypatch)
+    views = {name: SimpleNamespace(shape=(3, 224, 224)) for name in ps.IMAGE_KEYS.values()}
+    monkeypatch.setattr(policy.config, "image_features", views)
+    predict_chunk, _, inference, _, _ = ps.load_pi05(ckpt, "cpu", rtc_delay=6, rtc_closed=True)
+    assert not loads and "cuda_graph" not in inference
+    assert not hasattr(predict_chunk, "cuda_graph")
+    predict_chunk, _, inference, _, _ = ps.load_pi05(
+        ckpt, "cpu", rtc_delay=6, rtc_closed=True, cuda_graph=True
+    )
+    assert inference["cuda_graph"] is True and predict_chunk.cuda_graph["replays"] == 2
+    ((recorded, made_up),) = loads
+    assert recorded is policy and not forwards  # at_load says when its forwards run
+    # what it records on: a guided forward of one row, on a noise and a leftover of the seed's
+    assert [made_up(seed).shape for seed in (0, 0, 1)] == [(1, N, 14)] * 3
+    (first, _, grad), (again, _, _), (other, _, _) = forwards
+    assert (first["inference_delay"], first["execution_horizon"], grad) == (6, 25, False)
+    assert first["prev_chunk_left_over"].shape == (1, 25, 32)
+    assert first["noise"].shape == (1, N, 32)
+    assert torch.equal(first["noise"], again["noise"])
+    assert torch.equal(first["prev_chunk_left_over"], again["prev_chunk_left_over"])
+    assert not torch.equal(first["noise"], other["noise"])
+    with pytest.raises(ValueError, match="rtc_closed"):  # the graph of a forward that is off
+        ps.load_pi05(ckpt, "cpu", rtc_delay=6, cuda_graph=True)
+
+
+@pytest.mark.parametrize(
+    "flags", [["--cuda_graph"], ["--cuda_graph", "--infer_delay", "6", "--rtc"]]
+)
+def test_cuda_graph_refuses_to_go_without_the_closed_step(flags):
+    test_a_bad_sampling_value_fails_with_the_token(flags)
+
+
+def graph_argv(ckpt):
+    argv = ["pi05_server.py", "--checkpoint", ckpt, "--device", "cpu", "--port", "0"]
+    argv += ["--infer_delay", "4", "--rtc", "--rtc_closed", "--cuda_graph"]
+    return [*argv, "--background", "--eager"]
+
+
+def test_cuda_graph_names_the_policy_after_closed_and_counts_at_the_end(
+    stand_in, monkeypatch, capsys
+):
+    policy, ckpt = stand_in
+    rtc_stand_in(policy, monkeypatch)
+    processor_stand_in(policy, monkeypatch)
+    graph_stand_in(monkeypatch)
+    monkeypatch.setattr(ps.SharedServer, "serve", lambda self, socket: None)
+    monkeypatch.setattr(sys, "argv", graph_argv(ckpt))
+    assert ps.main() == 0
+    out = capsys.readouterr().out
+    ready = json.loads(out.split("SERVER_READY ", 1)[1].splitlines()[0])
+    assert ready["policy_id"] == f"pi05:{ckpt}+delay4+rtc+closed+cudagraph+bg+eager"
+    assert (ready["inference"]["rtc_closed"], ready["inference"]["cuda_graph"]) == (True, True)
+    assert out.strip().splitlines()[-1] == "GRAPH replays=2 plain=0"
+
+
+def test_a_load_that_ends_without_a_graph_is_a_server_fail(stand_in, monkeypatch, capsys):
+    import pi05_graph
+
+    policy, ckpt = stand_in
+    rtc_stand_in(policy, monkeypatch)
+    processor_stand_in(policy, monkeypatch)
+
+    def at_load(policy, forward):
+        raise pi05_graph.NoGraph("check: RuntimeError: called a synchronizing CUDA operation")
+
+    monkeypatch.setattr(pi05_graph, "at_load", at_load)
+    monkeypatch.setattr(ps.SharedServer, "serve", lambda self, socket: pytest.fail("it served"))
+    monkeypatch.setattr(sys, "argv", graph_argv(ckpt))
+    assert ps.main() == 1
+    out = capsys.readouterr().out
+    assert "SERVER_READY" not in out  # a server of this name never serves without its graph
+    assert out.strip().splitlines()[-1].startswith("SERVER_FAIL NoGraph: check: RuntimeError")
+
+
 def test_rtc_under_jitter_guides_at_the_nominal_delay_and_drops_the_drawn_one(
     stand_in, monkeypatch, capsys
 ):

@@ -80,6 +80,16 @@ model before it marks x_t for autograd, so the correction that it takes from aut
 itself, and the step needs no autograd at all. The chunk is the same to the bit, and a forward is
 shorter: on a Jetson Thor by 8 ms of 214. The policy id gets ``+closed`` after ``+rtc``, and the
 inference block ``"rtc_closed": true``.
+--cuda_graph, with --rtc_closed, replays the guided forward of one row as one CUDA graph
+(``pi05_graph.py``): the same kernels on the same values with one launch, so the same chunk, and on a
+Jetson Thor a forward of 218 ms took 170. The graph is recorded at load, on a made-up observation,
+before SERVER_READY and before the forward thread exists, and one replay is held against LeRobot's
+forward there. A load that ends without a graph, or with a replay that differs, is a SERVER_FAIL: a
+server of this name never serves without its graph. A forward with no leftover (a lane's first
+chunk) and one of several rows are LeRobot's own, as without the flag. The policy id gets
+``+cudagraph`` after ``+closed``, and the inference block ``"cuda_graph": true``. At a shutdown
+request the server prints ``GRAPH replays=<n> plain=<m>``: the forwards replayed and those that
+went to LeRobot's forward.
 --background makes that delay real. The forward runs in a thread of its own while the lane plays
 on, and its chunk arrives at the same call as under the emulation, so the arm of a real rig moves
 through a forward and the simulator's read of the same D counts for it. A forward that is not
@@ -561,6 +571,7 @@ def load_pi05(
     rtc_delay: int = 0,
     vision_autocast: bool = False,
     rtc_closed: bool = False,
+    cuda_graph: bool = False,
 ):
     """(predict_chunk, n_action_steps, inference, gripper, sampling) of a pi05 pretrained_model
     directory. ``sampling`` is the policy id's ``+steps<N>+noise<S>+jawnoise<J>+jawshared`` and
@@ -570,6 +581,8 @@ def load_pi05(
     the leftover's first H rows at inference_delay D and execution_horizon H, and every forward
     returns the served chunk and then the model's normalized one, 14 wide. ``rtc_closed`` replaces
     that guidance's step by ``rtc_closed.py``'s, which gives the same chunk without autograd.
+    ``cuda_graph`` records that forward now as a CUDA graph (``pi05_graph.at_load``) and raises if
+    none serves after it; ``predict_chunk.cuda_graph`` is then the replay's record.
 
     The server reads only local files: the checkpoint and the tokenizer, in the checkpoint if
     LeRobot 0.7 saved it, else in the Hugging Face cache (the gated google/paligemma-3b-pt-224
@@ -578,6 +591,8 @@ def load_pi05(
     tokenizer_config.json names, GemmaTokenizer, loaded here."""
     if rtc_closed and not rtc_delay:
         raise ValueError("rtc_closed is the step of RTC's guidance: it needs an rtc_delay")
+    if cuda_graph and not rtc_closed:
+        raise ValueError("cuda_graph replays the forward of rtc_closed: it needs that step")
     os.environ.setdefault("HF_HUB_OFFLINE", "1")  # before lerobot imports huggingface_hub
     import torch
     from lerobot.policies.factory import make_pre_post_processors
@@ -694,11 +709,29 @@ def load_pi05(
         "num_inference_steps": int(kwargs.get("num_steps", config.num_inference_steps)),
         **({"vision_autocast": True} if vision_autocast else {}),
         **({"rtc_closed": True} if rtc_closed else {}),
+        **({"cuda_graph": True} if cuda_graph else {}),
         **({"noise_scale": noise_scale} if noise_scale != 1.0 else {}),
         **({"jaw_noise_scale": jaw_noise_scale} if jaw_noise_scale != 1.0 else {}),
         **({"jaw_noise_shared": True} if jaw_noise_shared else {}),
         **({"jaw_noise_abs": jaw_noise_abs} if jaw_noise_abs is not None else {}),
     }
+    if cuda_graph:  # now: before the server is ready, and before its forward thread exists
+        import pi05_graph
+
+        def made_up(seed: int) -> np.ndarray:
+            """One guided forward of one row: its observation, leftover and noise from ``seed``."""
+            draw = np.random.default_rng(seed)
+            obs = {"state": 0.1 * draw.standard_normal((1, state[0])).astype(np.float32)}
+            for key, name in IMAGE_KEYS.items():
+                _, height, width = config.image_features[name].shape
+                obs[key] = draw.integers(0, 256, (1, height, width, 3), dtype=np.uint8)
+            left = draw.standard_normal((1, RTC_HORIZON, action[0])).astype(np.float32)
+            obs |= {"leftover": left, "horizon": np.full(1, RTC_HORIZON)}
+            shape = (1, config.chunk_size, config.max_action_dim)
+            noise = torch.from_numpy(draw.standard_normal(shape).astype(np.float32))
+            return predict_chunk(obs, noise=noise.to(device))
+
+        predict_chunk.cuda_graph = pi05_graph.at_load(policy, made_up)
     return predict_chunk, int(config.n_action_steps), inference, marker["gripper"], sampling
 
 
@@ -739,6 +772,9 @@ def main() -> int:
         "--rtc_closed", action="store_true", help="--rtc's step in closed form: the same chunk"
     )
     parser.add_argument(
+        "--cuda_graph", action="store_true", help="--rtc_closed's forward replayed as a CUDA graph"
+    )
+    parser.add_argument(
         "--vision_autocast", action="store_true", help="the vision tower in bfloat16, as LeRobot"
     )
     parser.add_argument("--background", action="store_true", help="forward while the lane plays on")
@@ -768,6 +804,8 @@ def main() -> int:
             parser.error(f"--rtc needs --infer_delay in [1, {RTC_HORIZON}] and --action_warp 1.0")
         if args.rtc_closed and not args.rtc:
             parser.error("--rtc_closed needs --rtc: it is the step of that guidance")
+        if args.cuda_graph and not args.rtc_closed:
+            parser.error("--cuda_graph needs --rtc_closed: it replays that forward")
         if args.eager and not args.infer_delay:
             parser.error("--eager needs an --infer_delay: a forward at each step otherwise")
         if args.background and not args.infer_delay:
@@ -783,6 +821,7 @@ def main() -> int:
             args.infer_delay if args.rtc else 0,
             args.vision_autocast,
             rtc_closed=args.rtc_closed,
+            cuda_graph=args.cuda_graph,
         )
         policy_id = f"pi05:{args.checkpoint}" + (
             f"+warp{args.action_warp}" if args.action_warp != 1.0 else ""
@@ -795,6 +834,7 @@ def main() -> int:
         policy_id += f"+jitter{args.infer_delay_jitter}" if args.infer_delay_jitter else ""
         policy_id += "+rtc" if args.rtc else ""
         policy_id += "+closed" if args.rtc_closed else ""
+        policy_id += "+cudagraph" if args.cuda_graph else ""
         policy_id += "+bg" if args.background else ""
         policy_id += "+eager" if args.eager else ""
         server = SharedServer(
@@ -817,6 +857,9 @@ def main() -> int:
         socket.bind(f"tcp://127.0.0.1:{args.port}")
         print("SERVER_READY " + json.dumps(server.ready(args.port)), flush=True)
         server.serve(socket)  # returns on a shutdown request, as the ACT server does
+        if args.cuda_graph:
+            counts = "GRAPH replays={replays} plain={plain}".format(**predict_chunk.cuda_graph)
+            print(counts, flush=True)
     except Exception as exc:  # noqa: BLE001 -- any failure must become SERVER_FAIL
         traceback.print_exc()
         print(f"SERVER_FAIL {type(exc).__name__}: {exc}", flush=True)
