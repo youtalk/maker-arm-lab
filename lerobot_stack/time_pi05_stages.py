@@ -25,6 +25,13 @@ The variants are flags, so one run is one serving set:
   forward then gets the chunk before it as its leftover, from row D on, ``--horizon`` rows of it
   (default: the server's RTC_HORIZON for guided, D for trained). ``trained`` is for a policy
   trained with its frozen rows and needs a server that serves one (``load_pi05(rtc_trained=)``).
+- ``--rtc_closed on`` computes the guided step in closed form (``rtc_closed.py``, the server's
+  ``--rtc_closed``), and ``--rtc_closed alternate`` does so on every second forward, so that both
+  steps are timed in one load under the same conditions: ``stages_ms_lerobot_step`` and
+  ``stages_ms_closed_step``. After the timed forwards ``--same_chunks`` chunks are compared on one
+  observation, noise and leftover: LeRobot's step twice, then the closed one (``same_chunk``, the
+  largest difference of the arm's rows in rad, of the jaw and of the normalized rows). On a Jetson
+  Thor that difference was 0.0, and a forward of 214 ms was 8 ms shorter with the closed step.
 - ``--compile MODE`` compiles ``sample_actions`` with ``torch.compile``. The stages inside it
   cannot be read then, so only ``model``, ``wrap`` and ``total`` are reported.
 - ``--period_ms P`` starts each forward P ms after the start of the one before it, and at once
@@ -222,6 +229,14 @@ def run(args) -> tuple[bool, dict]:
             tower.forward, lambda k: "prefix" if k["inputs_embeds"][1] is None else None
         )
         model.denoise_step = clock.wrap(model.denoise_step, "step")
+    steps = {}
+    if args.rtc_closed:  # LeRobot's guided step and the closed form of it, to swap
+        import copy
+
+        import rtc_closed
+
+        steps = {False: model.rtc_processor}
+        steps[True] = rtc_closed.install(copy.copy(model.rtc_processor))
     model.sample_actions = clock.wrap(model.sample_actions, "model")
     predict = clock.wrap(predict, "total")
 
@@ -238,6 +253,9 @@ def run(args) -> tuple[bool, dict]:
             time.sleep(max(0.0, started + period_s - time.monotonic()))
         started = time.monotonic()
         obs = dict(obs_of(i))
+        closed = args.rtc_closed == "on" or (args.rtc_closed == "alternate" and i % 2 == 1)
+        if steps:
+            model.rtc_processor = steps[closed]
         if args.rtc and left is not None:
             obs["leftover"] = left[:, args.infer_delay : args.infer_delay + horizon, width:]
             obs["horizon"] = np.full(1, obs["leftover"].shape[1])
@@ -245,7 +263,30 @@ def run(args) -> tuple[bool, dict]:
         left = chunk if args.rtc else None
         ns = clock.take()
         if i >= args.warmup:
-            forwards.append(derive(ns))
+            forwards.append({**derive(ns), "closed": closed})
+
+    same = None
+    if steps and left is not None:  # one observation, noise and leftover to both steps
+        draws = torch.Generator().manual_seed(args.seed)
+        shape = (1, inference["chunk_size"], policy.config.max_action_dim)
+        worst = {}
+        for k in range(args.same_chunks):
+            noise = torch.randn(shape, generator=draws).to(args.device)
+            obs = dict(obs_of(k))
+            obs["leftover"] = left[:, args.infer_delay : args.infer_delay + horizon, width:]
+            obs["horizon"] = np.full(1, obs["leftover"].shape[1])
+            model.rtc_processor = steps[False]
+            first = predict(dict(obs), noise=noise.clone())
+            for name, step in (("lerobot_twice", steps[False]), ("closed", steps[True])):
+                model.rtc_processor = step
+                gap = np.abs(first - predict(dict(obs), noise=noise.clone()))
+                parts = {"arm_rad": gap[..., :6], "jaw": gap[..., 6], "normalized": gap[..., 7:]}
+                for part, values in parts.items():
+                    key = f"{name}_{part}_max_abs"
+                    worst[key] = max(worst.get(key, 0.0), float(values.max()))
+            left = first  # the next comparison's leftover is this chunk's
+        clock.take()
+        same = {"chunks": args.same_chunks, **worst}
 
     stages = summary(forwards)
     info = {
@@ -262,6 +303,10 @@ def run(args) -> tuple[bool, dict]:
         "torch": torch.__version__,
         "gpu_peak_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if cuda else None,
         "stages_ms": stages,
+        "rtc_closed": args.rtc_closed,
+        "stages_ms_lerobot_step": summary([f for f in forwards if not f["closed"]]) or None,
+        "stages_ms_closed_step": summary([f for f in forwards if f["closed"]]) or None,
+        "same_chunk": same,
         "bar_ms": args.bar_ms,
     }
     if args.out:
@@ -285,6 +330,14 @@ def main() -> int:
     parser.add_argument("--horizon", type=int, help="the leftover's rows under --rtc")
     parser.add_argument("--compile", help="a torch.compile mode for sample_actions")
     parser.add_argument("--period_ms", type=float, default=0.0, help="start to start; 0: at once")
+    parser.add_argument(
+        "--rtc_closed",
+        choices=("on", "alternate"),
+        help="under --rtc guided, the step of rtc_closed.py: on every forward, or every second",
+    )
+    parser.add_argument(
+        "--same_chunks", type=int, default=5, help="chunks compared on one noise (--rtc_closed)"
+    )
     parser.add_argument("--label", default="", help="free text for the record")
     parser.add_argument("--bar_ms", type=float, help="fail when total's p99 is over it")
     parser.add_argument("--out", help="JSON file with the summary and every forward")
@@ -297,6 +350,10 @@ def main() -> int:
         parser.error(f"--rtc needs --infer_delay of at least 1, got {args.infer_delay}")
     if args.horizon is not None and (not args.rtc or args.horizon < 1):
         parser.error("--horizon goes with --rtc and is at least 1")
+    if args.rtc_closed and (args.rtc != "guided" or args.compile):
+        parser.error("--rtc_closed goes with --rtc guided and without --compile")
+    if args.same_chunks < 0:
+        parser.error(f"--same_chunks must not be negative, got {args.same_chunks}")
     if args.period_ms < 0:
         parser.error(f"--period_ms must not be negative, got {args.period_ms}")
     try:

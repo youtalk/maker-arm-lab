@@ -869,6 +869,54 @@ def test_rtc_names_the_policy_last(stand_in, monkeypatch, capsys):
     assert (ready["inference"]["infer_delay"], ready["inference"]["rtc"]) == (6, 25)
 
 
+def processor_stand_in(policy, monkeypatch):
+    """LeRobot's RTC processor as ``rtc_closed.install`` meets it: its config and its step.
+    Returns the step."""
+
+    def lerobots_step(*args, **kwargs):
+        raise AssertionError("no forward runs here")
+
+    def init_rtc_processor():
+        config = policy.config.rtc_config
+        policy.rtc_processor = SimpleNamespace(rtc_config=config, denoise_step=lerobots_step)
+
+    monkeypatch.setattr(policy, "init_rtc_processor", init_rtc_processor)
+    return lerobots_step
+
+
+def test_rtc_closed_replaces_lerobots_step_only_when_asked(stand_in, monkeypatch):
+    policy, ckpt = stand_in
+    rtc_stand_in(policy, monkeypatch)
+    lerobots_step = processor_stand_in(policy, monkeypatch)
+    _, _, inference, _, _ = ps.load_pi05(ckpt, "cpu", rtc_delay=6)
+    assert policy.rtc_processor.denoise_step is lerobots_step and "rtc_closed" not in inference
+    _, _, inference, _, _ = ps.load_pi05(ckpt, "cpu", rtc_delay=6, rtc_closed=True)
+    assert policy.rtc_processor.denoise_step.__module__ == "rtc_closed"
+    assert inference["rtc_closed"] is True
+    assert policy.grad is False  # as under --rtc alone
+    with pytest.raises(ValueError, match="rtc_delay"):  # the step of a guidance that is off
+        ps.load_pi05(ckpt, "cpu", rtc_closed=True)
+
+
+@pytest.mark.parametrize("flags", [["--rtc_closed"], ["--rtc_closed", "--infer_delay", "6"]])
+def test_rtc_closed_refuses_to_go_without_rtc(flags):
+    test_a_bad_sampling_value_fails_with_the_token(flags)
+
+
+def test_rtc_closed_names_the_policy_after_rtc(stand_in, monkeypatch, capsys):
+    policy, ckpt = stand_in
+    rtc_stand_in(policy, monkeypatch)
+    processor_stand_in(policy, monkeypatch)
+    monkeypatch.setattr(ps.SharedServer, "serve", lambda self, socket: None)
+    argv = ["pi05_server.py", "--checkpoint", ckpt, "--device", "cpu", "--port", "0"]
+    argv += ["--infer_delay", "6", "--rtc", "--rtc_closed", "--background", "--eager"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert ps.main() == 0
+    ready = json.loads(capsys.readouterr().out.split("SERVER_READY ", 1)[1].splitlines()[0])
+    assert ready["policy_id"] == f"pi05:{ckpt}+delay6+rtc+closed+bg+eager"
+    assert (ready["inference"]["rtc"], ready["inference"]["rtc_closed"]) == (25, True)
+
+
 def test_rtc_under_jitter_guides_at_the_nominal_delay_and_drops_the_drawn_one(
     stand_in, monkeypatch, capsys
 ):

@@ -121,6 +121,11 @@ def run(*argv):
         ["--checkpoint", "x", "--rtc", "guided", "--infer_delay", "0"],
         ["--checkpoint", "x", "--rtc", "sometimes"],
         ["--checkpoint", "x", "--period_ms", "-1"],
+        ["--checkpoint", "x", "--rtc_closed", "on"],
+        ["--checkpoint", "x", "--rtc", "trained", "--rtc_closed", "on"],
+        ["--checkpoint", "x", "--rtc", "guided", "--rtc_closed", "on", "--compile", "default"],
+        ["--checkpoint", "x", "--rtc", "guided", "--rtc_closed", "sometimes"],
+        ["--checkpoint", "x", "--rtc", "guided", "--rtc_closed", "on", "--same_chunks", "-1"],
     ],
 )
 def test_a_usage_error_prints_one_failing_token(argv):
@@ -167,7 +172,7 @@ class Model:
 
     def __init__(self):
         self.paligemma_with_expert = Tower()
-        self.calls = []
+        self.calls, self.steps, self.noises = [], [], []
 
     def sample_noise(self, shape, device):
         return torch.ones(shape)
@@ -181,11 +186,17 @@ class Model:
 
     def sample_actions(self, rows, num_steps=None, noise=None, **guide):
         self.calls.append({"num_steps": num_steps, **guide})
+        self.steps.append(getattr(getattr(self, "rtc_processor", None), "denoise_step", None))
+        self.noises.append(noise)
         self.embed_prefix()
         self.paligemma_with_expert.forward(inputs_embeds=["prefix", None], use_cache=True)
         for _ in range(num_steps or 10):
             self.denoise_step()
         return torch.zeros(rows, N, 32)
+
+
+def lerobots_step():
+    """Stands for ``RTCProcessor.denoise_step``: the stand-in model never calls its step."""
 
 
 class Policy:
@@ -213,7 +224,9 @@ class Policy:
         return self
 
     def init_rtc_processor(self):
-        pass
+        config = self.config.rtc_config
+        self.rtc_processor = SimpleNamespace(rtc_config=config, denoise_step=lerobots_step)
+        self.model.rtc_processor = self.rtc_processor  # one processor for both, as in LeRobot
 
     def requires_grad_(self, flag):
         return self
@@ -272,6 +285,8 @@ def arguments(checkpoint, **changed):
         "horizon": None,
         "compile": None,
         "period_ms": 0.0,
+        "rtc_closed": None,
+        "same_chunks": 5,
         "label": "test",
         "bar_ms": None,
         "out": None,
@@ -348,6 +363,51 @@ def test_under_rtc_each_forward_gets_the_chunk_before_it_as_its_leftover(staged,
     assert "prev_chunk_left_over" not in first  # no chunk before it
     assert second["inference_delay"] == 12 and second["execution_horizon"] == horizon
     assert tuple(second["prev_chunk_left_over"].shape) == (1, horizon, 32)
+
+
+def test_the_closed_step_takes_every_second_forward_and_then_the_same_noise(staged, tmp_path):
+    policy, _, checkpoint = staged
+    out = tmp_path / "stages.json"
+    asked = {"rtc": "guided", "rtc_closed": "alternate", "forwards": 4, "warmup": 0}
+    ok, info = stages.run(arguments(checkpoint, **asked, same_chunks=2, out=str(out)))
+    assert ok and info["rtc_closed"] == "alternate" and info["forwards"] == 4
+    model = policy.model
+    closed = [step is not lerobots_step for step in model.steps]
+    assert {step.__module__ for step in model.steps} == {__name__, "rtc_closed"}
+    assert closed[:4] == [False, True] * 2  # the timed forwards
+    assert closed[4:] == [False, False, True] * 2  # a comparison: LeRobot's twice, then ours
+    assert policy.rtc_processor.denoise_step is lerobots_step  # the closed step is on a copy
+    record = json.loads(out.read_text())
+    assert [forward["closed"] for forward in record["per_forward_ms"]] == [False, True] * 2
+    for name in ("stages_ms_lerobot_step", "stages_ms_closed_step"):
+        assert set(info[name]) == set(stages.STAGES)
+    assert model.noises[:4] == [None] * 4  # the timed forwards draw their own
+    for first in (4, 7):
+        one, two, three = model.noises[first : first + 3]
+        assert tuple(one.shape) == (1, N, 32) and torch.equal(one, two) and torch.equal(one, three)
+        assert all("prev_chunk_left_over" in call for call in model.calls[first : first + 3])
+    assert not torch.equal(model.noises[4], model.noises[7])
+    parts = ("arm_rad", "jaw", "normalized")
+    names = [f"{step}_{part}_max_abs" for step in ("lerobot_twice", "closed") for part in parts]
+    assert info["same_chunk"] == {"chunks": 2, **dict.fromkeys(names, 0.0)}
+
+
+def test_the_closed_step_on_every_forward_leaves_no_group_of_lerobots(staged):
+    policy, _, checkpoint = staged
+    asked = {"rtc": "guided", "rtc_closed": "on", "forwards": 2, "warmup": 0, "same_chunks": 0}
+    ok, info = stages.run(arguments(checkpoint, **asked))
+    assert ok and info["stages_ms_lerobot_step"] is None
+    assert set(info["stages_ms_closed_step"]) == set(stages.STAGES)
+    assert all(step.__module__ == "rtc_closed" for step in policy.model.steps)
+    assert info["same_chunk"] == {"chunks": 0}
+
+
+def test_without_the_closed_step_the_record_names_none(staged):
+    policy, _, checkpoint = staged
+    ok, info = stages.run(arguments(checkpoint, rtc="guided", forwards=2, warmup=0))
+    assert ok and policy.model.steps == [lerobots_step] * 2
+    names = ("rtc_closed", "stages_ms_closed_step", "same_chunk")
+    assert [info[name] for name in names] == [None] * 3
 
 
 def test_a_compiled_forward_reports_only_what_can_be_read(staged, monkeypatch):
