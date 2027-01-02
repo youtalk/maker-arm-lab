@@ -728,6 +728,47 @@ def test_a_rigs_backend_says_itself_when_its_look_is_in():
     assert flags.count("p" * 4 + "r") == 2 and "late_look" not in payload["inference"]["loop"]
 
 
+def test_a_rigs_wrist_look_and_the_policys_forward_take_turns(monkeypatch):
+    """Both use the rig's one GPU. The look comes due on step 2, with a forward running until step 4.
+    It goes out there and takes three steps, and meanwhile the policy is told to start no forward."""
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 12)
+    steps, sent = [], []
+    monkeypatch.setattr(loop, "look_due", lambda *_: len(steps) == 3)
+
+    class Look:
+        sent = False
+
+        def go(self):
+            if not self.sent:
+                sent.append(len(steps) - 1)
+            self.sent = True
+
+        def done(self):
+            return self.sent and len(steps) > sent[0] + 3
+
+        def result(self):
+            return None
+
+    class Policy(_PlaysOn):
+        last_forward = None
+
+        def step(self, *args, play_on=None, **kwargs):
+            steps.append(play_on is not None and bool(play_on[0]))
+            self.last_forward = len(steps) - 1 in (1, 2, 3)
+            return super().step(*args, play_on=play_on, **kwargs)
+
+    wrist = type("Wrist", (), {"ask": lambda self, xy, yaw, hidden: Look()})
+    monkeypatch.setattr(loop.SimPerception, "wrist", lambda *_: wrist())
+    env, rig = _env_and_rig()
+    _place(env, SPREAD)
+    switches = {"wrist_fix": True, "pick_snap": True, "snap_measured": True, "glide": True}
+    payload = _rollout(env, rig, Policy(env, rig.oracle_factory), **LATE, **switches)
+    env.close()
+    assert sent == [4] and [i for i, flag in enumerate(steps) if flag] == [3, 4, 5, 6, 7]
+    assert payload["perception"]["wrist_held_steps"] == 2
+    assert payload["perception"]["wrist_looks"] == 1
+
+
 def test_a_target_that_a_rig_finds_gone_ends_its_cycle_and_the_loop_looks_again(monkeypatch):
     """``real.perceive.RealPerceiver.forget``: the first wrist look finds nothing, and here the
     perceiver takes the part for gone. The next look shows it, so all parts are placed in the end."""

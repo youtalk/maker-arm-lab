@@ -1200,6 +1200,31 @@ def test_a_background_forward_that_is_late_is_waited_for_and_its_wait_is_told():
     assert max(times) >= 20.0
 
 
+def test_a_reply_says_whether_a_background_forward_still_runs():
+    """A rig's wrist look waits for the end of it: both use one GPU."""
+    model, gate = TagModel(), threading.Event()
+    gate.set()
+
+    def slow(obs):
+        gate.wait(5.0)
+        return model(obs)
+
+    s = ps.SharedServer(slow, "pi05:/ckpt", N, {}, "continuous", infer_delay=12, background=True)
+
+    def reply():
+        return s.process([(b"a", *step(0.1))])[0][0][1]
+
+    assert reply()["forward"] is False  # the first chunk is waited for
+    gate.clear()
+    told = [reply()["forward"] for _ in range(N - 10)]  # one starts when 12 actions are left
+    starts = told.index(True)
+    assert starts == N - 13 and all(told[starts:])
+    gate.set()
+    s._newest.result(5.0)
+    assert reply()["forward"] is False
+    assert "forward" not in server().process([(b"a", *step(0.1))])[0][0][1]  # none beside the lane
+
+
 def test_a_background_forward_that_fails_reaches_its_lane():
     model = FakeModel()
     s = ps.SharedServer(model, "pi05:/ckpt", N, {}, "continuous", infer_delay=2, background=True)

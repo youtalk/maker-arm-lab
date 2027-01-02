@@ -307,10 +307,39 @@ def test_a_late_wrist_look_answers_while_the_arm_goes_on(rig_parts):
         late.result()
 
 
+def test_a_wrist_look_waits_for_the_forward_with_the_picture_it_has(rig_parts):
+    """The policy's forward and the wrist camera's network share one GPU. The picture is the one of the
+    step at which the hand came near, and the worker gets it at the forward's end."""
+    worker, env, backend = rig_parts(detections=[det(0.2, 0.03)], wrist=[0.203, 0.031, 0.4])
+    backend.perceiver(1, 0, {}).perceive(backend.overhead(env, _Rig(), 0))
+    env.marker_points[0] = torch.tensor([0.2, 0.03, 0.0048])
+    env.perception_backend = backend
+    cycle = loop.Cycle(ordinal=1, target=0, start_step=0, stowed_before=set())
+    wrist = backend.wrist(1, 0, {})
+    st = types.SimpleNamespace(cycle=cycle, wrist=wrist, counts=Counter(), perceiver=None)
+    row, pick = [0.2, 0.03, 0.0048, 1.0, 0.0, 0.0318, 0.0048], (0.2, 0.03, 0.03)
+    env.wrist_frame = lambda: np.full((224, 224, 3), 7, np.uint8)
+    for _ in range(3):
+        loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True, busy=True)
+        env.wrist_frame = lambda: np.zeros((224, 224, 3), np.uint8)
+    assert cycle.asked is not None and worker.requests[-1][0] == "parts"
+    loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True)
+    for _ in range(100):  # a forward that starts later does not hold up the answer
+        loop._wrist_look(st, env, _Rig(), 0, pick, row, late=True, busy=True)
+        if cycle.asked is None:
+            break
+        time.sleep(0.01)
+    assert cycle.serving_row[:2] == pytest.approx([0.203, 0.031])
+    kind, _, arrays = worker.requests[-1]
+    assert kind == "wrist" and (arrays["wrist_rgb"] == 7).all()
+    assert st.counts["wrist_held_steps"] == 3 and st.counts["wrist_looks"] == 1
+
+
 def test_a_close_waits_for_a_look_that_is_still_out(rig_parts):
     """zmq aborts the process else (run 15's rehearsal: a Ctrl-C while the hand played on)."""
     _, _, backend = rig_parts(wrist=[0.203, 0.031, 0.4], delay_s=0.15)
     late = backend.wrist(1, 0, {}).ask((0.2, 0.03), math.nan, False)
+    late.go()
     time.sleep(0.05)
     began = time.monotonic()
     backend.client.close()
@@ -326,7 +355,9 @@ class _LateWrist:
 
     def ask(self, xy, yaw, hidden):
         self.asked += 1
-        return types.SimpleNamespace(done=lambda: self.there, result=lambda: self.found)
+        return types.SimpleNamespace(
+            sent=True, go=lambda: None, done=lambda: self.there, result=lambda: self.found
+        )
 
     def look(self, xy, yaw, hidden):
         return self.found
