@@ -518,6 +518,86 @@ def test_a_mask_that_is_no_listed_part_reads_as_without_a_list():
     assert cut(pixels, rgb) == cut(pixels, rgb, parts=())
 
 
+WHITE_FLOOR = (154, 160, 166)
+PURPLE, BROWN, RED = (49, 38, 85), (39, 26, 28), (200, 50, 50)
+
+
+def found(pixels, rgb, parts=(TWO_BY_FOUR,)):
+    """[(centre, yaw, footprint)] that the rules read from one mask on the stand camera's picture."""
+    rot, pos = stand_view()
+    k = STAND_CAM.matrix().ravel()
+    return [
+        (d["centre"][:2], 2 * math.atan2(d["quat"][3], d["quat"][0]), d["size"][:2])
+        for d in rules.mask_detections(pixels, rgb, k, rot, pos, 0.0, parts)
+    ]
+
+
+def touching(yaw, turn, colours, apart):
+    """The mask and the picture of two 2x4 bricks that touch, with their places. ``turn`` is from the
+    long side of each to the axis that joins them, ``apart`` the distance of their centres."""
+    step = np.array([math.cos(yaw + turn), math.sin(yaw + turn)]) * apart / 2
+    places = [(0.2 + s * step[0], -0.01 + s * step[1], yaw) for s in (-1, 1)]
+    layers = [(p, BRICK, c) for p, c in zip(places, colours, strict=True)]
+    camera = stand_view()[1][:2]
+    layers.sort(
+        key=lambda layer: -math.dist(layer[0][:2], camera)
+    )  # the nearer one hides the other
+    return *lies_on_the_shelf(*layers), places
+
+
+@pytest.mark.parametrize("yaw", [0.0, 0.5, 1.2, -0.8])
+@pytest.mark.parametrize(
+    ("turn", "apart", "colours"),
+    [
+        (0.0, 0.032, (PURPLE, BROWN)),  # end to end, as in run 19 of 2027-01-01
+        (0.0, 0.032, (RED, RED)),
+        (math.pi / 2, 0.016, (PURPLE, BROWN)),  # side by side
+        (math.pi / 2, 0.016, (RED, (25, 80, 190))),
+    ],
+)
+def test_two_bricks_that_touch_are_two_detections(yaw, turn, apart, colours):
+    pixels, rgb, places = touching(yaw, turn, colours, apart)
+    both = found(pixels, rgb)
+    assert len(both) == 2
+    for place in places:
+        centre, lies, size = min(both, key=lambda b: math.dist(b[0], place[:2]))
+        assert math.dist(centre, place[:2]) < 0.004
+        assert abs(math.sin(lies - yaw)) < 0.1
+        assert size == pytest.approx(TWO_BY_FOUR)
+
+
+def test_a_pair_is_read_only_where_the_rig_names_its_parts_and_shows_how_they_lie():
+    pixels, rgb, _ = touching(0.3, 0.0, (PURPLE, BROWN), 0.032)
+    assert len(found(pixels, rgb, parts=())) == 1
+    pixels, rgb, _ = touching(0.3, math.pi / 2, (RED, RED), 0.016)  # a 4x4 looks the same
+    assert len(found(pixels, rgb)) == 1
+    strip = (
+        (0.2, -0.01, 0.3),
+        (0.0638, 0.0158, 0.0096),
+        (70, 65, 59),
+    )  # a shadow of the shelf's tint
+    assert len(found(*lies_on_the_shelf(strip))) == 1
+
+
+@pytest.mark.parametrize("yaw", [0.0, 0.7])
+def test_a_white_brick_on_a_white_floor_loses_its_shadow(yaw):
+    """Run 19 of 2027-01-01: the shadow at the brick's end made it 48 mm long, a 2x6."""
+    at = np.array([0.2, -0.01])
+    end = at + np.array([math.cos(yaw), math.sin(yaw)]) * 0.010
+    shadow, brick = tuple(int(0.6 * v) for v in WHITE_FLOOR), (164, 176, 184)
+    pixels, rgb = lies_on_the_shelf(((*end, yaw), BRICK, shadow), ((*at, yaw), BRICK, brick))
+    rgb[(rgb == SHELF).all(axis=-1)] = WHITE_FLOOR
+    assert cut(pixels, rgb)[1] != pytest.approx(TWO_BY_FOUR)
+    ((centre, _, size),) = found(pixels, rgb)
+    assert rules.catalogue_size([*size, 0.0096])[:2] == pytest.approx(TWO_BY_FOUR)
+    assert math.dist(centre, at) < 0.003
+
+
+def test_a_black_brick_keeps_its_dark():
+    pixels, rgb = lies_on_the_shelf(((0.2, 0.0, 0.0), BRICK, (12, 12, 13)))
+    assert len(rules.without_dark(pixels, rgb)) == len(pixels)
+
+
 def test_the_size_tolerance_is_the_rigs():
     assert rules.PART_SIZE_TOL_M == PART_SIZE_TOL_M
 

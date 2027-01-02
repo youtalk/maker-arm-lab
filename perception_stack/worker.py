@@ -26,6 +26,7 @@ import argparse
 import importlib.util
 import io
 import json
+import math
 import os
 import sys
 import traceback
@@ -221,7 +222,7 @@ class Worker:
         masks, scores = self.segmenter.masks(
             rgb[y0:y1, x0:x1], points, min_score=rules.MASK_SCORE_MIN
         )
-        detections, outside = [], []
+        detections, paired, outside = [], [], []
         distinct = rules.distinct_masks(masks, scores)
         # the shadow beside a part, or a part that another one covers. A brick's own mask often takes
         # its shadow too, which moves the brick by 6 mm
@@ -233,16 +234,24 @@ class Worker:
             pixels = np.argwhere(masks[i] & ~sliver) + [y0, x0]
             if not len(pixels):
                 continue
-            det = rules.cut_detection(pixels, rgb, k, rot, pos, floor_z, rig.get("parts") or ())
-            # a tall box, or the arm, that stands behind the tray region in the picture gets prompts
-            # too: what is found there projects outside the region
-            size = rules.catalogue_size(det["size"])
-            if size and rules.is_part(det["size"]):
-                if not rules.in_region(det["centre"], region):
-                    outside.append([float(v) for v in det["centre"][:2]])
-                    continue
-                det |= {"size": size, "cls": rules.classify(size)}
-                detections.append(det | {"score": min(float(scores[i]), 1.0)})
+            parts = rig.get("parts") or ()
+            read = rules.mask_detections(pixels, rgb, k, rot, pos, floor_z, parts)
+            for det in read:
+                # a tall box, or the arm, that stands behind the tray region in the picture gets
+                # prompts too: what is found there projects outside the region
+                size = rules.catalogue_size(det["size"])
+                if size and rules.is_part(det["size"]):
+                    if not rules.in_region(det["centre"], region):
+                        outside.append([float(v) for v in det["centre"][:2]])
+                        continue
+                    det |= {"size": size, "cls": rules.classify(size)}
+                    found = detections if len(read) == 1 else paired
+                    found.append(det | {"score": min(float(scores[i]), 1.0)})
+        # a brick of a pair that has a mask of its own too is one brick
+        for det in paired:
+            near = (math.dist(d["centre"][:2], det["centre"][:2]) for d in detections)
+            if min(near, default=math.inf) > det["size"][1] / 2:
+                detections.append(det)
         return {"type": "parts", "detections": detections, "outside": outside}, {}
 
     def _wrist(self, header, arrays):

@@ -75,6 +75,9 @@ TINT_CUTS = (0.5, 0.25, None)  # INITIAL: the masks of seven runs of 2027-01-01 
 """The shares of a part's own tint at which ``cut_detection`` cuts a shadow off, None for no cut. A
 shadow has -0.2 to 0.15 of it. The rim and the lit side of a brick with its underside up have 0.1 to
 0.7, since the dark hollow has the most."""
+DARK_CUT = 0.75  # INITIAL: run 19 of 2027-01-01, a white brick on a white tray
+"""The share of the floor's brightness under which ``without_dark`` takes a pixel for shadow. There the
+shadow had 0.53 to 0.79 of it, and the brick 0.86 to 1.22."""
 WRIST_PROMPT_M = 0.006  # INITIAL: the wrist read measures it
 """A wrist look prompts the target's top at its prior centre and this far from it, along x and y:
 the prior is off by the overhead camera's error, and a narrow part is 8 mm wide."""
@@ -239,27 +242,51 @@ def min_area_rect(xy: np.ndarray) -> tuple[float, float, float, float, float]:
     return (mu * c - mv * s, mu * s + mv * c, yaw, max(e1, e2), min(e1, e2))
 
 
-def without_shadow(pixels: np.ndarray, rgb: np.ndarray, cut: float = TINT_CUTS[0]) -> np.ndarray:
-    """The (N, 2) (row, col) ``pixels`` of a part's mask in the picture ``rgb`` without the shadow
-    that the mask took along. A shadow has the tint of the shelf around the mask, the part has its
-    own, and the edge between them is half way, or at the share ``cut`` of the part's tint. A part
-    with no tint of its own keeps its mask."""
+def _around(pixels: np.ndarray, rgb: np.ndarray) -> np.ndarray:
+    """The (N, 3) colours of the picture ``rgb`` within 10 pixels of a mask's ``pixels``."""
     (r0, c0), (r1, c1) = np.maximum(pixels.min(0) - 10, 0), pixels.max(0) + 11
     around = np.ones(rgb.shape[:2], bool)[r0:r1, c0:c1]
     around[tuple((pixels - [r0, c0]).T)] = False
-    if not around.any():
-        return pixels
+    return rgb[r0:r1, c0:c1][around]
+
+
+def _own_tint(pixels: np.ndarray, rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """(how far the tint of each of a mask's ``pixels`` is from the shelf's around the mask, that of
+    its most tinted part)."""
 
     def tint(light):
         light = light.astype(np.float64) + 1.0
         return light / light.sum(axis=-1, keepdims=True)
 
-    off = tint(rgb[tuple(pixels.T)]) - tint(np.median(rgb[r0:r1, c0:c1][around], axis=0))
+    around = _around(pixels, rgb)
+    if not len(around):
+        return np.zeros((len(pixels), 3)), np.zeros(3)
+    off = tint(rgb[tuple(pixels.T)]) - tint(np.median(around, axis=0))
     far = np.linalg.norm(off, axis=1)
-    own = np.median(off[far >= np.percentile(far, 60)], axis=0)  # the most tinted part of the mask
+    return off, np.median(off[far >= np.percentile(far, 60)], axis=0)
+
+
+def without_shadow(pixels: np.ndarray, rgb: np.ndarray, cut: float = TINT_CUTS[0]) -> np.ndarray:
+    """The (N, 2) (row, col) ``pixels`` of a part's mask in the picture ``rgb`` without the shadow
+    that the mask took along. A shadow has the tint of the shelf around the mask, the part has its
+    own, and the edge between them is half way, or at the share ``cut`` of the part's tint. A part
+    with no tint of its own keeps its mask."""
+    off, own = _own_tint(pixels, rgb)
     if np.linalg.norm(own) < TINT_MIN:
         return pixels
     return pixels[off @ own > cut * (own @ own)]
+
+
+def without_dark(pixels: np.ndarray, rgb: np.ndarray) -> np.ndarray:
+    """``without_shadow`` for a part with no tint of its own, a white one: its ``pixels`` without the
+    ones under ``DARK_CUT`` of the brightness around the mask. A mask that is for the most part darker
+    than that, a black brick's, is kept as it is."""
+    around = _around(pixels, rgb)
+    if not len(around):
+        return pixels
+    light = rgb[tuple(pixels.T)].mean(axis=-1)
+    lit = light >= DARK_CUT * np.median(around.mean(axis=-1))
+    return pixels[lit] if lit.mean() >= 0.5 else pixels
 
 
 def classify(size) -> str:
@@ -310,6 +337,12 @@ def part_detection(pixels: np.ndarray, k, rot, pos, floor_z: float) -> dict:
     }
 
 
+def named_part(size, parts) -> bool:
+    """Whether a detection's ``size`` is, after ``catalogue_size``, one of ``parts``."""
+    size = catalogue_size(size)
+    return bool(size) and any(math.dist(size[:2], part) <= PART_SIZE_TOL_M for part in parts)
+
+
 def cut_detection(pixels: np.ndarray, rgb: np.ndarray, k, rot, pos, floor_z: float, parts=()):
     """``part_detection`` of a mask's ``pixels`` without its shadow. ``parts`` are the footprints
     (length, width) that can lie there. Of ``TINT_CUTS`` the first that leaves one of them counts,
@@ -319,11 +352,93 @@ def cut_detection(pixels: np.ndarray, rgb: np.ndarray, k, rot, pos, floor_z: flo
     for cut in TINT_CUTS if parts else TINT_CUTS[:1]:
         kept = pixels if cut is None else without_shadow(pixels, rgb, cut)
         det = part_detection(kept, k, rot, pos, floor_z)
-        size = catalogue_size(det["size"])
-        if size and any(math.dist(size[:2], part) <= PART_SIZE_TOL_M for part in parts):
+        if named_part(det["size"], parts):
             return det
         first = first or det
     return first
+
+
+def pair_edge(along: np.ndarray, tints: np.ndarray, reach: float) -> tuple[float, float]:
+    """(place, gap) of the line that parts a pair of bricks best by their colours: ``along`` are the
+    places (m) of its pixels on the axis that joins the two, ``tints`` their tints, and the line lies
+    within ``reach`` of 0. ``gap`` is how far apart the mean tints of its two sides are."""
+    best = (0.0, 0.0, 0.0)
+    for at in np.arange(-reach, reach + 1e-9, 0.001):
+        low = along < at
+        n = float(low.mean())
+        if 0.0 < n < 1.0:
+            gap = float(np.linalg.norm(tints[low].mean(axis=0) - tints[~low].mean(axis=0)))
+            best = max(best, (n * (1.0 - n) * gap**2, float(at), gap))
+    return best[1:]
+
+
+def pair_detections(pixels: np.ndarray, rgb: np.ndarray, k, rot, pos, floor_z: float, parts):
+    """The two detections of a mask that holds two equal bricks of ``parts`` end to end or side by
+    side, or [] for any other mask. Two bricks that touch show no floor between them, and the
+    segmenter takes them for one part.
+
+    The line between the two is where their tints part (``pair_edge``), and each brick's centre lies
+    half its own side from it. Two bricks of one colour end to end part in the middle. Side by side
+    two of one colour look like a wider brick, which does not show how they lie, and stay unread. So
+    does a mask with no tint of its own: a strip of light or of shadow has any size."""
+    off, own = _own_tint(pixels, rgb)
+    if np.linalg.norm(own) < TINT_MIN:
+        return []
+    for cut in TINT_CUTS[:-1]:  # never the whole mask: its shadow can be as long as a brick
+        # the two have tints of their own, so a pixel counts by how much tint it has, not by whose
+        inside = np.linalg.norm(off, axis=1) > max(cut * np.linalg.norm(own), TINT_MIN / 2)
+        kept, tints = pixels[inside], off[inside]
+        if len(kept) < 3:
+            continue
+        whole = part_detection(kept, k, rot, pos, floor_z)
+        centre, sides = np.array(whole["centre"]), np.array(whole["size"][:2]) - MASK_GROWTH_M
+        yaw = 2 * math.atan2(whole["quat"][3], whole["quat"][0])
+        u, v = kept[:, 1] + 0.5, kept[:, 0] + 0.5
+        xy = _plane_xy(u, v, k, rot, pos, floor_z + BRICK_HEIGHT_M) - centre[:2]
+        best = None
+        for turn, (along, across) in ((0.0, sides), (math.pi / 2, sides[::-1])):
+            axis = np.array([math.cos(yaw + turn), math.sin(yaw + turn), 0.0])
+            for part in parts:
+                for side, other in (part, part[::-1]):
+                    if math.dist((along, across), (2 * side, other)) > FOOTPRINT_OFF_M:
+                        continue
+                    at, gap = pair_edge(xy @ axis[:2], tints, side / 3)
+                    if gap < TINT_MIN:
+                        if side < other:
+                            continue
+                        at, gap = 0.0, 0.0
+                    if best is None or gap > best[0]:
+                        lies = yaw + turn + (0.0 if side >= other else math.pi / 2)
+                        best = (gap, at, axis, side, sorted(part)[::-1], lies)
+        if best is None:
+            continue
+        _, at, axis, side, footprint, lies = best
+        lies = math.pi / 2 - (math.pi / 2 - lies) % math.pi  # in (-pi/2, pi/2]
+        size = [*footprint, BRICK_HEIGHT_M]
+        return [
+            {
+                "centre": [float(v) for v in centre + (at + half) * axis],
+                "quat": [math.cos(lies / 2), 0.0, 0.0, math.sin(lies / 2)],
+                "size": size,
+                "cls": classify(size),
+            }
+            for half in (-side / 2, side / 2)
+        ]
+    return []
+
+
+def mask_detections(pixels: np.ndarray, rgb: np.ndarray, k, rot, pos, floor_z: float, parts=()):
+    """The detections of one mask: ``cut_detection``'s, or where the rig names the ``parts`` that can
+    lie there, the pair in the mask, or the mask without its dark end if only that is one of them."""
+    det = cut_detection(pixels, rgb, k, rot, pos, floor_z, parts)
+    if not parts or det["size"][0] > 3 * max(length for length, _ in parts):  # the whole floor
+        return [det]
+    # first the pair: the cut at one brick's tint can leave that brick alone and lose the other
+    pair = pair_detections(pixels, rgb, k, rot, pos, floor_z, parts)
+    if pair or named_part(det["size"], parts):
+        return pair or [det]
+    lit = part_detection(without_dark(pixels, rgb), k, rot, pos, floor_z)
+    return [lit if named_part(lit["size"], parts) else det]
 
 
 def catalogue_size(size) -> list[float] | None:

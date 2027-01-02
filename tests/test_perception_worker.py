@@ -142,6 +142,46 @@ def test_parts_finds_a_brick_without_the_shadow_beside_it(segmenter):
     assert found["size"][:2] == pytest.approx(brick[3:], abs=0.003)
 
 
+class MergingSegmenter(FakeSegmenter):
+    """The model where two bricks touch: one mask for both, and ``alone`` one for the yellow brick."""
+
+    def __init__(self, alone):
+        super().__init__()
+        self.alone = alone
+
+    def masks(self, rgb, points, each=1, min_score=0.0):
+        masks, sure = super().masks(rgb, points, each, min_score)
+        bright = rgb[..., 1] > 200
+        yellow = bright & (rgb[..., 0] > 150)
+        yellow[:, : np.argmax(yellow.any(axis=0)) + 2] = (
+            False  # under half of both, so it is distinct
+        )
+        for mask, (x, y) in zip(masks, points, strict=True):
+            if bright[int(y), int(x)]:
+                mask[:] = yellow if self.alone and yellow[int(y), int(x)] else bright
+        return masks, sure
+
+
+@pytest.mark.parametrize("alone", [False, True])
+def test_parts_reads_two_bricks_that_touch(alone):
+    rgb = np.full((480, 640, 3), 120, np.uint8)
+    yaw = 0.3
+    c, s = 0.0164 * math.cos(yaw), 0.0164 * math.sin(yaw)
+    pair = [(0.20 + n * c, n * s, yaw, 0.032, 0.016) for n in (-1, 1)]
+    for part, colour in zip(pair, [(230, 215, 40), (40, 230, 60)], strict=True):
+        rgb[footprint(RGB_CAM, part, 0.0096)] = colour
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, "JPEG", quality=95, subsampling=0)
+    jpeg = np.frombuffer(buf.getvalue(), np.uint8)
+    rig = RIG | {"parts": [[0.0318, 0.0158]]}
+    found = call("parts", jpeg, None, rig=rig, segmenter=MergingSegmenter(alone))[0]["detections"]
+    assert len(found) == 2
+    for part in pair:
+        assert min(math.dist(d["centre"][:2], part[:2]) for d in found) < 0.003
+    # without the list of parts the pair is one long brick
+    assert len(call("parts", jpeg, None, segmenter=MergingSegmenter(False))[0]["detections"]) == 1
+
+
 def test_parts_drops_what_lies_outside_the_tray():
     """A box wall behind the tray region gets prompts of the region, but its centre lies outside."""
     jpeg, _ = frame()
