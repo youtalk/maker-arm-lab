@@ -769,6 +769,50 @@ def test_a_rigs_wrist_look_and_the_policys_forward_take_turns(monkeypatch):
     assert payload["perception"]["wrist_looks"] == 1
 
 
+def test_a_look_that_no_selection_waits_for_takes_its_turn_on_the_gpu(monkeypatch):
+    """``real.perceive.RealPerception.fresh_look``: the loop lets it out while no forward runs and the
+    jaws have not closed in the cycle, and no forward starts before its answer is in."""
+    closed, asked = [], []
+    seen = loop.Cycle
+
+    class Cycle(seen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            closed.append(self)
+
+    monkeypatch.setattr(loop, "Cycle", Cycle)
+
+    class Rig(loop.SimPerception):
+        left = 0
+
+        def fresh_look(self, env, rig, i, may):
+            asked.append((may, closed[-1].first_close_at is None))
+            if not self.left and may and len(asked) > 5:
+                self.left = 4
+            self.left = max(0, self.left - 1)
+            return bool(self.left)
+
+    class Policy(_PlaysOn):
+        last_forward = None
+
+        def step(self, *args, play_on=None, **kwargs):
+            self.last_forward = len(self.flags) % 7 < 3
+            return super().step(*args, play_on=play_on, **kwargs)
+
+    monkeypatch.setattr(loop, "CYCLE_STEP_BUDGET", 40)
+    env, rig = _env_and_rig()
+    _place(env, SPREAD)
+    env.perception_backend = Rig((0.0, 0.0, 0.0))
+    policy = Policy(env, rig.oracle_factory)
+    payload = _rollout(env, rig, policy, **LATE)
+    env.close()
+    flags = "".join("p" if p else "." for _, p in policy.flags)
+    assert payload["perception"]["fresh_looks"] == len(re.findall("p+", flags)) > 1
+    assert flags.index("p") > 5 and set(re.findall("p+", flags)) == {"ppp"}
+    assert not any(may and not still for may, still in asked)
+    assert {may for may, still in asked if still} == {True, False}
+
+
 def test_a_target_that_a_rig_finds_gone_ends_its_cycle_and_the_loop_looks_again(monkeypatch):
     """``real.perceive.RealPerceiver.forget``: the first wrist look finds nothing, and here the
     perceiver takes the part for gone. The next look shows it, so all parts are placed in the end."""

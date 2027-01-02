@@ -565,6 +565,7 @@ def run4(rig_parts):
     """The perceiver after its first look, the env and a function that takes the next look."""
     worker, env, backend = rig_parts(slots=8, detections=[det(*BLUE), det(*RED)])
     env.camera, env.arm, env.base_z = RUN4_CAMERA, [START], 0.0337
+    backend.worker = worker
     perceiver = backend.perceiver(1, 0, {})
 
     def look(arm, places):
@@ -747,6 +748,82 @@ def test_on_the_rigs_retreat_the_look_waits_until_the_arm_hides_little(run4, wor
     env.arm = [RELEASE]  # the policy's own release does not wait
     backend.ask_look(env, rig, 0)
     assert backend._ahead is not None
+
+
+def _fresh(perceiver, env, places, may=True):
+    """A fresh look from the arm's pose ``env.arm``, which shows ``places``. Whether one was taken."""
+    backend, worker = perceiver.backend, perceiver.backend.worker
+    worker.detections = [det(*p) for p in places]
+    for d in worker.detections:
+        d["centre"][2] -= env.base_z
+    taken = backend.fresh_look(env, _Rig(), 0, may)
+    while backend.fresh_look(env, _Rig(), 0, False):
+        time.sleep(0.005)
+    return taken
+
+
+def test_a_look_that_no_selection_waits_for_follows_one_that_the_arm_spoiled(run4, worker_calls):
+    """It is taken once, when the arm hides little, and only while nothing may have moved."""
+    perceiver, env, look = run4
+    backend, asked = perceiver.backend, worker_calls()
+    env.arm = [START]
+    assert not _fresh(perceiver, env, [BLUE])  # the switch is off
+    backend.fresh = True
+    assert not _fresh(perceiver, env, [BLUE])  # the last look had a free view
+    look(RELEASE, [])
+    assert not _fresh(perceiver, env, [BLUE])  # the arm is still over the area
+    env.arm = [START]
+    assert not _fresh(perceiver, env, [BLUE], may=False) and worker_calls() == asked + 1
+    sizes = perceiver.sizes
+    assert _fresh(perceiver, env, [BLUE, RED]) and worker_calls() == asked + 2
+    assert not _fresh(perceiver, env, [BLUE]) and perceiver.sizes is sizes
+
+
+PUSHED = (0.1836, -0.0373)
+"""Blue, 30 mm nearer to the arm. Over the box the arm hides this place too, and red lies in the open."""
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_the_memory_is_a_fresh_looks_and_the_brick_in_the_hand_leaves_it(run4, found):
+    """The target was chosen from memory and then seen 30 mm beside it. The wrist camera finds it there,
+    the hand takes it, and the next look from over the box shows only the other brick."""
+    perceiver, env, look = run4
+    backend, env.marker_points = perceiver.backend, torch.tensor([[*BLUE, 0.005]])
+    backend.fresh = True
+    look(RELEASE, [])
+    env.arm = [START]
+    assert _fresh(perceiver, env, [PUSHED, RED])
+    backend.wrist_look(env, _Rig(), 0, 0)
+    if found:
+        backend.client.call = lambda *_: ({"look": [*PUSHED, 0.0]}, {})
+        assert backend.wrist(1, 0, {}).look(BLUE, 0.0, False)[:2] == PUSHED
+        del backend.client.call
+    perceiver.took = True
+    assert _places(look(RELEASE, [RED])) == ([RED] if found else [RED, PUSHED])
+    assert backend.wrist_place is None
+
+
+def test_a_target_that_a_fresh_look_does_not_show_is_forgotten_at_the_wrist_look(run4):
+    """The wrist camera misses one brick in 25, so a miss counts only where no look shows a brick."""
+    perceiver, env, look = run4
+    env.marker_points, perceiver.backend.fresh = torch.tensor([[*BLUE, 0.005]]), True
+    for places, gone in (([BLUE, RED], False), ([PUSHED, RED], True)):
+        look(START, [BLUE, RED])
+        look(RELEASE, [])
+        env.arm = [START]
+        assert _fresh(perceiver, env, places) and perceiver.forget(tried=False) is gone
+
+
+def test_a_selections_look_overtakes_a_fresh_one(run4):
+    perceiver, env, look = run4
+    backend = perceiver.backend
+    backend.fresh = True
+    look(RELEASE, [RED])
+    env.arm = [START]
+    assert backend.fresh_look(env, _Rig(), 0, True)  # it shows red alone
+    assert _places(look(START, [BLUE, RED])) == [BLUE, RED]
+    assert not backend.fresh_look(env, _Rig(), 0, False)
+    assert _places(look(RELEASE, [RED])) == [RED, BLUE]
 
 
 def test_looks_are_put_off_only_for_a_while_and_a_found_part_starts_anew(run4, worker_calls):

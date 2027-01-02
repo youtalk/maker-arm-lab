@@ -169,7 +169,7 @@ SKIPS_MAX = 6
 @dataclass(frozen=True)
 class OverheadLook:
     """One perceive call's input: the frame bundle and the FK pick point. A look taken ahead gets its
-    bundle with the answer (``RealPerception._send``)."""
+    bundle with the answer (``RealPerception._take``)."""
 
     header: dict | None
     arrays: dict | None
@@ -242,6 +242,8 @@ class RealPerceiver:
         (2026-12-31) the hand hovered over the empty shelf, hid another piece of it each time, and the
         loop looked six times more, for 12 s."""
         self._skips = 0
+        self.blind = False
+        """Whether the arm hid more than ``FEW_HIDDEN`` points of the area in the last look."""
         self.took = self.put = False
         """Whether the last cycle lifted its target, and whether it let go of it over a box. The loop
         sets both before each look."""
@@ -286,7 +288,8 @@ class RealPerceiver:
         then went down at its old place five times in two tries, while the wrist camera found nothing
         six times."""
         place = self.backend.env.marker_points[0].tolist()
-        if not tried and not any(_near(d, [place]) for d in self._kept):
+        plain = [d for d in self._seen if not _near(d, [k.centre for k in self._kept])]
+        if not tried and any(_near(d, [place]) for d in plain):
             return False
         self._seen = [d for d in self._seen if not _near(d, [place])]
         self._unseen = np.True_
@@ -312,7 +315,48 @@ class RealPerceiver:
             frame, (reply, _) = self.backend.answer(look.reply)
             look = replace(look, header=frame.header, arrays=frame.arrays)
         hidden = self.backend.hidden(look)
-        self.last_look = look
+        self.last_look, self.blind = look, bool(hidden.area.sum() > FEW_HIDDEN)
+        self.backend.drop_fresh_look()
+        named, others = self._parts(reply)
+        self.not_parts += others
+        seen = [d for d in named if not hidden(d)]
+        # A part under the arm is unknown, not gone: it stays where the last look saw it, unless
+        # it was the target (the frozen marker, or where the wrist camera found it) of a cycle that
+        # lifted it.
+        gone = self.backend.target_places() if self.took else []
+        self._keep(seen, hidden, gone)
+        seen += self._kept
+        self.not_parts += sum(hidden(d) for d in named)
+        detections = [replace(d, sim_index=j) for j, d in enumerate(seen[: self.backend.num_slots])]
+        empty = not detections and not self._seen
+        places = [*gone, *(d.centre for d in detections)]
+        if any(not hidden(d) and not _near(d, places) for d in self._seen):
+            # A part went out of plain view. The hand pushed it, or the segmenter missed it: one more
+            # look at every place.
+            self._unseen = np.ones_like(hidden.area)
+        else:
+            self._unseen = self._unseen & hidden.area if empty or self.put else hidden.area
+        self._skips = self._skips if empty else 0
+        self._seen, self.backend.wrist_place = detections, None
+        self.sizes = [d.size for d in detections]
+        view.put_scene(detections, self._box_poses)
+        unseen = hidden.area if detections else self._unseen
+        return PerceivedState(detections, self._box_poses, covered=bool(unseen.sum() > ONE_PLACE))
+
+    def refresh(self, look: OverheadLook) -> None:
+        """Bring the memory up to date with a look that no selection waits for
+        (``RealPerception.fresh_look``). The cycle's target and the sizes stay those of its
+        selection."""
+        frame, (reply, _) = self.backend.answer(look.reply)
+        hidden = self.backend.hidden(replace(look, header=frame.header, arrays=frame.arrays))
+        seen = [d for d in self._parts(reply)[0] if not hidden(d)]
+        self._keep(seen, hidden, [])
+        self._seen, self._unseen = seen + self._kept, hidden.area
+        view.put_scene(self._seen, self._box_poses)
+
+    def _parts(self, reply: dict) -> tuple[list[Detection], int]:
+        """The detections of a ``parts`` reply that have a size the rig names, and the number of the
+        others."""
         found = []
         for d in reply.get("detections", []):
             try:
@@ -329,31 +373,12 @@ class RealPerceiver:
                 )
             )
         named = [d for d in found if self.backend.env.rig.may_lie(d.size)]
-        self.not_parts += len(found) - len(named)
-        seen = [d for d in named if not hidden(d)]
-        # A part under the arm is unknown, not gone: it stays where the last look saw it, unless
-        # it was the target (the frozen marker) of a cycle that lifted it.
-        gone = [self.backend.env.marker_points[0].tolist()] if self.took else []
-        self._kept = [
-            d for d in self._seen if hidden(d) and not _near(d, [*gone, *(s.centre for s in seen)])
-        ]
-        seen += self._kept
-        self.not_parts += sum(hidden(d) for d in named)
-        detections = [replace(d, sim_index=j) for j, d in enumerate(seen[: self.backend.num_slots])]
-        empty = not detections and not self._seen
-        places = [*gone, *(d.centre for d in detections)]
-        if any(not hidden(d) and not _near(d, places) for d in self._seen):
-            # A part went out of plain view. The hand pushed it, or the segmenter missed it: one more
-            # look at every place.
-            self._unseen = np.ones_like(hidden.area)
-        else:
-            self._unseen = self._unseen & hidden.area if empty or self.put else hidden.area
-        self._skips = self._skips if empty else 0
-        self._seen = detections
-        self.sizes = [d.size for d in detections]
-        view.put_scene(detections, self._box_poses)
-        unseen = hidden.area if detections else self._unseen
-        return PerceivedState(detections, self._box_poses, covered=bool(unseen.sum() > ONE_PLACE))
+        return named, len(found) - len(named)
+
+    def _keep(self, seen: list[Detection], hidden: Hidden, gone: list) -> None:
+        """Keep the known parts whose places the arm hides in a look that shows ``seen``."""
+        places = [*gone, *(s.centre for s in seen)]
+        self._kept = [d for d in self._seen if hidden(d) and not _near(d, places)]
 
     def classify(self, true_cls: str, part: int | None = None) -> str:
         """The wrist class ``lift_class`` measured, as it is."""
@@ -497,7 +522,9 @@ class RealWrist:
         if not _finite(look, 3):
             env.trip("perception", f"wrist look {look!r}")
             return None
-        return tuple(float(v) for v in look)
+        look = tuple(float(v) for v in look)
+        self.backend.wrist_place = look[:2]
+        return look
 
 
 class RealClassViews:
@@ -526,6 +553,7 @@ class RealPerception:
         read_lift: bool = True,
         ahead: bool = False,
         late: bool = False,
+        fresh: bool = False,
     ):
         self.env, self.client, self.num_slots = env, client, int(num_slots)
         self.read_lift = read_lift
@@ -533,8 +561,12 @@ class RealPerception:
         """Whether the next selection's picture is taken while the arm carries (``look_ahead``)."""
         self.late = late
         """Whether the arm goes on while the look after a stow is read (``ask_look``)."""
+        self.fresh = fresh
+        """Whether a look that the arm spoiled is followed by one that no selection waits for
+        (``fresh_look``)."""
         self._pool = ThreadPoolExecutor(1)
         self._ahead: OverheadLook | None = None
+        self._fresh: OverheadLook | None = None
         self._call: Future | None = None
         self.arm_shape = ArmShape()
         self.boxes: list[list[float]] = []
@@ -544,6 +576,8 @@ class RealPerception:
         self.last_perceiver: RealPerceiver | None = None
         self.wrist_target: tuple[float, tuple[float, float, float]] = (math.nan, (math.nan,) * 3)
         """The z (in the arm's base frame) and the size of the wrist look's target."""
+        self.wrist_place: tuple[float, float] | None = None
+        """Where the cycle's last wrist look found its target, in x and y."""
 
     def hidden(self, look: OverheadLook) -> Hidden:
         return Hidden(self, look)
@@ -599,10 +633,10 @@ class RealPerception:
             for p, c, side in zip(pick, env.rig.tray_centre, env.rig.tray_interior)
         ):
             return
-        self._send(env, rig, i)
+        self._ahead = self._take(env, rig, i)
 
-    def _send(self, env, rig, i: int) -> None:
-        """Take the picture of the next look now, with the arm's place in it, and let the worker read
+    def _take(self, env, rig, i: int) -> OverheadLook:
+        """Take the picture of a look now, with the arm's place in it, and let the worker read
         it while the arm goes on. Its JPEG and its camera's place are made on the call's thread too. On
         the loop's own they took the step to 93 ms, and the arm, which was moving, slowed down from
         0.77 to 0.45 rad/s (33 looks in the rehearsal of 2027-01-02)."""
@@ -613,7 +647,7 @@ class RealPerception:
             return frame, self.client.call("parts", frame.header, frame.arrays)
 
         pick = tuple(rig.pick_point(i).tolist())
-        self._ahead = OverheadLook(None, None, pick, env.overhead_arm(), self._start(read))
+        return OverheadLook(None, None, pick, env.overhead_arm(), self._start(read))
 
     def ask_look(self, env, rig, i: int, clear: bool = False) -> bool:
         """Whether the next look can be taken without a wait. The loop asks at each step from the
@@ -627,8 +661,42 @@ class RealPerception:
             if clear and self._arm_hides() > FEW_HIDDEN:
                 return True
             self.env.ticks.note_perception()
-            self._send(env, rig, i)
+            self._ahead = self._take(env, rig, i)
         return self._ahead is None or self._ahead.reply.done()
+
+    def fresh_look(self, env, rig, i: int, may: bool) -> bool:
+        """Whether a look that only brings the memory up to date is out. The loop asks at each step and
+        says whether one ``may`` be taken: no jaws have closed since the selection, so that nothing
+        moved, and the GPU is free.
+
+        At the policy's own release the arm hides 42 to 46 of the area's 49 points, so the look there
+        shows next to nothing, and 9 of 18 targets of runs 19 to 20s came from memory, which was up to
+        three bricks old. On its way to the next brick the hand uncovers the area 2.7 to 3.5 s after the
+        release and closes its jaws 4.5 s after that at the earliest (10 releases)."""
+        if self._fresh is None:
+            due = self.fresh and may and self.last_perceiver.blind
+            if not due or self._arm_hides() > FEW_HIDDEN:
+                return False
+            self.last_perceiver.blind = False
+            self.env.ticks.note_perception()
+            self._fresh = self._take(env, rig, i)
+        elif self._fresh.reply.done():
+            look, self._fresh = self._fresh, None
+            self.last_perceiver.refresh(look)
+        return self._fresh is not None
+
+    def drop_fresh_look(self) -> None:
+        """A selection's look is newer than one that is still out."""
+        self._fresh = None
+
+    def target_places(self) -> list:
+        """Where the cycle's target lay: the frozen marker point, and where the wrist camera found it. A
+        fresh look remembers a brick that was pushed where it lies now, which the marker does not
+        know."""
+        return [
+            self.env.marker_points[0].tolist(),
+            *([self.wrist_place] if self.wrist_place else []),
+        ]
 
     def _arm_hides(self) -> int:
         """How many of the 49 points of ``Hidden.area`` the arm hides at this step, from the camera's
@@ -644,6 +712,7 @@ class RealPerception:
         slot, whose size the worker looks for."""
         x, y, z = env.marker_points[i].tolist()
         self.wrist_target = (z - env.base_z, self.last_perceiver.sizes[b])
+        self.wrist_place = None
         return x, y, math.nan, False
 
     def lift_class(self, env, i: int):

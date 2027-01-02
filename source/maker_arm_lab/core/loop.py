@@ -368,6 +368,11 @@ release it hid 40 of 49 points, so the next target came from memory (2027-01-02)
 when the rig hands the arm back, never from the policy's old chunk: that is a plan from before the
 handoff.
 
+A rig's backend may take one more look in a cycle (``RealPerception.fresh_look``): the one at the policy's
+own release shows little, so the hand lets a second one out on its way to the next part. Nothing waits
+for its answer, which only brings the memory for the next selection up to date. Like a wrist look it takes
+turns with the policy's forward, and it is taken only before the cycle's first close.
+
 ``obs_delay`` O (MS7j readiness suite; 0 is off) hands the policy each env's camera frames
 from O control steps before, the real overhead frames' 91 to 114 ms. At each
 policy call the loop keeps the unstamped wrist and overhead frames, writes the frame from O calls
@@ -1580,6 +1585,7 @@ class EnvState:
     put: bool = False  # and let go of it over a box
     plays_on: bool = False  # ``late_look``: the policy's own chunk reaches past that release
     early: tuple | None = None  # ``late_look``: the step its answer is in at, and the answer
+    fresh_out: bool = False  # a rig's ``fresh_look`` is on its way
     wrist: perception.WristCamera | None = None  # ``wrist_fix``: this env's wrist look
     forces: list[float] = field(default_factory=list)  # MS7d: N, each approach step's force
     events: Counter = field(default_factory=Counter)  # MS7f: EVENT_NAMES this episode ran
@@ -2432,8 +2438,8 @@ def _wrist_look(
     miss or a covered target keeps the serving row as it is, and a rig's perceiver says whether
     the part is gone (``forget``), which ends the cycle on the next step. ``late`` lets a wrist camera with
     ``ask`` answer on a later step, and the hand goes on meanwhile. Its picture is this step's, and while
-    the policy's forward has the GPU (``busy``) the camera's network waits with it: beside each other a
-    forward of 168 ms took 244 (2027-01-02)."""
+    the policy's forward or another look has the GPU (``busy``) the camera's network waits with it: beside
+    each other a forward of 168 ms took 244 (2027-01-02)."""
     c = st.cycle
     due = look_due(c, pick, row if c.serving_row is None else c.serving_row)
     if c.asked is None:
@@ -3279,6 +3285,7 @@ def rollout(
     # A rig takes the next selection's picture during the carry, where a selection costs a stop.
     look_ahead = getattr(backend_of(env), "look_ahead", None) if perceived else None
     ask_look = getattr(backend_of(env), "ask_look", None) if perceived else None
+    fresh_look = getattr(backend_of(env), "fresh_look", None) if perceived else None
 
     def look_is_out(st: EnvState, i: int, **when) -> bool:
         """``late_look``: whether env ``i`` still waits for the look that it took at the release, or
@@ -3658,9 +3665,10 @@ def rollout(
                 state = level.state(torch.from_numpy(state)).numpy()
                 context = None if context is None else level.rows(context)
             extra = {"replan": replan.numpy().copy()} if replan_on_switch else {}
-            for i, st in enumerate(states):  # no forward starts beside a wrist look that is out
+            for i, st in enumerate(states):  # no forward starts beside a look that is out
                 if st.cycle is not None and st.cycle.asked is not None and rig.idle[i]:
                     play_on[i] = play_on[i] or not st.cycle.asked[0].done()
+                play_on[i] = play_on[i] or st.fresh_out
             if late_look or bool(play_on.any()):
                 extra["play_on"] = play_on.numpy().copy()
             if retry_noise_at:  # each env's retry mode, which lasts to its cycle's end
@@ -3678,6 +3686,14 @@ def rollout(
             if level is not None:
                 policy_action = level.command(policy_action)
             busy = bool(getattr(policy, "last_forward", None))  # the server says so, if it can
+            if fresh_look is not None:
+                for i, st in enumerate(states):
+                    if bool(tracker.done[i]):
+                        continue
+                    c, was_out = st.cycle, st.fresh_out
+                    still = c is not None and c.first_close_at is None and c.asked is None
+                    st.fresh_out = fresh_look(env, rig, i, still and rig.idle[i] and not busy)
+                    st.counts["fresh_looks"] += st.fresh_out and not was_out
             replan.zero_()
             play_on.zero_()
             if triggers is not None:
@@ -3757,7 +3773,8 @@ def rollout(
                         continue
                     c = st.cycle
                     if wrist_fix:
-                        _wrist_look(st, env, rig, i, picks[i], ctx_target[i], glide, busy)
+                        wait = busy or st.fresh_out
+                        _wrist_look(st, env, rig, i, picks[i], ctx_target[i], glide, wait)
                         trims[i].asked = c.asked is not None
                     # CONTEXT_TARGET_NAMES: z at 2, width at 5, half height 6. ``wrist_fix``
                     # serves the last wrist look's row; the policy keeps ``ctx_target``'s.
@@ -4428,6 +4445,7 @@ def rollout(
                 + (MARKER_COUNTS if marker_bias else ())
                 + (WRIST_COUNTS if wrist_fix else ())
                 + (("wrist_held_steps",) if wrist_fix and glide else ())
+                + (("fresh_looks",) if fresh_look is not None else ())
                 + (CLASSIFIER_COUNTS if classifier is not None else ())
                 + (LIFT_VIEW_COUNTS if lift_view_steps else ())
                 + (MISSED_LIFT_COUNTS if missed_lift else ())
