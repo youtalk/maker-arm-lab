@@ -28,6 +28,7 @@ other settings before it connects the arm:
 - ``pi05_flow``: adapted to the teacher that moves without stops and turns the wrist clockwise
   (``TEACHER="--flow --descend_speed 2.5 --wrist_max_deg 45"``), in the view of that stand where it was
   measured (``OVERHEAD=shelf``), with a short forward in the background.
+- ``pi05_flow_4_graph``: the same policy with that forward replayed as a CUDA graph, at a shorter delay.
 
 Every policy so far learned over a desk level with the arm's base, so the loop serves it with
 ``level_desk`` at the drop of the rig's desk (``desk_z`` in the rig JSON). Measure that height: a
@@ -162,6 +163,18 @@ SERVED_PI05_FAST = {
 Jetson Thor it took 0.27 s in the loop, and 0.356 s at most in the 103 forwards of run 10. Six steps are
 0.4 s at half pace. In the simulator the policy of ``pi05_flow`` put 182 of 200 parts into the right box
 so, 184 at a delay of 7, 160 at 5, and 177 with the long forward at a delay of 12."""
+SERVED_PI05_GRAPH = {
+    **SERVED_PI05_FAST,
+    "infer_delay": 4,
+    "play_rows": 7,
+    "rtc_closed": True,
+    "cuda_graph": True,
+}
+"""The same with a younger picture: ``--infer_delay 4 --play_rows 7 --rtc_closed --cuda_graph``. On the
+Jetson Thor the replayed forward took 170 ms at the median and 189 ms at most in 972 forwards beside
+the arm's loop, the cameras and the perception worker (2027-01-02, simulated arm), so it fits in 4 steps
+of 67 ms. In the simulator, on ten heaps of 20 parts, the policy left 5 of 200 parts so, 6 at a delay of 5
+with the same rows and 5 at a delay of 6, in 206, 212 and 213 tries."""
 SERVED_PI05_SWITCHES = {
     **SERVED_SWITCHES,
     "retry_noise_at": 20,
@@ -169,6 +182,7 @@ SERVED_PI05_SWITCHES = {
     "lift_budget": 300,
     "lift_limit": 45,
     "up_limit": 120,
+    "carry_limit": 450,
     "close_on": True,
     "grip_guard": True,
     "look_pose": True,
@@ -184,6 +198,8 @@ A part held for ``lift_limit`` steps with no rise begun, 3 s at half pace, goes 
 simulator the policy of ``pi05_flow`` began to rise after 17 steps at the median and 22 at p90. It
 stood 45 steps in 30 of 1,052 tries, each with the target in the jaws, and 16 of them ended with no
 stow. One held for ``up_limit`` steps in a row and not 5 cm up, 8 s at half pace, goes there too.
+So does one held for ``carry_limit`` steps in all, 30 s at half pace, wherever the hand is: in 207
+tries with all these rules on the simulator one reached it, and it was stowed.
 ``close_on`` grips a brick that lies on its long side, 10 mm between the jaws and not 12.
 ``grip_guard`` keeps a part that the policy would let go on its way up: with white and clear bricks,
 40 % of them turned over or on a side, 189 of 200 parts went into the right box with it and 184
@@ -241,6 +257,9 @@ POLICIES = {
     ),
     "pi05_flow": Served(  # adapted to the teacher of --flow, in the view of the shelf
         SERVED_PI05_FAST, SERVED_MOVING_SWITCHES, "shelf_view", PI05_FORWARD_S
+    ),
+    "pi05_flow_4_graph": Served(
+        SERVED_PI05_GRAPH, SERVED_MOVING_SWITCHES, "shelf_view", PI05_FORWARD_S
     ),
 }
 

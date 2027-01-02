@@ -224,7 +224,7 @@ def test_pi05_is_served_as_its_reads_were():
     added = {k.strip("-"): float(v) for k, v in zip(*[iter(client)] * 2)}
     pi05 = real_eval_heap.POLICIES["pi05_rig"]
     # since the rig's first runs, 2026-12-31
-    rig = {"lift_budget": 300, "lift_limit": 45, "up_limit": 120}
+    rig = {"lift_budget": 300, "lift_limit": 45, "up_limit": 120, "carry_limit": 450}
     rig |= {"close_on": True, "grip_guard": True, "look_pose": True}
     rig |= {"square_above": 0.080, "scripted_rake": False}
     assert pi05.switches == {**real_eval_heap.SERVED_SWITCHES, **added, **rig}
@@ -251,6 +251,11 @@ def test_pi05_is_served_as_its_reads_were():
         inference={**moving, "infer_delay": 6, "num_inference_steps": 5, "vision_autocast": True},
         view="shelf_view",
     )
+    flow = real_eval_heap.POLICIES["pi05_flow"]
+    graph = {"infer_delay": 4, "play_rows": 7, "rtc_closed": True, "cuda_graph": True}
+    assert real_eval_heap.POLICIES["pi05_flow_4_graph"] == dataclasses.replace(
+        flow, inference={**flow.inference, **graph}
+    )
     act = real_eval_heap.POLICIES["act_s"]
     assert act == real_eval_heap.Served(
         real_eval_heap.SERVED_INFERENCE, real_eval_heap.SERVED_SWITCHES, "", 0.0
@@ -275,6 +280,7 @@ def test_the_policy_flag_picks_the_loops_switches(monkeypatch, capsys):
         "lift_budget": 300,
         "lift_limit": 45,
         "up_limit": 120,
+        "carry_limit": 450,
         "close_on": True,
         "grip_guard": True,
         "look_pose": True,
