@@ -66,9 +66,16 @@ FOCAL_PX = 685.5
 BASE_OVER_DESK_M = 0.034
 TRAY_X, TRAY_Y = (0.11, 0.21), (0.13, 0.225)
 """m, the ranges of the tray's inner sides."""
-SOFT_SUNS = 4
-"""How many suns, a few degrees apart, one picture is the mean of: a room's lamp is broad, and its
-shadow has no edge."""
+RIG_TRAY = (0.130, 0.160)
+"""m, the inner sides of the white tray on the first real arm's shelf."""
+RIG_LAMP = (math.radians(63.0), math.radians(90.0))
+"""That room's lamp in the evening, from the shadows of 14 bricks: how far off straight down it
+shines, and which way over the shelf (towards +y)."""
+LAMP_FRAMES = 6
+"""How many renders one picture is the mean of. They share the room's lamps, and a lamp stands a
+little elsewhere in each: it is broad, and its shadow has a soft edge."""
+LAMP_M, SHADOW_HALF_M = 1.5, 0.6
+"""m, a lamp's distance and half the side of its shadow map: the view, the arm and the boxes."""
 # fmt: off
 LEGO = (
     "f4f4f4", "f4f4f4", "a0a5a9", "6c6e68", "05131d", "c91a09", "720e0f", "0055bf",
@@ -92,10 +99,18 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--out_dir", required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--pictures", type=int, default=200)
+    parser.add_argument(
+        "--rig_like",
+        type=float,
+        default=0.0,
+        help="the share of the pictures with the first real arm's tray, lamp and lens, each nearly",
+    )
     parser.add_argument("--most", type=int, default=MOST, help="the most parts in one scene")
     args = parser.parse_args(argv)
     if args.pictures <= 0 or args.most <= 0:
         parser.error("--pictures and --most must be positive")
+    if not 0.0 <= args.rig_like <= 1.0:
+        parser.error("--rig_like is a share")
     return args
 
 
@@ -153,15 +168,18 @@ def lay(rng: random.Random, sizes, gap: float, radius: float = math.inf) -> list
     return [placed[k] for k in range(len(sizes))]
 
 
-def build(rng: random.Random, most: int) -> tuple[MjLegoSortEnv, dict]:
-    """One scene at rest: its env, and what it is."""
+def build(rng: random.Random, most: int, rig: bool = False) -> tuple[MjLegoSortEnv, dict]:
+    """One scene at rest: its env, and what it is. With ``rig`` in the real arm's tray, with more
+    parts on their sides."""
     count = rng.randint(1, most if rng.random() < 0.7 else min(8, most))
     families = FAMILIES if rng.random() < 0.5 else ()
     kinds = parts.catalog(families)
     if rng.random() < 0.25:  # a heap of a few kinds, as a tray of 2x4s is
         kinds = rng.sample(kinds, 3)
-    laid, tray = rng.random() < 0.5, rng.random() < 0.9
+    laid, tray = rng.random() < (0.7 if rig else 0.5), rig or rng.random() < 0.9
     sides = (rng.uniform(*TRAY_X), rng.uniform(*TRAY_Y))
+    if rig:
+        sides = tuple(v + rng.uniform(-0.004, 0.004) for v in RIG_TRAY)
     # the parts must find room on the floor, where they lie flat
     room = (0.45 if laid else 1.6) * sides[0] * sides[1]
     drawn = [rng.choice(kinds) for _ in range(count)]
@@ -172,7 +190,7 @@ def build(rng: random.Random, most: int) -> tuple[MjLegoSortEnv, dict]:
         rng.uniform(0.09 + sides[0] / 2, 0.30 - sides[0] / 2),
         rng.uniform(-0.01, 0.01),
     )
-    layout.TRAY_WALL_HEIGHT = rng.uniform(0.008, 0.03)
+    layout.TRAY_WALL_HEIGHT = 0.012 if rig else rng.uniform(0.008, 0.03)
     draw = layout.sample_run_draw(rng)
     draw["slot_colors"] = (0, 1, 2, 3)
     env = MjLegoSortEnv(
@@ -182,19 +200,21 @@ def build(rng: random.Random, most: int) -> tuple[MjLegoSortEnv, dict]:
         parts=drawn,
         desk_boxes=4,
         tray=tray,
-        tray_lean_deg=rng.choice((45.0, rng.uniform(1.0, 45.0))) if tray else 0.0,
+        tray_lean_deg=rng.choice((45.0, 45.0 if rig else rng.uniform(1.0, 45.0))) if tray else 0.0,
         class_names=parts.PART_CLASSES,
         stress=Stress(
             part_looks=True,
             flat_tray=tray,
             desk_drop=BASE_OVER_DESK_M,
             sparse_gap=rng.uniform(0.05, 0.95) if laid else 0.0,  # ``lay`` reads it as a chance
-            sparse_turned=rng.uniform(0.0, 0.7) if laid else 0.0,
+            sparse_turned=(rng.uniform(0.3, 0.9) if rig else rng.uniform(0.0, 0.7))
+            if laid
+            else 0.0,
         ),
     )
     env.cameras = False  # no policy frames
     env.reset(seed=rng.randrange(2**31))
-    return env, {"laid": laid, "tray": tray, "families": bool(families)}
+    return env, {"laid": laid, "tray": tray, "families": bool(families), "rig": rig}
 
 
 def pose_arm(env, rng: random.Random) -> str:
@@ -212,23 +232,33 @@ def pose_arm(env, rng: random.Random) -> str:
     return "waiting" if u < 0.75 else "anywhere"
 
 
-def paint(env, rng: random.Random) -> None:
-    """Colours for everything in the scene."""
+def _near(rgb, rng: random.Random) -> list[float]:
+    """A colour as good as ``rgb``."""
+    return [min(max(c + rng.gauss(0, 0.02), 0.01), 1.0) for c in rgb]
+
+
+def paint(env, rng: random.Random, rig: bool = False) -> None:
+    """Colours for everything in the scene. In a third of the scenes half of the parts have the
+    tray's own colour, as a white brick in a white tray."""
     m, h = env.models[0], env.handles
+    white = _near([rng.uniform(0.6, 1.0)] * 3, rng)
+    floor = white if rig or rng.random() < 0.45 else draw_tray_colour(rng)
+    m.geom_rgba[env._tray_geoms, :3] = floor
+    alike = 0.5 if rng.random() < 0.33 else 0.0
     for geoms in h.body_geoms:
-        if rng.random() < 0.7:
-            code = rng.choice(LEGO)
-            shade = rng.uniform(0.75, 1.1)
-            rgb = [int(code[i : i + 2], 16) / 255 * shade + rng.gauss(0, 0.02) for i in (0, 2, 4)]
-            rgba = (*(min(max(c, 0.01), 1.0) for c in rgb), 1.0)
+        u = rng.random()
+        if u < alike:
+            shade = rng.uniform(0.85, 1.15)
+            rgba = (*_near([shade * c for c in floor], rng), 1.0)
+        elif u < alike + 0.7 * (1 - alike):
+            code, shade = rng.choice(LEGO), rng.uniform(0.75, 1.1)
+            rgba = (*_near([int(code[i : i + 2], 16) / 255 * shade for i in (0, 2, 4)], rng), 1.0)
         else:
             rgba = draw_look(rng)
         dark = rng.uniform(*HOLLOW_SHADE)
         hollow = (*(dark * c for c in rgba[:3]), rgba[3])
         for g in geoms:
             m.geom_rgba[g] = hollow if g in env._hollow_geoms else rgba
-    white = (rng.uniform(0.6, 1.0),) * 3
-    m.geom_rgba[env._tray_geoms, :3] = white if rng.random() < 0.35 else draw_tray_colour(rng)
     wood = colorsys.hsv_to_rgb(rng.uniform(0.05, 0.12), rng.uniform(0.0, 0.5), rng.uniform(0.2, 1))
     grey = (rng.uniform(0.05, 1.0),) * 3
     m.geom_rgba[h.desk_geom, :3] = rng.choice((wood, grey))
@@ -238,32 +268,54 @@ def paint(env, rng: random.Random) -> None:
             m.geom_rgba[g, :3] = boxes
 
 
-def light(m, rng: random.Random) -> tuple[float, list[float]]:
-    """Draw the room's light and return the sun's strength and its direction."""
-    level, sun = rng.uniform(0.55, 1.5), rng.choice((0.0, rng.uniform(0.1, 0.9)))
-    tint = scene.dome_tint(rng.uniform(3000.0, 8000.0))
-    ambient = rng.uniform(0.25, 0.8)
+def light(m, rng: random.Random, rig: bool = False) -> list[np.ndarray]:
+    """Draw the room's light, and return the directions of its 0 to 3 lamps, often low ones: the
+    real room's stands 30 degrees high. The lamps cast the shadows. The rest comes from everywhere
+    and is often colder. ``level`` is what the floor gets from both together. With ``rig`` there is
+    one lamp, near where the real one is, and a shadow has about 0.55 of the floor's light."""
+    level, share = rng.uniform(0.5, 1.15), rng.uniform(0.1, 0.75)
+    warm, cold = sorted(rng.uniform(2700.0, 9000.0) for _ in range(2))
+    lamps = [np.array(_down(rng, 68.0)) for _ in range(rng.choice((0, 1, 1, 1, 1, 2, 3)))]
+    if rig:
+        tilt, turn = RIG_LAMP[0] + rng.gauss(0, 0.07), RIG_LAMP[1] + rng.gauss(0, 0.17)
+        side, share = math.sin(tilt), rng.uniform(0.36, 0.60)
+        lamps = [np.array([side * math.cos(turn), side * math.sin(turn), -math.cos(tilt)])]
+    if not lamps:
+        share = 0.0
+    ambient, rest = rng.uniform(0.25, 0.8), (1 - share) * level * scene.dome_tint(cold)
     dome, s = m.light("dome").id, m.light("sun").id
-    m.light_ambient[dome] = ambient * level * tint
-    m.light_diffuse[dome] = (1 - ambient) * level * tint
+    m.light_ambient[dome] = ambient * rest
+    m.light_diffuse[dome] = (1 - ambient) * rest
     m.light_specular[dome] = rng.uniform(0.0, 0.3)
     m.light_dir[dome] = _down(rng, 30.0)
-    m.light_diffuse[s] = sun
-    m.light_specular[s] = sun * rng.uniform(0.0, 0.5)
-    return sun, _down(rng, 60.0)
+    m.light_diffuse[s] = share * level * scene.dome_tint(warm)
+    m.light_specular[s] = share * level * rng.uniform(0.0, 0.5)
+    return lamps
+
+
+def aim(m, d, lamp: np.ndarray) -> None:
+    """Shine the sun along ``lamp`` at the view's middle. A narrow shadow map around it has no
+    stray dots on the floor."""
+    s, (x0, x1, y0, y1) = m.light("sun").id, reader.REGION
+    m.light_dir[s] = lamp / np.linalg.norm(lamp)
+    m.light_pos[s] = np.array([(x0 + x1) / 2, (y0 + y1) / 2, 0.0]) - LAMP_M * m.light_dir[s]
+    m.vis.map.shadowclip = SHADOW_HALF_M / m.stat.extent
+    mujoco.mj_camlight(m, d)
 
 
 def _down(rng: random.Random, tilt_max_deg: float) -> list[float]:
-    """A unit vector up to ``tilt_max_deg`` off straight down."""
-    tilt, turn = math.radians(rng.uniform(0.0, tilt_max_deg)), rng.uniform(0.0, 2 * math.pi)
+    """A unit vector up to ``tilt_max_deg`` off straight down, evenly over that disc."""
+    tilt, turn = math.radians(tilt_max_deg * math.sqrt(rng.random())), rng.uniform(0, 2 * math.pi)
     side = math.sin(tilt)
     return [side * math.cos(turn), side * math.sin(turn), -math.cos(tilt)]
 
 
-def place_camera(m, cam: int, rng: random.Random) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-    """Put the camera ``cam`` near the real lens and turn it so that its square picture just holds
+def place_camera(
+    m, cam: int, rng: random.Random, spread: float = LENS_SPREAD_M
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Put the camera ``cam`` up to ``spread`` beside the real lens and turn it so that its square picture just holds
     the reader's view, at the real camera's pixels per angle. (K, rot, pos, its pixels)."""
-    pos = np.array([v + rng.uniform(-1, 1) * LENS_SPREAD_M for v in LENS])
+    pos = np.array([v + rng.uniform(-1, 1) * spread for v in LENS])
     x0, x1, y0, y1 = reader.REGION
     rays = np.array([(x, y, 0.0) for x in (x0, x1) for y in (y0, y1)]) - pos
     rays /= np.linalg.norm(rays, axis=1, keepdims=True)
@@ -281,18 +333,23 @@ def place_camera(m, cam: int, rng: random.Random) -> tuple[np.ndarray, np.ndarra
     return np.array([[focal, 0, size / 2], [0, focal, size / 2], [0, 0, 1.0]]), rot, pos, size
 
 
-def shoot(env, cam: int, size: int, rng: random.Random) -> np.ndarray:
+def shoot(env, cam: int, size: int, rng: random.Random, rig: bool = False) -> np.ndarray:
     """The camera's picture: the mean over a broad light's directions, a soft lens, the sensor's
     noise and the stream's JPEG."""
     m, d = env.models[0], env.datas[0]
-    sun, way = light(m, rng)
-    s, broad = m.light("sun").id, rng.uniform(0.0, 0.18)
+    lamps = light(m, rng, rig)
+    s, full = m.light("sun").id, m.light_diffuse[m.light("sun").id].copy()
+    broad = rng.choice((rng.uniform(0.0, 0.04), rng.uniform(0.04, 0.18)))
+    if rig:  # its shadows have an edge
+        broad = rng.uniform(0.0, 0.05)
     m.vis.global_.offwidth = m.vis.global_.offheight = size
     frames = []
     with mujoco.Renderer(m, size, size) as r:
-        for _ in range(SOFT_SUNS if sun else 1):
-            turned = np.array(way) + [broad * rng.uniform(-1, 1) for _ in range(3)]
-            m.light_dir[s] = turned / np.linalg.norm(turned)
+        for i in range(LAMP_FRAMES if lamps else 1):
+            if lamps:
+                lamp = lamps[i % len(lamps)]
+                m.light_diffuse[s] = full / -lamp[2]  # a low lamp lights an upright face more
+                aim(m, d, lamp + [broad * rng.uniform(-1, 1) for _ in range(3)])
             r.update_scene(d, camera=cam)
             frames.append(r.render().astype(np.float32))
     image = np.mean(frames, axis=0)
@@ -367,20 +424,23 @@ def render(args) -> dict:
     done = total = refused = 0
     with open(out / f"{args.seed}.jsonl", "w") as rows:
         while done < args.pictures:
+            rig = args.rig_like > 0 and rng.random() < args.rig_like
             try:
-                env, what = build(rng, args.most)
+                env, what = build(rng, args.most, rig)
             except ValueError:  # no room for the draw
                 refused += 1
                 if refused > 50 + 5 * args.pictures:
                     raise
                 continue
             what["arm"] = pose_arm(env, rng)
-            paint(env, rng)
+            paint(env, rng, rig)
             m = env.models[0]
-            k, rot, pos, size = place_camera(m, env._cam_overhead, rng)
+            k, rot, pos, size = place_camera(
+                m, env._cam_overhead, rng, 0.015 if rig else LENS_SPREAD_M
+            )
             mujoco.mj_forward(m, env.datas[0])
             found = label(env, pos)
-            image = shoot(env, env._cam_overhead, size, rng)
+            image = shoot(env, env._cam_overhead, size, rng, rig)
             view = reader.rectify(image, reader.view_homography(k, rot, pos, 0.0))
             name = f"{args.seed}_{done:05d}.jpg"
             Image.fromarray(view).save(out / name, quality=92)
