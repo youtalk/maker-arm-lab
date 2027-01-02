@@ -1,0 +1,25 @@
+# The viewer of scripts/real_view.py at every start of the Jetson, as a systemd user unit. The
+# README says how to install it. rig.json is a link to the rig file in use. CPUs 0 and 5 stay free:
+# they serve the CAN adapter's interrupts and the arm's loop.
+[Unit]
+Description=The rig's cameras and scene for Conduit
+Wants=conduit-router.service
+After=conduit-router.service
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/src/maker-arm-lab-view
+Environment=ROS_DOMAIN_ID=123 PYTHONDONTWRITEBYTECODE=1
+CPUAffinity=1-4 6-13
+CPUSchedulingPolicy=idle
+# It never starts in the middle of a run: it waits for the end of the run.
+ExecStartPre=/usr/bin/bash -c 'while pgrep -f "^[^ ]*maker-arm-cli serve --interface can|^[^ ]*python[^ ]* [^ ]*real_eval_heap.py|^bash [^ ]*real_steps/arm.sh" > /dev/null; do sleep 2; done'
+TimeoutStartSec=infinity
+ExecStart=/usr/bin/bash -c 'source /opt/ros/jazzy/setup.bash && PYTHONPATH=$$PWD/source:$$PYTHONPATH exec .venv/bin/python scripts/real_view.py --rig %h/data/conduit-view/rig.json --arm'
+# After an error again in 10 s, for ever.
+Restart=always
+RestartSec=10
+KillMode=mixed
+
+[Install]
+WantedBy=default.target
