@@ -381,12 +381,13 @@ LOOP_SWITCHES = (
     "glide",
     "close_on",
     "grip_guard",
+    "look_pose",
 )
 """The heap loop's protocol switches (core.loop.rollout); the client records them in the
 payload's inference block under "loop", and the cache matches on them. ``carry_guard`` (MS7g),
-``pi05_prompt`` and ``release_handoff`` (MS7i), ``snap_measured``, ``glide``, ``close_on`` and
-``grip_guard`` are recorded only when on, so a payload without one ran with it off. The last five
-reach the client through --client_flags."""
+``pi05_prompt`` and ``release_handoff`` (MS7i), ``snap_measured``, ``glide``, ``close_on``,
+``grip_guard`` and ``look_pose`` are recorded only when on, so a payload without one ran with it
+off. The last six reach the client through --client_flags."""
 LOOP_SETTINGS = (
     "rake_cap",
     "retry_noise_at",
@@ -456,6 +457,17 @@ def noise_scales_key(text: str) -> str:
     return ",".join(f"{k}={repr(float(scales[k])).removesuffix('.0')}" for k in names)
 
 
+STRESS_SWITCHES = (
+    "warp_back",
+    "hard_light",
+    "couple_overhead",
+    "native_view",
+    "desk_row",
+    "part_looks",
+    "wide_area",
+    "flat_tray",
+)
+"""The ``STRESS_KNOBS`` that take no value."""
 STRESS_KNOBS = (
     "sparse_gap",
     "obs_delay",
@@ -476,6 +488,8 @@ STRESS_KNOBS = (
     "desk_row",
     "part_looks",
     "sparse_turned",
+    "wide_area",
+    "flat_tray",
 )
 """``maker_arm_lab.mj.stress.STRESS_KNOBS`` (MS7j, MS7k, the rig view and the desk), copied and
 pinned by the test. The knobs reach the MuJoCo heap client through --client_flags and are
@@ -489,7 +503,7 @@ def stress_block(client_flags) -> dict:
     ``main`` turns into GATE_ERROR."""
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     for name in STRESS_KNOBS:
-        if name in ("warp_back", "hard_light", "couple_overhead", "native_view", "desk_row"):
+        if name in STRESS_SWITCHES:
             parser.add_argument(f"--{name}", action="store_true")
         elif name.endswith("_offset"):
             parser.add_argument(f"--{name}", default="")

@@ -92,6 +92,14 @@ the tool is clear of the tray or the look has waited the retreat wait's cap
 moves it away and looks again before it calls the heap empty. While it waits, the rows and the
 marker stay, the policy drives, and every step perceives again.
 
+``look_pose`` (needs ``perceived`` and a policy; off by default) gives the arm one place to look
+from, ``robots.frames.LOOK_JOINT_POS``, where it hides none of the picking area from the rig's
+overhead camera. A selection that finds nothing walks the arm there, jaws open, and looks once
+more, and only what that look shows ends the episode. The first look is from there too. A cycle
+that has its next target does not stop for it. In run 18 of the first arm (2027-01-01) the last look
+was taken with the hand over a box, 40 of the area's 49 points behind the arm. A brick lay there
+that no look had read, and the run ended.
+
 Nine MS7d switches (MS7d design section 4), all off by default so the MS7c protocol stays
 reproducible, and all recorded in the payload's ``inference`` block. Two are loop fixes under
 ``perceived``: ``box_filter_xy`` (L1) tests only the x and y of a detection against each
@@ -263,6 +271,7 @@ the detector held it for N steps of the cycle. No other rule ends such a cycle b
 the stall needs an open command or a still hand, and ``lift_budget`` spares a cycle that read a lift.
 On the rig-view reads of 2027-01-01 about one cycle in 100 wandered so for 800 to 1200 steps, and its
 part stayed in the jaws for the next target. A good carry took 423 steps at most.
+A part that is not up yet is lifted straight up first.
 
 ``lift_limit`` N (with ``carry_guard``; 0 is off) hands a part to the rig's carry once closed jaws
 held it for N steps in a row with no rise of the pick point (``flat_hold_step``). The rig lifts it
@@ -417,6 +426,7 @@ from maker_arm_lab.robots.frames import (
     GRIPPER_JOINT_NAMES,
     GRIPPER_OPEN_POS,
     JAW_AXIS_BODY,
+    LOOK_JOINT_POS,
     PICK_OFFSET_MEASURED,
     TOOL_BODY,
     WRIST_ROLL_INDEX,
@@ -1557,6 +1567,8 @@ class EnvState:
     rake_mem: perception.PositionMemory = field(default_factory=perception.PositionMemory)
     counts: Counter = field(default_factory=Counter)
     look_since: int | None = None  # the step a streak of empty selections began (look_again)
+    # ``look_pose``: the arm rows still to send, of which the last stays until a cycle starts
+    walk: deque | None = None
     took: bool = False  # ``perceived``: the last cycle lifted something
     put: bool = False  # and let go of it over a box
     plays_on: bool = False  # ``late_look``: the policy's own chunk reaches past that release
@@ -1730,6 +1742,23 @@ def over_tray(xy, lean_deg: float, height: float = layout.TRAY_WALL_HEIGHT) -> b
     grow = layout.tray_rim_growth(lean_deg, height)
     x, y = float(xy[0]), float(xy[1])
     return x0 - grow <= x <= x1 + grow and y0 - grow <= y <= y1 + grow
+
+
+LOOK_POSE = torch.tensor(list(LOOK_JOINT_POS.values()), dtype=torch.float64)
+LOOK_POSE_OFF = 0.1
+"""rad: an arm with no joint further than this from ``LOOK_POSE`` stands there."""
+LOOK_POSE_SETTLE = 5
+"""Steps that the arm stands at ``LOOK_POSE`` before the look: a rig's picture is 0.2 s old."""
+
+
+def look_walk(rig, i: int, start) -> deque:
+    """``look_pose``: the arm rows that bring env ``i`` from the row ``start`` to ``LOOK_POSE`` and
+    let it settle, one row for an arm that stands there. The last row stays for as long as the arm
+    waits."""
+    start = torch.as_tensor(start, dtype=torch.float64).cpu()
+    if float((start - LOOK_POSE).abs().max()) <= LOOK_POSE_OFF:
+        return deque([LOOK_POSE])
+    return deque(rig.joint_walk(i, start, LOOK_POSE) + [LOOK_POSE] * LOOK_POSE_SETTLE)
 
 
 def look_again(
@@ -2443,6 +2472,10 @@ third views, votes that changed the wrist class and wrong classes taken after th
 the switch off, where the wrist class is taken), the lifts with no part between the jaws,
 ``look_again``'s streaks that waited, steps spent waiting and streaks that ended in a target or
 a rake, and ``rearm_hold``'s stop flag clears."""
+LOOK_POSE_COUNTS = ("look_pose_walks", "look_pose_found", "look_pose_steps")
+"""``look_pose``'s counts, in the ``perception`` block only with the switch on: the walks after a
+selection that found nothing, those that ended in a target, and all steps on the way, the first
+look's too."""
 BOX_WALL_COUNTS = ("box_wall_rakes", "box_wall_refusals")
 """``box_walls``'s counts, in the ``perception`` block only with the switch on: the rakes off a
 desk box wall (``Push.box_wall``) and the grasps on the selected targets that a box wall alone
@@ -2527,7 +2560,12 @@ def _look(st: EnvState, env, rig, i: int):
     """``perceived``: what env ``i``'s perceiver sees now."""
     # a rig's perceiver keeps the parts that the arm hides, and the places that it saw empty
     st.perceiver.took, st.perceiver.put = st.took, st.put
-    state = st.perceiver.perceive(backend_of(env).overhead(env, rig, i))
+    seen = backend_of(env).overhead(env, rig, i)
+    if st.walk and isinstance(seen, perception.Truth):
+        seen = replace(seen, tool_xy=(math.inf, math.inf))  # at ``LOOK_POSE`` the arm hides nothing
+    state = st.perceiver.perceive(seen)
+    if st.walk and state.covered is None:
+        state = replace(state, covered=False)
     if st.marker is not None:
         st.marker.look(rig.pick_point(i).tolist())
         state = st.marker.correct(state)
@@ -2689,6 +2727,7 @@ def rollout(
     close_on: bool = False,
     grip_guard: bool = False,
     late_look: int = 0,
+    look_pose: bool = False,
 ) -> dict:
     """One lockstep rollout of ``env.num_envs`` heap episodes; returns the EVAL payload.
 
@@ -2771,6 +2810,7 @@ def rollout(
     and with it on the policy's ``step`` takes ``prompt``, the (num_envs,) int16 subtask ids.
     ``release_handoff`` (MS7i) and ``grip_guard`` are the module docstring's; they need
     ``carry_guard``.
+    ``look_pose`` is the module docstring's; it needs ``perceived`` and a policy.
     ``obs_delay`` (MS7j) is the module docstring's. The client's ``stress`` block records it, so
     the ``inference`` block does not.
     Raises ``EvalFailure`` on a scene, context, action-space or gripper mismatch, the wall
@@ -2892,6 +2932,8 @@ def rollout(
         raise EvalFailure(
             "late_look", "is 0 steps or more and needs perceived, a policy and replan_on_switch"
         )
+    if look_pose and (policy is None or not perceived):
+        raise EvalFailure("look_pose", "is where the arm looks: it needs perceived and a policy")
     if late_look and (box_empty or stretch or getattr(env, "tray_refill", False)):
         raise EvalFailure("late_look", "looks before an event between two cycles moves parts")
     if guard_margin != GUARD_BOX_MARGIN_M and not carry_guard:
@@ -3175,6 +3217,8 @@ def rollout(
         switches["grip_guard"] = True
     if late_look:
         switches["late_look"] = int(late_look)
+    if look_pose:
+        switches["look_pose"] = True
     if clear_first:
         switches["clear_first"] = True
     if overhang_guard:
@@ -3192,6 +3236,7 @@ def rollout(
     # The roll command each env received on the last step, ``square_wrist``'s rate read.
     last_roll = robot.data.joint_pos[:, WRIST_ROLL_INDEX].to("cpu").clone()
     parked = None  # ``park_done``: the command each env got on the step before
+    last_arm = robot.data.joint_pos[:, :6].to("cpu").clone()  # the arm row each env got last
     detectors = [HoldDetector() for _ in range(num_envs)]  # the MS7c hold census
     stalls = [AirStall() for _ in range(num_envs)]  # the MS7g census's air stalls
     # m, the gap each env's last command asked for; before the first, the jaws' own gap.
@@ -3369,7 +3414,13 @@ def rollout(
                 if not ready:
                     st.select_wait_steps += 1
                     continue
-            if st.plays_on and st.look_since is None and look_is_out(st, i):
+            if look_pose and st.walk is None and st.idle_since is None:
+                st.walk = look_walk(rig, i, last_arm[i])  # the first look too is from there
+            if st.walk is not None and len(st.walk) > 1:
+                st.counts["look_pose_steps"] += 1
+                continue
+            plays_on = st.plays_on and st.walk is None
+            if plays_on and st.look_since is None and look_is_out(st, i):
                 st.counts["late_look_steps"] += 1
                 play_on[i] = True
                 continue
@@ -3443,6 +3494,11 @@ def rollout(
                         break
                 continue
             if target is None and perceived and st.selector.cycles < cycle_budget:
+                if look_pose and st.walk is None:
+                    # Nothing to take, and the arm may hide the rest: look from where it hides none.
+                    st.walk = look_walk(rig, i, last_arm[i])
+                    st.counts["look_pose_walks"] += 1
+                    continue
                 streak = 0 if st.look_since is None else step - st.look_since
                 cap = getattr(env, "look_again_steps", None)
                 if look_again(top_picks[i][:2], lean, streak, wall_height, state.covered, cap):
@@ -3458,6 +3514,8 @@ def rollout(
                 )
                 st.left = _left_parts(st.selector, pos[i], in_bin[i])
                 continue
+            st.counts["look_pose_found"] += st.walk is not None and st.idle_since is not None
+            st.walk = None
             waited = 0 if st.idle_since is None else step - st.idle_since
             chosen = getattr(st.selector, "grasp", None)
             if st.span is not None:  # S0: the last cycle's span ends at this selection
@@ -3632,10 +3690,12 @@ def rollout(
                     air = stalls[i].stalled and step - c.start_step >= AIR_STALL_STEPS
                     voting = c.vote is not None or c.lift_view is not None
                     due = air or c.guard_run >= GUARD_STALL_STEPS or c.rim_due
+                    long = False
                     if carry_limit and c.first_hold_at is not None:
-                        due |= step - c.start_step - c.first_hold_at >= carry_limit
+                        long = step - c.start_step - c.first_hold_at >= carry_limit
                     up = d.lifted or (c.carried and not c.carry_released)
-                    low = not up and (c.grip_due or 0 < up_limit <= c.grip_run)
+                    low = not up and (long or c.grip_due or 0 < up_limit <= c.grip_run)
+                    due |= long
                     if lift_limit:
                         shut = gap_cmd[i] < c.close_below
                         low |= flat_hold_step(c, shut, d.holding, top_picks[i][2]) >= lift_limit
@@ -3824,6 +3884,10 @@ def rollout(
         for i, st in enumerate(states):
             if st.opening:
                 action_cpu[i, 6] = 2.0 * GRIPPER_OPEN_POS  # ``passenger_drop``: let both go
+            if st.walk:
+                row = st.walk.popleft() if len(st.walk) > 1 else st.walk[0]
+                action_cpu[i, :6] = row.to(action_cpu.dtype)
+                action_cpu[i, 6] = 2.0 * GRIPPER_OPEN_POS
         signal = open_signal(action_cpu[:, 6], gripper_mode, close_below)
         tracker.record_gripper(signal)
         if record_all:
@@ -4089,6 +4153,7 @@ def rollout(
                     clamped[i, :6] = robot.data.joint_pos[i, :6]
                     states[i].counts["force_capped"] += 1
         last_roll = clamped[:, WRIST_ROLL_INDEX].clone()
+        last_arm = clamped[:, :6].clone()
         gap_cmd = [commanded_gap(float(g), gripper_mode) for g in clamped[:, 6]]
         if step == max_steps - 1 and recorder is not None:
             # The time-out cuts a running takeover short of RETREAT: negate before the env's
@@ -4331,6 +4396,7 @@ def rollout(
                 name: sum(st.counts[name] for st in states)
                 for name in PERCEPTION_COUNTS
                 + (BOX_WALL_COUNTS if box_walls else ())
+                + (LOOK_POSE_COUNTS if look_pose else ())
                 + (MARKER_COUNTS if marker_bias else ())
                 + (WRIST_COUNTS if wrist_fix else ())
                 + (CLASSIFIER_COUNTS if classifier is not None else ())

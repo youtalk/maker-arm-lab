@@ -233,8 +233,7 @@ class Worker:
             pixels = np.argwhere(masks[i] & ~sliver) + [y0, x0]
             if not len(pixels):
                 continue
-            pixels = rules.without_shadow(pixels, rgb)
-            det = rules.part_detection(pixels, k, rot, pos, floor_z)
+            det = rules.cut_detection(pixels, rgb, k, rot, pos, floor_z, rig.get("parts") or ())
             # a tall box, or the arm, that stands behind the tray region in the picture gets prompts
             # too: what is found there projects outside the region
             size = rules.catalogue_size(det["size"])

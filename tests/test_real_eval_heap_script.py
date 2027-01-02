@@ -225,7 +225,7 @@ def test_pi05_is_served_as_its_reads_were():
     pi05 = real_eval_heap.POLICIES["pi05_rig"]
     # since the rig's first runs, 2026-12-31
     rig = {"lift_budget": 300, "lift_limit": 45, "up_limit": 120}
-    rig |= {"close_on": True, "grip_guard": True}
+    rig |= {"close_on": True, "grip_guard": True, "look_pose": True}
     rig |= {"square_above": 0.080, "scripted_rake": False}
     assert pi05.switches == {**real_eval_heap.SERVED_SWITCHES, **added, **rig}
     assert pi05.view == "rig_view"
@@ -277,6 +277,7 @@ def test_the_policy_flag_picks_the_loops_switches(monkeypatch, capsys):
         "up_limit": 120,
         "close_on": True,
         "grip_guard": True,
+        "look_pose": True,
         "square_above": 0.080,
         "scripted_rake": False,
     }
@@ -435,12 +436,18 @@ def test_the_client_has_its_pictures_before_it_waits_and_takes_the_arm_at_the_ca
 
 
 def test_the_episode_ends_when_its_caller_is_gone():
+    # A shell starts a background job with SIGINT ignored, and Python leaves it so. The client sets
+    # its own handler.
+    ours = signal.signal(signal.SIGINT, signal.default_int_handler)
     caller = subprocess.Popen(["sleep", "0.3"])
     threading.Thread(target=caller.wait, daemon=True).start()
     start = time.monotonic()
-    with pytest.raises(KeyboardInterrupt):
-        real_eval_heap.end_with(caller.pid)
-        time.sleep(1)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            real_eval_heap.end_with(caller.pid)
+            time.sleep(1)
+    finally:
+        signal.signal(signal.SIGINT, ours)
     assert time.monotonic() - start >= 0.3
 
 
@@ -506,6 +513,19 @@ def test_build_world_checks_the_desk_before_it_connects_the_arm():
     connect = next(i for i, text in enumerate(body) if "connect_arm(" in text)
     assert body.index("check_desk(config)") < connect
     assert body.index("dynamics = load_model(args)") < connect
+
+
+@pytest.mark.parametrize("floor, reach", [((0.14, 0.18), 0.28), ((0.20, 0.216), 0.31)])
+def test_a_tray_beyond_the_old_reach_widens_it(monkeypatch, floor, reach):
+    from maker_arm_lab.core import layout
+
+    for name in ("SCATTER_MAX_RADIUS", "REACH_WEDGE_RADIUS", "X_LIMIT_MARGIN"):
+        monkeypatch.setattr(layout, name, getattr(layout, name))
+    far = (0.285, 0.1)
+    assert not layout.in_reach(*far, layout.DEFAULT_BIN_LAYOUT)
+    real_eval_heap.reach_the_tray(RigConfig(tray_centre=(0.195, 0.0), tray_interior=floor))
+    assert layout.SCATTER_MAX_RADIUS == reach
+    assert layout.in_reach(*far, layout.DEFAULT_BIN_LAYOUT) == (reach > 0.3)
 
 
 def test_the_row_grid_is_a_switch_that_is_off_and_reaches_the_env():

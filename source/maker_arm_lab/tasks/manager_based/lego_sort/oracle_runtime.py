@@ -233,6 +233,8 @@ JOINT_PACE_RAD_PER_S = WAYPOINT_JOINT_STEP_RAD * trajectory.CONTROL_HZ / WAYPOIN
 # Acceleration cap as a multiple of the leg's peak speed (1/s): the ramp to peak speed takes
 # about a quarter of a second at 4.0. It binds only on legs of a few centimetres.
 WALK_ACCEL_PER_PEAK_SPEED = 4.0
+JOINT_WALK_MAX_STEPS = 600
+"""The budget of ``OracleRig.joint_walk``, which no walk at its pace reaches."""
 TRANSPORT_PHASES = frozenset(
     {
         oracle.Phase.HOVER,
@@ -1948,6 +1950,19 @@ class OracleRig:
         count, steps = self._leg_resolution(i, goal, **geometry)
         self.walk_steps[i] = steps
         return [start + (end - start) * t for t in torch.linspace(0.0, 1.0, count).double()]
+
+    def joint_walk(self, i: int, start: torch.Tensor, end: torch.Tensor) -> list[torch.Tensor]:
+        """The arm rows of a minimum-jerk walk in joint space from ``start``, which is not one of
+        them, to ``end``, at the transport legs' pace for the joints and for the tip."""
+        ends = [self._commanded_pick_pose(i, q)[0] for q in (start, end)]
+        _, steps = leg_resolution(
+            JOINT_WALK_MAX_STEPS,
+            1.0,  # no episode's draw: an idle env has no oracle
+            distance=float((ends[1] - ends[0]).norm()),
+            joint_change=float((end - start).abs().max()),
+            speed_scale=self.transport_speed,
+        )
+        return [start + (end - start) * trajectory.min_jerk(k / steps) for k in range(1, steps + 1)]
 
     def _leg_resolution(self, i: int, goal: oracle.Goal, **geometry: float) -> tuple[int, int]:
         """``leg_resolution`` for this env's episode draw, this phase's budget and pace."""

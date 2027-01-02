@@ -368,7 +368,18 @@ def test_a_part_held_past_the_carry_limit_goes_to_the_rigs_carry(monkeypatch):
     far, far_served = _run(_teacher_scene, monkeypatch, **switches, carry_limit=300)
     assert far["inference"]["loop"].pop("carry_limit") == 300
     assert far == off and _same(far_served, off_served)
+    legs, entered = [], OracleRig._enter_phase
+
+    def enter(rig, i, scene, **kwargs):
+        entered(rig, i, scene, **kwargs)
+        if rig.carries[i] is not None and rig.goals[i].target_pos is not None:
+            legs.append((rig.pick_point(i).tolist(), rig.goals[i].target_pos.tolist()))
+
+    monkeypatch.setattr(OracleRig, "_enter_phase", enter)
     near, _ = _run(_teacher_scene, monkeypatch, **switches, carry_limit=20)
+    start, up = legs[0]  # the part is not up yet, so the rig lifts it straight up first
+    assert start[2] < oracle.LIFT_MIN_RISE and up[2] == pytest.approx(oracle.LIFT_HEIGHT)
+    assert up[:2] == pytest.approx(start[:2], abs=1e-3)
     ep, plain = near["episodes"][0], off["episodes"][0]  # this teacher loses count after a handoff
     assert ep["cycle_census"][0]["handoff"] == "placed" and ep["cycle_classes"][0] == "stowed"
     assert ep["cycle_steps"][0] < plain["cycle_steps"][0]

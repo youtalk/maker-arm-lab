@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import torch
 
-from maker_arm_lab.core import cameras, layout, overlay, parts
+from maker_arm_lab.core import cameras, desk_boxes, layout, overlay, parts
 from maker_arm_lab.core.heap_oracle import STOW_HALF_EXTENTS
 from maker_arm_lab.core.layout import sample_run_draw
 from maker_arm_lab.mj.context_names import CONTEXT_BOX_NAMES, CONTEXT_DIMS, CONTEXT_TARGET_NAMES
@@ -521,6 +521,84 @@ def test_sparse_bricks_lie_on_their_top_or_their_side_when_asked():
     for b in range(8):
         z = float(env.scene[f"brick_{b}"].data.root_pos_w[0, 2])
         assert z == pytest.approx(half[lies[b]], abs=0.001)
+    env.close()
+
+
+@pytest.fixture
+def area(monkeypatch):
+    """Put back after the test what ``use_wide_area`` and ``use_flat_tray`` set."""
+    for name in ("TRAY_CENTER", "TRAY_INTERIOR", "TRAY_WALL_HEIGHT", "X_LIMIT_MARGIN"):
+        monkeypatch.setattr(layout, name, getattr(layout, name))
+    for name in ("SCATTER_MAX_RADIUS", "REACH_WEDGE_RADIUS"):
+        monkeypatch.setattr(layout, name, getattr(layout, name))
+    for name in ("BAND_X", "BAND_Y", "MAX_YAW", "INTERIOR_MANY"):
+        name = f"DESK_BOX_{name}"
+        monkeypatch.setattr(desk_boxes, name, getattr(desk_boxes, name))
+
+
+def _beyond_the_tray(env, old, band) -> int:
+    """How many of the bricks of three scenes lie outside the floor ``old``. Each is in reach."""
+    (x0, x1), (y0, y1) = old
+    beyond = 0
+    for seed in range(3):
+        env.reset(seed=seed)
+        for b in range(10):
+            x, y, z = env.scene[f"brick_{b}"].data.root_pos_w[0].tolist()
+            assert math.hypot(x, y) <= layout.WIDE_MAX_RADIUS + 0.001
+            assert layout.in_tray((x, y, z)) and layout.in_reach(
+                x, y, layout.DEFAULT_BIN_LAYOUT, -0.001
+            )
+            beyond += not (x0 <= x <= x1 and y0 <= y <= y1)
+        for _, y, _ in env.desk_box_poses[0]:
+            assert band[0] <= abs(y) <= band[1]
+    return beyond
+
+
+def test_the_wide_area_lays_the_bricks_beyond_the_trays_floor(area):
+    old = layout.tray_bounds()
+    desk_boxes.use_wide_area()
+    assert np.allclose(layout.tray_bounds(), layout.WIDE_AREA)
+    env = MjLegoSortEnv(
+        1,
+        _draw(),
+        num_bricks=10,
+        parts=[parts.make_part("brick", 2, 4)] * 10,
+        cameras=False,
+        desk_boxes=4,
+        stress=Stress(sparse_gap=0.035, wide_area=True),
+    )
+    assert _beyond_the_tray(env, old, desk_boxes.WIDE_BAND_Y) >= 8
+    env.close()
+
+
+def test_the_flat_tray_is_larger_and_lower_and_takes_a_colour_an_episode(area):
+    old = layout.tray_bounds()
+    desk_boxes.use_flat_tray()
+    assert np.allclose(layout.tray_bounds(), layout.FLAT_TRAY)
+    env = MjLegoSortEnv(
+        1,
+        _draw(),
+        num_bricks=10,
+        parts=[parts.make_part("brick", 2, 4)] * 10,
+        cameras=False,
+        desk_boxes=4,
+        tray=True,
+        tray_lean_deg=layout.FLAT_TRAY_LEAN_DEG,
+        stress=Stress(sparse_gap=0.035, flat_tray=True),
+    )
+    assert _beyond_the_tray(env, old, desk_boxes.FLAT_TRAY_BAND_Y) >= 4
+    model = env.models[0]
+    walls = [model.geom(f"tray_wall_{side}") for side in layout.TRAY_WALL_OUTWARD_DEG]
+    rim = max(float(g.pos[2]) for g in walls)
+    assert rim < layout.FLAT_TRAY_WALL_HEIGHT < env.desk_box_sizes[0][0][2]
+    floor = model.geom("tray_floor")
+    assert not floor.contype[0] and not floor.conaffinity[0]  # the desk carries the parts
+    colours = []
+    for seed in range(4):
+        env.reset(seed=seed)
+        colours.append(tuple(floor.rgba[:3]))
+        assert all(tuple(g.rgba[:3]) == colours[-1] for g in walls)
+    assert len(set(colours)) == 4
     env.close()
 
 

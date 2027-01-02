@@ -106,6 +106,21 @@ HOME_JOINT_POS: dict[str, float] = {
     "gripper_right_joint": GRIPPER_OPEN_POS,
 }
 
+# Where the arm waits and looks at the whole tray (``core.loop``'s ``look_pose``). From here the
+# first arm's overhead camera, at its right side, sees all of the picking area past the arm, and its
+# wrist camera has the tray with its rim in the picture, at least 20 px from the edge, the jaws in
+# front of 2 % of the floor at most. That holds for the tray of 2027-01-01 and for the two flat ones
+# (200 x 216 and 130 x 160 mm). At HOME_JOINT_POS the tray's near rim is out of the wrist picture.
+# No joint is over 0.23 rad from HOME_JOINT_POS, where every demonstration began.
+LOOK_JOINT_POS: dict[str, float] = {
+    "link_002_joint": -0.22,
+    "link_003_joint": -1.564,
+    "link_004_joint": 1.942,
+    "link_005_joint": -1.448,
+    "link_006_joint": 0.001,
+    "link_007_joint": 0.05,
+}
+
 # Where a desk-resting brick sits between the jaws, in grasp_center coordinates (m), and the
 # extra descend depth (m) that lets the jaw tips reach it.
 #

@@ -20,11 +20,14 @@ def parse(flags):
     add_stress_arguments(parser)
     parser.add_argument("--frame_jitter", action="store_true")
     parser.add_argument("--tray", action="store_true")
+    parser.add_argument("--tray_lean", type=float, default=0.0)
+    parser.add_argument("--deep_tray", action="store_true")
     parser.add_argument("--tray_refill", action="store_true")
     parser.add_argument("--dagger_dir", default="")
     parser.add_argument("--record_all", action="store_true")
     parser.add_argument("--perceived", action="store_true")
     parser.add_argument("--classifier", default="")
+    parser.add_argument("--desk_boxes", type=int, default=0)
     return parser.parse_args(flags)
 
 
@@ -54,6 +57,12 @@ def test_the_block_names_only_the_knobs_that_are_on():
         ["--sparse_gap", "nan", "--tray"],
         ["--sparse_gap", "inf", "--tray"],
         ["--sparse_turned", "0.5", "--tray"],  # no sparse scene
+        ["--wide_area", "--desk_boxes", "4"],
+        ["--wide_area", "--sparse_gap", "0.05", "--desk_boxes", "4", "--tray"],
+        ["--wide_area", "--sparse_gap", "0.05", "--desk_boxes", "1"],
+        ["--flat_tray", "--tray", "--desk_boxes", "4"],  # upright walls
+        ["--flat_tray", "--tray", "--tray_lean", "45", "--desk_boxes", "4", "--deep_tray"],
+        ["--flat_tray", "--tray", "--tray_lean", "45", "--desk_boxes", "1"],
         ["--sparse_turned", "1.5", "--sparse_gap", "0.05", "--tray"],
         ["--blur_sigma", "nan"],
         ["--exposure_stops", "inf"],

@@ -41,7 +41,7 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lerobot_stack"))
 import policy_client
-from maker_arm_lab.core import oracle, perception
+from maker_arm_lab.core import desk_boxes, oracle, perception
 from maker_arm_lab.core.batch_loop import (
     MAX_HEAP_K,
     PARTS_SPLITS,
@@ -458,6 +458,12 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         "while the policy plays its last chunk on, as on a rig (core.loop); 0 off",
     )
     parser.add_argument(
+        "--look_pose",
+        action="store_true",
+        help="with --perceived: the first look, and the last before an episode ends for want of a "
+        "part, are taken from where the arm hides nothing (robots.frames.LOOK_JOINT_POS)",
+    )
+    parser.add_argument(
         "--guard_margin",
         type=float,
         default=GUARD_BOX_MARGIN_M,
@@ -574,6 +580,8 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         parser.error("--clear_enough is a space of 0 m or more and needs --perceived")
     if not 0.0 <= args.level_desk < math.inf or (args.level_desk and args.oracle_driver):
         parser.error("--level_desk is a drop of 0 m or more and serves a policy, not the oracle")
+    if args.look_pose and not args.perceived:
+        parser.error("--look_pose needs --perceived")
     if args.grip_guard and not args.carry_guard:
         parser.error("--grip_guard needs --carry_guard")
     if args.release_handoff and not args.carry_guard:
@@ -688,6 +696,10 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
         draw["slot_colors"] = perm
         parts = heap_parts(args)
         stress = stress_from_args(args)
+        if stress.wide_area:
+            desk_boxes.use_wide_area()
+        if stress.flat_tray:
+            desk_boxes.use_flat_tray()
         env = MjLegoSortEnv(
             args.num_envs,
             draw,
@@ -858,6 +870,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             close_on=args.close_on,
             grip_guard=args.grip_guard,
             late_look=args.late_look,
+            look_pose=args.look_pose,
             obs_delay=stress.obs_delay,
         )
         payload["parts_split"] = args.parts_split

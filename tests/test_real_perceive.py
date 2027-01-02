@@ -22,6 +22,7 @@ from maker_arm_lab.real.frames import FrameBundle
 from maker_arm_lab.real.pacing import TickLog
 from maker_arm_lab.real.perceive import BOX_LOOKS, SKIPS_MAX, RealPerception, WorkerClient, proto
 from maker_arm_lab.real.rig import RigConfig, episode_sheet
+from maker_arm_lab.robots.frames import LOOK_JOINT_POS
 from real_fakes import FakeWorker, make_env, tag_corners
 
 CAMERA = proto.camera_header(
@@ -611,6 +612,19 @@ OVER_BOX, ON_THE_WAY, OVER_SHELF = (
         (0.0896, -0.9729, 1.126, -1.202, -0.018, -0.2948),
     )
 )
+
+
+@pytest.mark.parametrize("centre, size", [(0.188, (0.20, 0.216)), (0.195, (0.14, 0.18))])
+def test_from_the_look_pose_the_arm_hides_nothing_of_the_area(run4, centre, size):
+    """``robots.frames.LOOK_JOINT_POS``, with the jaws open, on the flat tray's floor and on the
+    area of the first runs."""
+    perceiver, env, _ = run4
+    env.rig = dataclasses.replace(env.rig, tray_centre=(centre, 0.0), tray_interior=size)
+    hidden = {}
+    for name, arm in (("look", [*LOOK_JOINT_POS.values(), 0.0524, 0.0524]), ("box", OVER_BOX)):
+        env.arm = [arm]
+        hidden[name] = perceiver.backend.hidden(perceiver.last_look).area.sum()
+    assert hidden["look"] == 0 and hidden["box"] > 24, hidden
 
 
 def test_an_empty_shelf_is_empty_once_every_place_was_seen(run4, worker_calls):

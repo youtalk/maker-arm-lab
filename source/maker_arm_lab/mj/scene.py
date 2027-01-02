@@ -341,6 +341,8 @@ UNDERSIDE_WALL = 0.0015
 """m: the wall of a brick's hollow (``_add_underside``)."""
 TUBE_RADIUS, TUBE_HOLE = 0.00325, 0.0024
 """m: the tube between four studs' places in that hollow, and its hole."""
+TRAY_FLOOR_SHOW = 0.0003
+"""m: how far the drawn floor of the flat tray lies over the desk."""
 HOLLOW_GEOMS = ("_hollow", "_hole")
 """The name endings of the geoms that a brick's hollow shades (``MjLegoSortEnv`` colours them)."""
 
@@ -386,6 +388,7 @@ def build_spec(
     tray_wall_height: float = layout.TRAY_WALL_HEIGHT,
     base_z: float = 0.0,
     underside: bool = False,
+    tray_floor: bool = False,
 ) -> mujoco.MjSpec:
     """The MjSpec for one run draw; ``compile_model`` turns it into a model and handles.
 
@@ -410,7 +413,8 @@ def build_spec(
     ``round_physics`` (MS7e design section 6.4) gives round parts collision studs and
     ``ROUND_CONDIM``; every other part is built as without it.
 
-    ``underside`` draws the hollow under each box brick (``Stress.part_looks``).
+    ``underside`` draws the hollow under each box brick (``Stress.part_looks``), and ``tray_floor``
+    the tray's floor over the desk (``Stress.flat_tray``).
     """
     if parts is not None:
         num_bricks = len(parts)
@@ -538,6 +542,15 @@ def build_spec(
                 rgba=[0.35, 0.35, 0.35, 1.0],
             )
         )
+    if tray_floor:  # a sheet over the desk that only shows: the desk under it carries the parts
+        floor = spec.worldbody.add_geom(
+            name="tray_floor",
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            size=_half((*layout.TRAY_INTERIOR, 2 * TRAY_FLOOR_SHOW)),
+            pos=[*layout.TRAY_CENTER, 0.0],
+            rgba=[0.35, 0.35, 0.35, 1.0],
+        )
+        floor.contype, floor.conaffinity = 0, 0
 
     # Bricks: free bodies; the default pose is overwritten by the first reset's scatter. They
     # spawn in rows of SPAWN_ROW along x, the next row SPAWN_ROW_DY over in y: the model's
@@ -689,6 +702,7 @@ def build_model(
     tray_wall_height: float = layout.TRAY_WALL_HEIGHT,
     base_z: float = 0.0,
     underside: bool = False,
+    tray_floor: bool = False,
 ) -> tuple[mujoco.MjModel, SceneHandles]:
     """One call for callers that do not need to edit the spec."""
     if parts is not None:
@@ -707,6 +721,7 @@ def build_model(
         tray_wall_height=tray_wall_height,
         base_z=base_z,
         underside=underside,
+        tray_floor=tray_floor,
     )
     return compile_model(spec, num_bricks)
 

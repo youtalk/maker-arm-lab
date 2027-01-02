@@ -536,17 +536,45 @@ def _rect_gap(a, b) -> float:
     return best
 
 
+WIDE_AREA = ((0.10, 0.298), (-0.155, 0.185))
+"""``--wide_area``: where a sparse scene's bricks lie, x and y in m, their middles within
+WIDE_MAX_RADIUS of the arm's base, with the boxes further out (``desk_boxes.use_wide_area``).
+Over twice the tray's 13 by 20 cm. The first real arm's overhead camera stands at its right (-y),
+and the boxes there hide the shelf to y -0.17."""
+FLAT_TRAY = ((0.098, 0.298), (-0.108, 0.108))
+FLAT_TRAY_WALL_HEIGHT = 0.012
+FLAT_TRAY_LEAN_DEG = 45.0
+"""``--flat_tray``: the floor and the walls of the tray printed for the first real arm, 20 by 21.6
+cm. The walls lean out far enough that the camera at the arm's side sees the floor to its edge, and
+are low enough for the open jaws to pass over (``desk_boxes.use_flat_tray``)."""
+WIDE_MAX_RADIUS = 0.31
+"""The reach of those two scenes, m. SCATTER_MAX_RADIUS was read on the Isaac plant. On the MuJoCo
+one, with the desk 34 mm under the arm, the teacher stowed 39 of 39 parts that lay at x 0.285 to
+0.315 and abs(y) to 0.12, and 24 of 24 at x 0.10 to 0.13."""
+
+
+def reach_wide() -> None:
+    """Set this process's reach to WIDE_MAX_RADIUS. A desk with boxes has no bin for the forearm to
+    foul, so their x limit goes too."""
+    global SCATTER_MAX_RADIUS, REACH_WEDGE_RADIUS, X_LIMIT_MARGIN
+    SCATTER_MAX_RADIUS = REACH_WEDGE_RADIUS = WIDE_MAX_RADIUS
+    X_LIMIT_MARGIN = 0.0
+
+
 def sample_sparse_poses(
-    rng: random.Random, sizes: Sequence[tuple[float, float]], gap: float
+    rng: random.Random,
+    sizes: Sequence[tuple[float, float]],
+    gap: float,
+    radius: float = math.inf,
 ) -> list[tuple[float, float, float]]:
     """(x, y, yaw) in the tray for parts that stand apart (the readiness suite's sparse scene).
 
     ``sizes`` are the parts' footprints (size_x, size_y). A pose is valid when the yawed
     footprint lies inside the tray interior inset by TRAY_DROP_INSET, its centre is at least
-    ``gap`` from every placed centre and its rectangle at least HEAP_DROP_GAP from every placed
-    rectangle. Yaw is U(0, pi). The largest footprints go first. A part with no place after
-    HEAP_DROP_TRIES draws restarts the whole layout, since the first big parts can block the
-    rest. After SPARSE_RESTARTS restarts it raises ValueError.
+    ``gap`` from every placed centre, at most ``radius`` from the arm's base, and its rectangle at
+    least HEAP_DROP_GAP from every placed rectangle. Yaw is U(0, pi). The largest footprints go
+    first. A part with no place after HEAP_DROP_TRIES draws restarts the whole layout, since the
+    first big parts can block the rest. After SPARSE_RESTARTS restarts it raises ValueError.
     """
     (x0, x1), (y0, y1) = tray_bounds()
     order = sorted(range(len(sizes)), key=lambda k: -(sizes[k][0] * sizes[k][1]))
@@ -562,7 +590,7 @@ def sample_sparse_poses(
                     continue
                 x, y = rng.uniform(x0 + ex, x1 - ex), rng.uniform(y0 + ey, y1 - ey)
                 me = _corners(x, y, yaw, sizes[k])
-                if all(
+                if math.hypot(x, y) <= radius and all(
                     math.dist((x, y), q[:2]) >= gap
                     and _rect_gap(me, _corners(*q, sizes[j])) >= HEAP_DROP_GAP
                     for j, q in placed.items()

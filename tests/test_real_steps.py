@@ -4,6 +4,7 @@ import importlib.util
 import json
 import os
 import pty
+import re
 import signal
 import subprocess
 import sys
@@ -17,10 +18,13 @@ from daemon_runs import URDF, cli
 from helpers import ROOT, load_script
 from maker_arm_lab.real import shelf
 from maker_arm_lab.real.rig import RigConfig
+from maker_arm_lab.robots.frames import LOOK_JOINT_POS
 
 STEPS = ROOT / "scripts" / "real_steps"
 REST = [0, -0.156, 0.149, 0, 0, 0]
-START = [0, -1.766, 2.138, -1.237, -0.251, 0]
+START = [-0.22, -1.54, 2.03, -1.385, -0.03, 0.05]
+ZEROS = (0.0, -0.0236, -0.0883, -0.0632, 0.0309, 0.0)
+"""rad: the first arm's joint zeros (its rig file). A motor's angle is the joint's less the zero."""
 WAKES = "0,-1.57,1.57,0,0,0"
 """Where the simulated arm is when its daemon starts."""
 
@@ -39,6 +43,13 @@ def test_where_names_the_places_that_the_steps_ask_for():
     assert place(START, REST, START) == "start"
     assert place(halfway, REST, START) == "between"
     assert place([1.0, *halfway[1:]], REST, START) == "other"
+
+
+def test_the_arm_starts_from_the_look_pose():
+    found = re.search(r"^START=([-0-9.,]+)", (STEPS / "arm.sh").read_text(), re.MULTILINE)[1]
+    assert [float(v) for v in found.split(",")] == START
+    joints = [v + zero for v, zero in zip(START, ZEROS, strict=True)]
+    assert joints == pytest.approx(list(LOOK_JOINT_POS.values()), abs=2e-3)
 
 
 def test_the_gripper_map_keeps_its_two_corrections_apart():
