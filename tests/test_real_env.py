@@ -308,6 +308,15 @@ def test_a_stale_overhead_frame_holds_the_arm():
     assert len(arm.pushes) == pushes and arm.holds == 1
 
 
+def test_a_picture_made_later_is_of_the_step_that_asked_for_it():
+    overhead = FakeOverhead()
+    env, _, _ = make_env(overhead=overhead)
+    overhead.bundle = lambda latest: latest
+    first, later = env.overhead_frame(), env.overhead_frame(later=True)
+    env.step(_action())
+    assert env.overhead_frame() is not first and later() is first
+
+
 def test_a_stale_frame_trip_names_the_sources_last_drop():
     """MS5 final review M3: the detail carries why the frames stopped, not "(None)"."""
     overhead = FakeOverhead()

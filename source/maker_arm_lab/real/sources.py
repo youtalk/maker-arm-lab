@@ -228,12 +228,13 @@ class ConduitOverhead:
         direct = self._stand is not None and isinstance(latest.raw, LazyJpeg)
         grey = latest.raw.grey() if direct else None
         jpeg = bytes(latest.raw)
+        stands = self._stands
         if self._stand is not None:
             grey = grey_of_jpeg(jpeg) if grey is None else grey
             fit = self._stand.fit(grey, self.camera, self.pose)
             self.stand_moves.append(None if fit is None else round(fit[1], 1))
-            self._stands = self._stands if fit is None else fit[0]
-        pos, quat = self._stands.pos, self._stands.quat()
+            self._stands = stands = stands if fit is None else fit[0]
+        pos, quat = stands.pos, stands.quat()
         header = {"camera": camera_block(self.camera, pos, quat), "depth_camera": None}
         arrays = {"rgb_jpeg": np.frombuffer(jpeg, dtype=np.uint8)}
         depths = list(self._depths)
