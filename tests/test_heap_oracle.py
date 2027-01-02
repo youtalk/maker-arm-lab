@@ -376,6 +376,23 @@ def test_three_failures_exclude_a_cell_from_selection():
     assert orc.next_goal(scene) is None and orc.phase is oracle.Phase.DONE
 
 
+def test_a_part_that_failed_waits_until_the_others_had_their_turn():
+    scene = _snapshot([[0.19, -0.045, 0.0048], [0.21, 0.045, 0.0048]])
+
+    def first(failures, failed_last):
+        orc = _oracle([BRICK, BRICK])
+        orc.failure_scope, orc.failures, orc.failed_last = "part", failures, failed_last
+        _to_hover(orc, scene)
+        return orc.target_brick
+
+    best = first({}, False)
+    other = 1 - best
+    assert first({best: 2}, False) == best  # off: the same part until the cap takes it out
+    assert first({best: 1}, True) == other
+    assert first({best: 2, other: 1}, True) == other
+    assert first({best: 1, other: 1}, True) == best  # as many tries: the old order
+
+
 def test_candidates_exclude_out_of_reach_lifted_and_stowed_parts():
     orc = _oracle([BRICK, BRICK, BRICK, BRICK], destination=1)
     scene = _snapshot(
