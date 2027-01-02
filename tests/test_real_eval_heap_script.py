@@ -435,12 +435,18 @@ def test_the_client_has_its_pictures_before_it_waits_and_takes_the_arm_at_the_ca
 
 
 def test_the_episode_ends_when_its_caller_is_gone():
+    # A shell starts a background job with SIGINT ignored, and Python leaves it so. The client sets
+    # its own handler.
+    ours = signal.signal(signal.SIGINT, signal.default_int_handler)
     caller = subprocess.Popen(["sleep", "0.3"])
     threading.Thread(target=caller.wait, daemon=True).start()
     start = time.monotonic()
-    with pytest.raises(KeyboardInterrupt):
-        real_eval_heap.end_with(caller.pid)
-        time.sleep(1)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            real_eval_heap.end_with(caller.pid)
+            time.sleep(1)
+    finally:
+        signal.signal(signal.SIGINT, ours)
     assert time.monotonic() - start >= 0.3
 
 
