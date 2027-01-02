@@ -12,8 +12,9 @@ of ``--net`` then get ``/arm/halt`` alone. It knows no other router, and it runs
 
 It runs until SIGINT, SIGTERM, or a new IPv4 address of one of ``--net``: the router knows only the
 addresses of its start, and a device that comes in through another one gets nothing. An interface may
-come later than the others. ``conduit-router.service`` starts the router again at once. It prints ``ROUTER_READY`` and exactly one ``ROUTER_OK`` or ``ROUTER_FAIL
-{reason}`` line. The standard library only.
+come later than the others. ``conduit-router.service`` starts the router again at once. It prints
+``ROUTER_READY`` and exactly one ``ROUTER_OK`` or ``ROUTER_FAIL {reason}`` line. The standard library
+only.
 """
 
 import argparse
