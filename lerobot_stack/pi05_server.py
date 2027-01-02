@@ -100,6 +100,9 @@ client only, of one env. The policy id ends in ``+bg`` and the inference block g
 --eager starts the next forward as soon as a chunk arrived, however long the queue. With a checkpoint
 of n_action_steps 50 and D = 12 each chunk then plays its actions 12 to 23, as with n_action_steps 25,
 but the RTC guidance covers them: H is 25 instead of 13. ``+eager``, and ``"eager": true``.
+--play_rows P, with --eager, lets a chunk play P actions (P at least D) before the next one takes
+over: the next forward starts P - D steps after the chunk arrived. So a short D, which makes the
+picture behind a chunk younger, need not replace the chunk as often. ``+play<P>``, and ``"play_rows"``.
 MS7i Run A (the heap loop's ``--pi05_prompt``) sends each env's subtask id under the wire's
 optional ``prompt`` key. The server reads a row's id only when it refills that row's queue, so a
 new id between two refills changes nothing and never forces a replan: the chunk in play, its
@@ -297,6 +300,7 @@ class SharedServer:
         infer_delay_jitter: int = 0,
         background: bool = False,
         eager: bool = False,
+        play_rows: int | None = None,
     ):
         if not ACTION_WARP_MIN <= action_warp <= ACTION_WARP_MAX:
             raise ValueError(
@@ -339,6 +343,13 @@ class SharedServer:
         self._refill = self._n if eager else RTC_HORIZON if rtc else None
         if eager:
             self._inference["eager"] = True
+        if play_rows is not None:
+            if not (eager and infer_delay <= play_rows <= n_action_steps - infer_delay):
+                raise ValueError(
+                    f"play_rows is eager's, from infer_delay to n_action_steps less it, got {play_rows}"
+                )
+            self._refill = self._n - play_rows  # the queue left when the next forward starts
+            self._inference["play_rows"] = play_rows
         self._width = ACTION_SHAPE[0] * (2 if rtc else 1)
         self._lines: dict[bytes, DelayLine] = {}  # lane identity -> its env rows' queues
         self.forward_sizes: list[int] = []  # rows of each forward, for the log and the tests
@@ -783,6 +794,7 @@ def main() -> int:
     )
     parser.add_argument("--background", action="store_true", help="forward while the lane plays on")
     parser.add_argument("--eager", action="store_true", help="forward as soon as a chunk arrived")
+    parser.add_argument("--play_rows", type=int, help="with --eager: actions that a chunk plays")
     try:
         args = parser.parse_args()
         if args.num_steps is not None and args.num_steps < 1:
@@ -812,6 +824,8 @@ def main() -> int:
             parser.error("--cuda_graph needs --rtc_closed: it replays that forward")
         if args.eager and not args.infer_delay:
             parser.error("--eager needs an --infer_delay: a forward at each step otherwise")
+        if args.play_rows is not None and not (args.eager and args.play_rows >= args.infer_delay):
+            parser.error("--play_rows needs --eager, and --infer_delay actions at least")
         if args.background and not args.infer_delay:
             parser.error("--background needs an --infer_delay, the calls that a forward may take")
         predict_chunk, n_action_steps, inference, gripper, sampling = load_pi05(
@@ -841,6 +855,7 @@ def main() -> int:
         policy_id += "+cudagraph" if args.cuda_graph else ""
         policy_id += "+bg" if args.background else ""
         policy_id += "+eager" if args.eager else ""
+        policy_id += f"+play{args.play_rows}" if args.play_rows is not None else ""
         server = SharedServer(
             predict_chunk,
             policy_id,
@@ -856,6 +871,7 @@ def main() -> int:
             args.infer_delay_jitter,
             args.background,
             args.eager,
+            args.play_rows,
         )
         socket = zmq.Context.instance().socket(zmq.ROUTER)
         socket.bind(f"tcp://127.0.0.1:{args.port}")
