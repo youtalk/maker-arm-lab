@@ -114,7 +114,12 @@ def _real_rollout(
     env.perception_backend = RealPerception(env, client, env.cfg.num_bricks, read_lift)
     rng = random.Random(1)
 
-    factory = real_eval_heap.selector(env, rng, BUDGET)
+    built = []
+
+    def factory(*draw):
+        built.append(real_eval_heap.selector(env, rng, BUDGET)(*draw))
+        return built[-1]
+
     rig = OracleRig(env, env.cfg.bin_layout, oracle.OracleNoise(), rng, oracle_factory=factory)
     served = []
     stepped = env.step
@@ -156,6 +161,8 @@ def _real_rollout(
         **switches,
     )
     client.close()
+    # Its own carry does not stand over the box for the simulator's 20 steps.
+    assert {o.release_steps for o in built} == {real_eval_heap.SERVED_RELEASE_STEPS}
     return payload, served, env, arm, worker
 
 

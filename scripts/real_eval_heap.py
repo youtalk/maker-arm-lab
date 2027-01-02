@@ -204,6 +204,10 @@ On the simulator pi0.5 without all three stowed 537 of 600 parts against 576 wit
 SERVED_ORACLE = {"wall_band_cont": True}
 """The teacher's switches: MS7e's serving lever S3, the continuous jaws' landing band in the
 grasp model's wall test (docs/ms7e-widened-task.md)."""
+SERVED_RELEASE_STEPS = 5
+"""How long the rig's own carry holds still over the box while the jaws open: 0.33 s at half pace.
+On the real arm the part was free 0.05 s after the opening began, and the 20 steps of
+``core.oracle.RELEASE_STEPS`` were the pause that one sees there (2027-01-01, 5 carries)."""
 
 
 @dataclass(frozen=True)
@@ -648,7 +652,7 @@ def selector(env, rng, budget: int):
     from maker_arm_lab.core.heap_oracle import HeapOracle
 
     def factory(i, bl, episode_draw):
-        return HeapOracle(
+        oracle = HeapOracle(
             bl,
             env.parts,
             env.destination_bins[i],
@@ -660,6 +664,8 @@ def selector(env, rng, budget: int):
             tray_lean_deg=env.tray_lean_deg,
             **SERVED_ORACLE,
         )
+        oracle.release_steps = SERVED_RELEASE_STEPS
+        return oracle
 
     return factory
 
