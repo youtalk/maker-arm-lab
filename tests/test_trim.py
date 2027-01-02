@@ -18,7 +18,9 @@ ROW = [0.225, 0.033, 0.0048, 1.0, 0.0, 0.0318, 0.0048]  # a 2x4 on the desk, as 
 TOP = ROW[2] + ROW[6]
 
 
-def _descend(off, lag=1, steps=60, height=0.060, speed=0.008, lowest=0.005, up=0.0, glide=False):
+def _descend(
+    off, lag=1, steps=60, height=0.060, speed=0.008, lowest=0.005, up=0.0, glide=False, row=ROW
+):
     """A command that goes straight down over the part to ``lowest``, and an arm that stands ``off``
     beside it and ``up`` over it and gets there over ``lag`` steps. The tip's path, the trim, and its
     counts."""
@@ -28,7 +30,7 @@ def _descend(off, lag=1, steps=60, height=0.060, speed=0.008, lowest=0.005, up=0
     hand.open_at = []  # the heights at which the jaws have to stay open
     for k in range(steps):
         want = (ROW[0], ROW[1], max(lowest, height - speed * k))
-        x, y, z = hand(want, tip, ROW, True)
+        x, y, z = hand(want, tip, row, True)
         hand.open_at += [tip[2]] * hand.busy
         hand.sent.append((want[0] + x, want[1] + y, want[2] + z))
         aim = (want[0] + x + off, want[1] + y, want[2] + z + up)
@@ -70,6 +72,20 @@ def test_the_wait_ends_and_the_trim_stays_in_its_limit():
 def test_the_tip_goes_to_the_parts_middle_and_no_lower(lowest):
     path, hand, _ = _descend(0.005, up=0.004, lowest=lowest)
     assert hand.z == pytest.approx(-0.004) and min(p[2] for p in path) == pytest.approx(ROW[2])
+
+
+@pytest.mark.parametrize("lowest", [0.008, 0.005, -0.004])
+@pytest.mark.parametrize(
+    ("middle", "half", "grip"),
+    [(0.0016, 0.0016, 0.0026), (0.0055, 0.0022, 0.0026), (-0.0010, 0.0008, 0.0026)]
+    + [(0.0112, 0.0016, 0.0122)],
+    ids=["tile", "read too high", "read too low", "on a brick"],
+)
+def test_the_hand_goes_to_the_desk_for_a_flat_part(middle, half, grip, lowest):
+    row = [*ROW[:2], middle, *ROW[3:6], half]
+    path, hand, _ = _descend(0.005, up=0.002, lowest=lowest, row=row)
+    assert min(p[2] for p in path) == pytest.approx(grip)
+    assert min(hand.open_at) < grip + 0.002  # no close on the way down
 
 
 def test_the_command_stays_up_while_the_part_is_held_until_the_hand_left():

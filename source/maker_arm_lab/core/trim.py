@@ -9,12 +9,12 @@ down on top of the brick every time. The simulated arm is 0.4 mm off there.
 left between the command and the MEASURED pick point (the joint angles that the arm reports) to the
 command, and looks again when the arm answered. An arm that is asked while it still moves would be
 corrected too far. With the tip over the part's middle, or after ``WAIT_STEPS``, the hand goes down to
-the middle of the part's height. It stays there for ``GRIP_STEPS`` at most, for a policy that saw the
-hand wait asks for less depth, and a grip on the upper edge slips. It goes no lower, whatever the policy
-asks for: in run 8 the tips came to 0.5 mm over the shelf by the numbers, and the height is known to
-1 mm. The jaws stay open until the hand is down (``busy``). On the way down the trim is frozen, so
-a finger that touches something does not wind it up, and it leaves over ``FADE_STEPS`` when a part is
-held or the hand goes away.
+the middle of the part's height, and for a plate or a tile to the desk. It stays there for
+``GRIP_STEPS`` at most, for a policy that saw the hand wait asks for less depth, and a grip on the upper
+edge slips. It goes no lower, whatever the policy asks for: in run 8 the tips came to 0.5 mm over the
+shelf by the numbers, and the height is known to 1 mm. The jaws stay open until the hand is down
+(``busy``). On the way down the trim is frozen, so a finger that touches something does not wind it up,
+and it leaves over ``FADE_STEPS`` when a part is held or the hand goes away.
 
 ``glide`` brings the command to each of these places along a minimum-jerk curve, from the speed that it
 has. Without it the command stops over the part from 95 mm/s in one step, takes a trim of 9 mm in one
@@ -43,9 +43,15 @@ SINKS = 0.001
 """m a step: over it the hand still goes down."""
 LIMIT, LIMIT_Z = 0.020, 0.006
 """m: the longest trim in xy and in height. The first arm needed 5 to 9 mm and 3 to 6 mm."""
-OVER_DESK = 0.0035
-"""m over what the part stands on: the pick point goes no lower for a flat part's middle. The jaw tips
-reach 2.1 mm under it."""
+FLAT_HALF = 0.0032
+"""m: under this half height a part is a plate or a tile (1.6), and not a brick (4.8)."""
+FLAT_GRIP = 0.0026
+"""m over what a flat part lies on: the pick point's place there. The jaw tips reach 2.1 mm under it.
+In 40 tries of the teacher at ten plates and tiles each, tips 0.0 and 0.8 mm over the desk lifted 40,
+1.4 mm lifted 25 and 2.0 mm lifted 14 (2027-01-02)."""
+ON_DESK = 0.005
+"""m: a flat part whose foot is read lower lies on the desk, the one height that is known well. With the
+read one the jaws closed over the part: 2 or 3 mm of error are a part's whole height."""
 COMMAND_FLOOR = -0.001
 """m over what the part stands on: the trim takes the COMMAND no lower. The tips of an arm that follows
 it fully are then 3 mm in the desk, and 5 mm in a desk that stands 2 mm higher than the rig says. The
@@ -180,7 +186,10 @@ class Trim:
         aside = (0.0, 0.0) if glide is None else (goal[0] - want[0], goal[1] - want[1])
         if self._down:
             self._height -= DOWN_STEP if glide is None else math.inf
-            bottom = max(middle, middle - half + OVER_DESK)
+            foot, bottom = middle - half, middle
+            if half < FLAT_HALF:
+                foot = 0.0 if foot < ON_DESK else foot
+                bottom = foot + FLAT_GRIP
             low = self._low > 0 or self._height < bottom
             self._low += low
             self._answer = max(0, self._answer - 1) if low else ANSWER_STEPS
@@ -192,7 +201,7 @@ class Trim:
             if low:  # at the bottom, and after the grip's time back to the policy's height
                 back = DOWN_STEP * max(0, self._low - GRIP_STEPS)
                 self._height = min(max(want[2], bottom), bottom + back)
-            floor = middle - half + COMMAND_FLOOR
+            floor = foot + COMMAND_FLOOR
             self._least = max(floor, bottom + self.z)
             z = max(floor, self._height + self.z) - want[2]
             return self.x + aside[0], self.y + aside[1], z
