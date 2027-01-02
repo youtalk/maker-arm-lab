@@ -7,13 +7,14 @@ import pty
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 from daemon_runs import URDF, cli
-from helpers import ROOT
+from helpers import ROOT, load_script
 from maker_arm_lab.real import shelf
 from maker_arm_lab.real.rig import RigConfig
 
@@ -267,6 +268,48 @@ def _on_a_terminal(tmp_path, step):
     )
     os.close(theirs)
     return run, ours
+
+
+def test_conduits_buttons_take_the_arm_through_a_run(arm, put, tmp_path):
+    """``real_buttons.py`` with this script: torque and motion only after ``confirm``, ``halt`` beside
+    ``go``, and the way home."""
+    put(f"REST={WAKES}")
+    said, stop = [], threading.Event()
+    env = {**os.environ, "ARM_DATA": str(tmp_path), "ARM_IF": "sim"}
+    steps = load_script("real_buttons").Steps(
+        ["bash", str(STEPS / "arm.sh")], env, tmp_path / "logs", said.append
+    )
+
+    def listen():
+        while not stop.wait(0.05):
+            steps.poll()
+
+    def hears(text):
+        end = time.monotonic() + 30
+        while not any(text in line for line in said):
+            assert time.monotonic() < end, (text, said)
+            time.sleep(0.05)
+
+    thread = threading.Thread(target=listen)
+    thread.start()
+    try:
+        assert steps.press("serve")[0]
+        hears("CONFIRM: the TORQUE")
+        assert steps.press("status") == (True, "no daemon")
+        assert steps.press("confirm")[0]
+        hears("serve: ended (0)")
+        assert steps.press("go")[0] and "holding" in steps.press("status")[1]
+        assert steps.press("confirm")[0]
+        hears("go: MOVES")
+        assert steps.press("halt")[0]
+        hears("go: ended (3)")
+        assert any("THE ARM HOLDS" in line for line in said)
+        assert steps.press("home")[0] and steps.press("confirm")[0]
+        hears("home: ended (0)")
+        assert steps.press("status") == (True, "no daemon")
+    finally:
+        stop.set()
+        thread.join()
 
 
 def test_the_client_stays_on_its_cores(arm, put, waits):

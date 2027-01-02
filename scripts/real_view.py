@@ -14,7 +14,8 @@ GPU and commands nothing.
 It starts its own Zenoh router on ``--port``, the address for Conduit. The default is not 7447,
 where other ROS nodes look for a router. Devices on the network interface ``--net`` can only read:
 the router drops what they publish or call (``router_config``). It knows no other router, and it
-ends with this program.
+ends with this program. ``--buttons`` also lets them call ``/arm/...``, the services of
+``real_buttons.py``.
 
 The topics are ``/view/overhead/image_raw/compressed`` and ``/view/wrist/image_raw/compressed``
 (JPEG, up to 5 a second). ``/view/scene`` holds the tray, the boxes and the parts as the running
@@ -81,13 +82,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rig", required=True)
     p.add_argument("--net", required=True, help="the network interface of the devices that watch")
     p.add_argument("--arm", action="store_true", help="move the arm as the serve daemon says")
+    p.add_argument(
+        "--buttons", action="store_true", help="let the network press real_buttons.py's buttons"
+    )
     p.add_argument("--port", type=int, default=7448, help="of the Zenoh router")
     return p
 
 
-def router_config(port: int, net: str) -> str:
+def router_config(port: int, net: str, buttons: bool = False) -> str:
     """rmw_zenoh's ``ZENOH_CONFIG_OVERRIDE`` for the router: this host may do everything, a device on
-    ``net`` may look for topics and receive them, and everything else is refused."""
+    ``net`` may look for topics and receive them, and everything else is refused. With ``buttons``
+    it may also call the services ``/arm/...`` (``real_buttons.py``)."""
     everything = ["put", "delete", "declare_subscriber", "query", "reply", "declare_queryable",
                   "liveliness_token", "liveliness_query", "declare_liveliness_subscriber"]  # fmt: skip
     asks = ["declare_subscriber", "liveliness_token", "liveliness_query",
@@ -99,6 +104,7 @@ def router_config(port: int, net: str) -> str:
     rule = lambda name, messages, *flows, keys=keys: {
         "id": name, "messages": messages, "flows": flows, "permission": "allow", "key_exprs": keys,
     }  # fmt: skip
+    reads = ["ask", "latched", "receive"]
     access = {
         "enabled": True,
         "default_permission": "deny",
@@ -107,11 +113,14 @@ def router_config(port: int, net: str) -> str:
             rule("ask", asks, "ingress"),
             rule("latched", ["query"], "ingress", keys=store),
             rule("receive", ["put", "delete", "reply", "liveliness_token"], "egress"),
+            rule("press", ["query"], "ingress", keys=["*/arm/**"]),  # the * is the domain
+            # A device that is not told of the service sends its first call and no other.
+            rule("offer", ["declare_queryable"], "egress", keys=["*/arm/**"]),
         ],
         "subjects": [{"id": "host", "interfaces": ["lo"]}, {"id": "net", "interfaces": [net]}],
         "policies": [
             {"rules": ["all"], "subjects": ["host"]},
-            {"rules": ["ask", "latched", "receive"], "subjects": ["net"]},
+            {"rules": [*reads, "press", "offer"] if buttons else reads, "subjects": ["net"]},
         ],
     }
     return f'listen/endpoints=["tcp/0.0.0.0:{port}"];access_control={json.dumps(access)}'
@@ -144,9 +153,9 @@ def address(net: str) -> str | None:
     return socket.inet_ntoa(got[20:24])
 
 
-def start_router(port: int, net: str) -> subprocess.Popen:
+def start_router(port: int, net: str, buttons: bool = False) -> subprocess.Popen:
     """The router, once it listens. It inherits the scheduling and the cores of this process."""
-    env = os.environ | {"ZENOH_CONFIG_OVERRIDE": router_config(port, net)}
+    env = os.environ | {"ZENOH_CONFIG_OVERRIDE": router_config(port, net, buttons)}
     exe = ros_program("rmw_zenoh_cpp", "rmw_zenohd")
     router = subprocess.Popen([*WITH_PARENT, exe], env=env, stdout=sys.stderr)
     for _ in range(100):
@@ -399,7 +408,7 @@ def _run(args) -> tuple[str, int]:
     at = address(args.net)
     if at is None:
         raise ValueError(f"the network interface {args.net!r} has no IPv4 address")
-    router = start_router(args.port, args.net)
+    router = start_router(args.port, args.net, args.buttons)
     sender, threads, robot, reason = None, [], None, None
     try:
         os.environ["ZENOH_CONFIG_OVERRIDE"] = (

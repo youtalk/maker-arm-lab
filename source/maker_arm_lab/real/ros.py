@@ -26,11 +26,14 @@ import time
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Point
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import CameraInfo as CameraInfoMsg
 from sensor_msgs.msg import CompressedImage, Image, JointState
+from std_msgs.msg import String
+from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 
 from maker_arm_lab.real.frames import Arrival, CameraInfo, DepthFrame, JpegFrame, relay
@@ -186,5 +189,47 @@ class ViewSender:
         self._joints.publish(msg)
 
     def close(self) -> None:
+        self._node.destroy_node()
+        rclpy.try_shutdown()
+
+
+class ButtonServer:
+    """A ``std_srvs/Trigger`` service ``/arm/<name>`` for each of Conduit's buttons
+    (``scripts/real_buttons.py``). ``press(name)`` gives (success, message), and several calls can
+    run at once. ``say`` publishes a line on ``/arm/state``, which a device that joins later gets
+    too, and in the ROS log. The caller handles the signals."""
+
+    def __init__(self, names, press):
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+        self._node = rclpy.create_node("maker_arm_buttons")
+        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._state = self._node.create_publisher(String, "/arm/state", latched)
+        group = ReentrantCallbackGroup()
+
+        def serve(name):
+            def answer(_, response):
+                try:
+                    response.success, response.message = press(name)
+                except Exception as err:  # noqa: BLE001 -- the button shows it, the next press goes on
+                    response.success, response.message = False, f"{type(err).__name__}: {err}"
+                self._node.get_logger().info(f"{name}: {response.message}")
+                return response
+
+            self._node.create_service(Trigger, f"/arm/{name}", answer, callback_group=group)
+
+        for name in names:
+            serve(name)
+        self._executor = MultiThreadedExecutor(num_threads=4)
+        self._executor.add_node(self._node)
+        self._thread = threading.Thread(target=self._executor.spin, daemon=True)
+        self._thread.start()
+
+    def say(self, line: str) -> None:
+        self._node.get_logger().info(line)
+        self._state.publish(String(data=line))
+
+    def close(self) -> None:
+        self._executor.shutdown(timeout_sec=5.0)
+        self._thread.join(timeout=2.0)
         self._node.destroy_node()
         rclpy.try_shutdown()

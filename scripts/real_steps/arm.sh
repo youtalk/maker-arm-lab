@@ -284,7 +284,8 @@ case $STEP in
     (
       trap '' INT
       tail --pid="$PID" -n +1 -f "$L.client.log" |
-        grep --line-buffered -v "maker-arm-cli release\|Support the arm" | cut -c1-300
+        grep --line-buffered -v "maker-arm-cli release\|Support the arm" |
+        stdbuf -oL cut -c1-300  # a line at a time into a file too, for real_buttons.py
     ) &
     SHOWS=$!
     while kill -0 "$PID" 2> /dev/null; do

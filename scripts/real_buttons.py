@@ -1,0 +1,244 @@
+"""The steps of the arm's script (``real_steps/arm.sh``) as buttons in Conduit.
+
+    source /opt/ros/jazzy/setup.bash
+    ROS_DOMAIN_ID=123 PYTHONPATH=$PWD/source:$PYTHONPATH \\
+        .venv/bin/python scripts/real_buttons.py --script ~/arm --arm_if sim
+
+It serves ``/arm/<step>`` (``std_srvs/Trigger``) on the router of ``real_view.py``, which lets the
+network call them only with ``--buttons``. Nothing proves who presses: every device on that network
+can. A press is no e-stop. A person stands at the e-stop from ``serve`` to the end of ``home``.
+
+- ``status`` and ``look`` move nothing. ``halt`` ends the motion and the arm holds. It asks nothing
+  and waits for no other button.
+- ``serve``, ``go`` and ``home`` ask, and only ``confirm`` within ``CONFIRM_S`` starts them. ``serve``
+  first loads the client, about a minute, and asks when the script does: with the torque still off.
+- One step runs at a time, one from a terminal counts too. A step is a process of its own, so a lost
+  phone, or the end of this program, neither stops it nor drops the arm.
+
+What a step says goes to ``/arm/state`` and the ROS log. This program runs until SIGINT or SIGTERM.
+It prints ``BUTTONS_READY`` and exactly one ``BUTTONS_OK`` or ``BUTTONS_FAIL {reason}`` line.
+"""
+
+import argparse
+import json
+import os
+import pty
+import signal
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "source"))
+
+STEPS = ("status", "look", "halt", "serve", "go", "home", "confirm")
+CONFIRM_S = 30.0
+ANSWER_S = 4.0
+"""For an answer with a result. Conduit gives up after 5 s."""
+QUESTION = "Type yes"
+"""In the script's question before the torque comes on."""
+AT_THE_STOP = f"Is a person at the e-stop, and is the shelf clear? confirm within {CONFIRM_S:.0f} s"
+ASKS = {"go": "The arm will MOVE and sort", "home": "The arm will MOVE to its rest and let go"}
+MOVING = "^bash [^ ]*real_steps/arm.sh (check|serve|walk|jaws|client|up|back|go|home)"
+"""A running step, as ``pgrep -f`` finds it."""
+NOT_THE_ARMS = ("ROS_", "AMENT_", "RMW_", "ZENOH_", "PYTHON", "LD_")
+"""The start of environment variables that the script does not get: a login shell has none."""
+
+
+class TokenArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        print("BUTTONS_FAIL " + json.dumps({"reason": "usage", "detail": message}), flush=True)
+        os._exit(2)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = TokenArgumentParser(description=__doc__)
+    p.add_argument("--script", required=True, help="the arm's script, called with one step")
+    p.add_argument("--arm_if", required=True, help="ARM_IF of the script: sim, or the arm's CAN")
+    p.add_argument("--logs", default="~/data/conduit-view/steps", help="what each step said")
+    return p
+
+
+class Steps:
+    """Runs the script's steps, one at a time. ``press`` may be called from several threads.
+    ``poll``, a few times a second, hands each line that a step says to ``say``."""
+
+    def __init__(self, command: list[str], env: dict, logs: Path, say):
+        self._command, self._env, self._logs, self._say = command, env, logs, say
+        self._lock = threading.Lock()
+        self._reading = threading.Lock()  # one `status` at a time, so `halt` always finds a thread
+        self._step, self._child, self._out = "", None, None
+        self._rest = b""  # of a line
+        self._asks = None  # the step that waits for `confirm`, and until when
+        self._tty = None  # our end of serve's terminal
+        self._answered = False
+
+    def press(self, step: str) -> tuple[bool, str]:
+        if step == "status":
+            if not self._reading.acquire(blocking=False):
+                return False, "the last status still runs"
+            try:
+                return self._now("status")
+            finally:
+                self._reading.release()
+        if step == "halt":
+            with self._lock:
+                self._asks = None
+                self._answer("no")
+            return self._now("halt")
+        with self._lock:
+            if step == "confirm":
+                return self._confirm()
+            if busy := self._busy():
+                return False, busy
+            self._asks = None
+            if step in ASKS:
+                self._asks = (step, time.monotonic() + CONFIRM_S)
+                return True, f"{ASKS[step]}. {AT_THE_STOP}"
+            child, log = self._start(step)
+        if step == "serve":
+            return (
+                True,
+                "The client loads for about a minute, no torque yet. Then the question comes",
+            )
+        try:
+            child.wait(timeout=ANSWER_S)
+        except subprocess.TimeoutExpired:
+            return True, f"{step} runs, its answer comes on /arm/state"
+        self.poll()  # so that the next press finds no step that runs
+        return child.returncode == 0, _last_line(log.read_text(errors="replace"))
+
+    def _busy(self) -> str:
+        if self._child is not None:
+            return f"{self._step} still runs. halt ends its motion"
+        seen = subprocess.run(["pgrep", "-f", MOVING], capture_output=True, check=False).stdout
+        return "a step runs in a terminal" if seen else ""
+
+    def _now(self, step: str) -> tuple[bool, str]:
+        """A step that ends at once, beside whatever runs."""
+        out = subprocess.run(
+            [*self._command, step], env=self._env, stdin=subprocess.DEVNULL, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=ANSWER_S, check=False,
+        )  # fmt: skip
+        return out.returncode == 0, " ".join(out.stdout.split()) or "no answer"
+
+    def _start(self, step: str) -> tuple[subprocess.Popen, Path]:
+        self._logs.mkdir(parents=True, exist_ok=True)
+        path = self._logs / f"{time.strftime('%Y%m%d_%H%M%S')}.{step}.log"
+        stdin = subprocess.DEVNULL
+        if step == "serve":  # a question needs a terminal, and the heat warning writes to it later
+            if self._tty is not None:
+                os.close(self._tty)
+            self._tty, stdin = pty.openpty()
+            os.set_blocking(self._tty, False)
+            self._answered = False
+        with open(path, "wb") as log:
+            self._child = subprocess.Popen(
+                [*self._command, step], env=self._env, stdin=stdin, stdout=log,
+                stderr=subprocess.STDOUT, start_new_session=True,
+            )  # fmt: skip
+        if step == "serve":
+            os.close(stdin)
+        self._step, self._out, self._rest = step, open(path, "rb"), b""  # noqa: SIM115
+        return self._child, path
+
+    def _answer(self, word: str) -> None:
+        """Answer serve's question, once. The word waits in the terminal until the script reads it."""
+        if self._child is not None and self._step == "serve" and not self._answered:
+            self._answered = True
+            os.write(self._tty, f"{word}\n".encode())
+
+    def _confirm(self) -> tuple[bool, str]:
+        asks, self._asks = self._asks, None
+        if asks is None or time.monotonic() > asks[1]:
+            if asks is not None and asks[0] == "serve":
+                self._answer("no")
+            return False, "nothing to confirm, or too late: press the step again"
+        if asks[0] == "serve":
+            self._answer("yes")
+            return True, "The TORQUE comes on"
+        if busy := self._busy():
+            return False, busy
+        self._start(asks[0])
+        return True, f"{asks[0]} starts. halt ends the motion, and the arm holds"
+
+    def poll(self) -> None:
+        said = []
+        with self._lock:
+            if self._tty is not None:
+                try:
+                    said += os.read(self._tty, 4096).decode(errors="replace").splitlines()
+                except OSError:  # nothing there, or nobody has the terminal open
+                    pass
+            if self._child is not None:
+                ended = self._child.poll()  # before the last read: nothing comes after it
+                *lines, self._rest = (self._rest + self._out.read()).split(b"\n")
+                text = [line.decode(errors="replace") for line in lines]
+                asked = self._step == "serve" and QUESTION.encode() in self._rest
+                if asked and not self._answered and self._asks is None:
+                    self._asks = ("serve", time.monotonic() + CONFIRM_S)
+                    text.append(f"CONFIRM: the TORQUE will come on. {AT_THE_STOP}")
+                if ended is not None:
+                    text += [self._rest.decode(errors="replace"), f"ended ({ended})"]
+                    self._out.close()
+                    self._child = None
+                    if self._asks is not None and self._asks[0] == "serve":
+                        self._asks = None
+                said += [f"{self._step}: {line}" for line in text if line.strip()]
+            if self._asks is not None and time.monotonic() > self._asks[1]:
+                said.append(f"{self._asks[0]}: no confirm came, nothing starts")
+                if self._asks[0] == "serve":
+                    self._answer("no")
+                self._asks = None
+        for line in said:
+            if line.strip():
+                self._say(line.strip())
+
+
+def _last_line(text: str) -> str:
+    return next((x for x in reversed(text.splitlines()) if x.strip()), "no answer").strip()
+
+
+def _run(args) -> tuple[str, int]:
+    script = Path(args.script).expanduser().resolve()  # it looks for its own folder
+    if not script.exists():
+        return "BUTTONS_FAIL " + json.dumps({"reason": f"no script {script}"}), 1
+    env = {k: v for k, v in os.environ.items() if not k.startswith(NOT_THE_ARMS)}
+    env["ARM_IF"] = args.arm_if
+    os.environ["RMW_IMPLEMENTATION"] = "rmw_zenoh_cpp"  # rclpy's import loads the one named here
+    from maker_arm_lab.real import ros
+
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    server = None
+    steps = Steps(
+        ["bash", str(script)], env, Path(args.logs).expanduser(), lambda line: server.say(line)
+    )
+    server = ros.ButtonServer(STEPS, steps.press)
+    try:
+        server.say(f"ready, on {args.arm_if}")
+        print("BUTTONS_READY", flush=True)
+        while not stop.wait(0.2):
+            steps.poll()
+    finally:
+        server.close()
+    return "BUTTONS_OK", 0
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        token, code = _run(args)
+    except Exception as err:  # noqa: BLE001 -- any uncaught error must still print a token
+        detail = f"{err}\n{traceback.format_exc()}"
+        token, code = "BUTTONS_FAIL " + json.dumps({"reason": "exception", "detail": detail}), 1
+    print(token, flush=True)
+    return code
+
+
+if __name__ == "__main__":
+    os._exit(main())

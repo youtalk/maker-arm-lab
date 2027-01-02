@@ -7,7 +7,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 ROS_TOP = {
     "rclpy", "sensor_msgs", "std_msgs", "builtin_interfaces", "control_msgs", "trajectory_msgs",
-    "geometry_msgs", "visualization_msgs",
+    "geometry_msgs", "visualization_msgs", "std_srvs",
 }  # fmt: skip
 ROS_PY = REPO / "source" / "maker_arm_lab" / "real" / "ros.py"
 

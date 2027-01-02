@@ -179,7 +179,7 @@ def _viewer(monkeypatch, tmp_path, error=None):
     monkeypatch.setitem(sys.modules, "maker_arm_lab.real.ros", fake)
     monkeypatch.setattr(maker_arm_lab.real, "ros", fake, raising=False)
     monkeypatch.setattr(script, "stand_aside", lambda rig: None)
-    monkeypatch.setattr(script, "start_router", lambda port, net: router)
+    monkeypatch.setattr(script, "start_router", lambda *_: router)
     monkeypatch.setattr(script.signal, "signal", lambda *a: None)
     monkeypatch.setenv("ZENOH_CONFIG_OVERRIDE", "")
     monkeypatch.setenv("RMW_IMPLEMENTATION", "")
@@ -296,6 +296,20 @@ def test_a_device_on_the_network_can_only_read():
     ]
     assert "declare_subscriber" in sends
     assert not {"put", "delete", "query", "reply", "declare_queryable"} & set(sends)
+
+
+def test_the_network_presses_buttons_only_when_asked():
+    script, rules = load_script("real_view"), {}
+    for buttons in (False, True):
+        config = script.router_config(7448, "wlan0", buttons).split("access_control=")[1]
+        access = json.loads(config)
+        policy = next(p for p in access["policies"] if p["subjects"] == ["net"])
+        rules[buttons] = {r["id"]: r for r in access["rules"] if r["id"] in policy["rules"]}
+    press, offer = rules[True].pop("press"), rules[True].pop("offer")
+    assert rules[True] == rules[False]
+    assert press["key_exprs"] == ["*/arm/**"]
+    assert press["messages"] == ["query"] and press["flows"] == ["ingress"]
+    assert offer["key_exprs"] == ["*/arm/**"] and offer["flows"] == ["egress"]
 
 
 def test_the_scene_goes_from_the_perceiver_to_the_3d_panel():

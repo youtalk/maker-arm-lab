@@ -1,0 +1,19 @@
+# The buttons of scripts/real_buttons.py, as a systemd user unit. Install it as
+# conduit-buttons@.service. The name's end is the arm: conduit-buttons@sim is the simulated one.
+# ~/data/conduit-view/arm is a link to the arm's script in use.
+[Unit]
+Description=Conduit's buttons for the arm on %i
+After=conduit-view.service
+
+[Service]
+WorkingDirectory=%h/src/maker-arm-lab-view
+Environment=ROS_DOMAIN_ID=123 PYTHONDONTWRITEBYTECODE=1
+Environment='ZENOH_CONFIG_OVERRIDE=mode="client";connect/endpoints=["tcp/127.0.0.1:7448"]'
+ExecStart=/usr/bin/bash -c 'source /opt/ros/jazzy/setup.bash && PYTHONPATH=$$PWD/source:$$PYTHONPATH exec .venv/bin/python scripts/real_buttons.py --script %h/data/conduit-view/arm --arm_if %i'
+# The steps and the arm's daemon are children of this unit. They live on without it, or the arm falls.
+KillMode=process
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

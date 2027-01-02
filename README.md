@@ -491,6 +491,17 @@ loginctl enable-linger                 # the user's services start at boot and s
 journalctl --user -u conduit-view -f   # VIEW_READY, and a line for each camera that is lost
 ```
 
+`scripts/real_buttons.py` makes the steps of the arm's script buttons in Conduit: the services `/arm/status`, `/arm/look`, `/arm/halt`, `/arm/serve`, `/arm/go`, `/arm/home` and `/arm/confirm`. `serve`, `go` and `home` only ask. The torque or the motion starts when `confirm` follows within 30 s. `halt` works at any time, also beside a running step. What the steps say is on `/arm/state`. A step goes on when the phone or this program is gone. The services are closed to the network unless `real_view.py` runs with `--buttons`.
+
+WARNING: With `--buttons`, every device on that network can move the arm, because nothing proves who presses. A button is no e-stop: a Wi-Fi loss takes `halt` away. Make sure that a person is at the e-stop from `serve` to the end of `home`.
+
+```bash
+ln -sfn ~/src/maker-arm-lab/scripts/real_steps/arm.sh ~/data/conduit-view/arm
+cp scripts/real_buttons.service ~/.config/systemd/user/conduit-buttons@.service
+systemctl --user daemon-reload && systemctl --user start conduit-buttons@sim   # the simulated arm
+# after a change of the link: systemctl --user restart conduit-buttons@sim
+```
+
 ```bash
 # The sheet: where the operator places the four desk boxes, and which class goes to which box.
 uv run python scripts/real_episode_sheet.py --seed 20265000 --episode 0 \
