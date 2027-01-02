@@ -714,6 +714,7 @@ STILL_ON = ["--still_noise_scale", "0.7", "--still_rad", "0.1", "--still_open", 
         (["--jaw_latch", "10", "--infer_delay", "6"], "+latch10+delay6", {}),
         (["--infer_delay", "6", "--infer_delay_jitter", "3"], "+delay6+jitter3", {}),
         (["--infer_delay", "6", "--eager"], "+delay6+eager", {}),
+        (["--infer_delay", "6", "--eager", "--play_rows", "8"], "+delay6+eager+play8", {}),
     ],
 )
 def test_the_policy_id_names_each_switch_off_its_default(
@@ -740,6 +741,7 @@ def test_the_policy_id_names_each_switch_off_its_default(
     assert ready["inference"].get("infer_delay") == (6 if "+delay" in tail else None)
     assert ready["inference"].get("infer_delay_jitter") == (3 if "+jitter" in tail else None)
     assert ready["inference"].get("eager") == (True if "+eager" in tail else None)
+    assert ready["inference"].get("play_rows") == (8 if "+play" in tail else None)
     names = ("still_noise_scale", "still_rad", "still_open")
     assert {k: v for k, v in ready["inference"].items() if k in names} == dict(zip(names, block))
 
@@ -765,6 +767,8 @@ def test_the_policy_id_names_each_switch_off_its_default(
         ["--infer_delay", "-1"],
         ["--background"],  # no calls for the forward to take
         ["--eager"],
+        ["--play_rows", "8", "--infer_delay", "6"],  # without --eager
+        ["--play_rows", "5", "--infer_delay", "6", "--eager"],  # shorter than the delay
         ["--infer_delay_jitter", "1"],  # no delay to vary
         ["--infer_delay_jitter", "3", "--infer_delay", "2"],
         ["--infer_delay_jitter", "-1", "--infer_delay", "2"],
@@ -843,6 +847,31 @@ def test_rtc_passes_the_delay_and_the_normalized_leftover(stand_in, monkeypatch)
     assert not any(mode or grad for _, mode, grad in calls)  # no_grad, not inference_mode
     want = [2 * (100 + t) + 1 for t in range(31)] + [2 * (300 + t) + 1 for t in range(6, 26)]
     assert served == want  # call 25's chunk plays from call 31, without its first 6 actions
+
+
+@pytest.mark.parametrize("play, starts", [(None, [0, 1, 6, 11, 16]), (7, [0, 7, 14])])
+def test_play_rows_sets_how_many_actions_a_chunk_plays(play, starts):
+    """D = 5: a chunk's first action that plays is its sixth, whatever it plays. The first chunk comes at
+    once and whole."""
+    calls = []
+
+    def predict(obs, *scale):
+        calls.append(call)
+        chunk = 100 * len(calls) + np.arange(N, dtype=np.float32)
+        return np.broadcast_to(chunk[None, :, None], (1, N, 7))
+
+    settings = {"infer_delay": 5, "eager": True, "play_rows": play}
+    s = ps.SharedServer(predict, "pi05:/ckpt", N, {}, "continuous", **settings)
+    served = []
+    for call in range(20):
+        served.append(int(s.process([(b"a", *step(0.5))])[0][0][2]["action"][0, 0]))
+    assert calls == starts
+    rows = play or 5
+    first = 5 + starts[1]  # the call at which the second chunk takes over
+    want = [100 + t for t in range(first)]
+    for k in range(2, 6):
+        want += [100 * k + 5 + t for t in range(rows)]
+    assert served == want[:20]
 
 
 @pytest.mark.parametrize(
@@ -970,7 +999,7 @@ def test_cuda_graph_refuses_to_go_without_the_closed_step(flags):
 def graph_argv(ckpt):
     argv = ["pi05_server.py", "--checkpoint", ckpt, "--device", "cpu", "--port", "0"]
     argv += ["--infer_delay", "4", "--rtc", "--rtc_closed", "--cuda_graph"]
-    return [*argv, "--background", "--eager"]
+    return [*argv, "--background", "--eager", "--play_rows", "7"]
 
 
 def test_cuda_graph_names_the_policy_after_closed_and_counts_at_the_end(
@@ -985,7 +1014,7 @@ def test_cuda_graph_names_the_policy_after_closed_and_counts_at_the_end(
     assert ps.main() == 0
     out = capsys.readouterr().out
     ready = json.loads(out.split("SERVER_READY ", 1)[1].splitlines()[0])
-    assert ready["policy_id"] == f"pi05:{ckpt}+delay4+rtc+closed+cudagraph+bg+eager"
+    assert ready["policy_id"] == f"pi05:{ckpt}+delay4+rtc+closed+cudagraph+bg+eager+play7"
     assert (ready["inference"]["rtc_closed"], ready["inference"]["cuda_graph"]) == (True, True)
     assert out.strip().splitlines()[-1] == "GRAPH replays=2 plain=0"
 
