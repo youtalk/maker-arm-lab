@@ -201,7 +201,7 @@ def hugs_wall(
     return any(
         not wall.box
         and wall.top > band
-        and polygon_distance([xy], wall_at(wall, band)) < near
+        and closer_than([xy], wall_at(wall, band), near)
         and along_wall(heading, wall)
         for wall in walls
     )
@@ -237,17 +237,19 @@ def wall_allows(
     xy = (float(pos[0]), float(pos[1]))
     reach = landing_half_gap(width, hold_band) + TIP_THICKNESS
     strokes = sweep_footprints(pos, heading, width, reach)
+    corner = math.hypot(max(reach, width / 2), TIP_HALF_FACE)  # the strokes' furthest from ``xy``
+    far = max(reach + WALL_BAND_MARGIN, corner + CLEARANCE_MIN)
     for wall in walls:
         if wall.top <= band:
             continue
         # A leaning wall stands back at the grip band's foot: the finger may come down beside
         # the part until it meets the wall's face there and still grips the band above.
         face = wall_at(wall, band)
-        if polygon_distance([xy], face) < reach + WALL_BAND_MARGIN and not along_wall(
-            heading, wall
-        ):
+        if boxes_gap([xy], face) > far + ROUNDING_M:
+            continue
+        if closer_than([xy], face, reach + WALL_BAND_MARGIN) and not along_wall(heading, wall):
             return False
-        if any(polygon_distance(s, face) < CLEARANCE_MIN for s in strokes):
+        if any(closer_than(s, face, CLEARANCE_MIN) for s in strokes):
             return False
     return True
 
@@ -481,6 +483,32 @@ def polygon_distance(a: list[tuple[float, float]], b: list[tuple[float, float]])
     return worst
 
 
+ROUNDING_M = 1e-9
+"""More than the rounding of two distances, when one is known to be no more than the other."""
+
+
+def boxes_gap(a: list[tuple[float, float]], b: list[tuple[float, float]]) -> float:
+    """The larger of the gaps in x and in y between the upright boxes around two polygons, negative
+    where the boxes overlap. ``polygon_distance(a, b)`` is never less while this is over 0."""
+    ax, ay = zip(*a)
+    bx, by = zip(*b)
+    return max(min(ax) - max(bx), min(bx) - max(ax), min(ay) - max(by), min(by) - max(ay))
+
+
+def closer_than(a: list[tuple[float, float]], b: list[tuple[float, float]], gap: float) -> bool:
+    """``polygon_distance(a, b) < gap`` for a ``gap`` of 0 or more, without that distance where
+    ``boxes_gap`` decides. A selection asks this of every wall and every neighbor for every grasp, and
+    most are far away. With the distances to all of them the choice of a target held the real arm for
+    0.08 to 0.22 s (2027-01-01)."""
+    return boxes_gap(a, b) <= gap + ROUNDING_M and polygon_distance(a, b) < gap
+
+
+def tip_section(height_above_tips: float) -> tuple[float, float]:
+    """A jaw's thickness and half its face's width (m) at a height above the tips."""
+    h = max(0.0, height_above_tips)
+    return TIP_THICKNESS + TIP_THICKNESS_PER_M * h, TIP_HALF_FACE + TIP_HALF_FACE_PER_M * h
+
+
 def landing_footprints(
     pos: torch.Tensor,
     heading: float,
@@ -488,9 +516,7 @@ def landing_footprints(
     half_gap: float = OPEN_HALF_GAP,
 ) -> list[list[tuple[float, float]]]:
     """The two jaw landing spots as world-xy rectangles, at a height above the tips."""
-    h = max(0.0, height_above_tips)
-    thickness = TIP_THICKNESS + TIP_THICKNESS_PER_M * h
-    half_face = TIP_HALF_FACE + TIP_HALF_FACE_PER_M * h
+    thickness, half_face = tip_section(height_above_tips)
     c, s = math.cos(heading), math.sin(heading)
     boxes = []
     for side in (1.0, -1.0):
@@ -537,17 +563,29 @@ def jaw_clearance(
     bottom = float(pos[2]) - half_height
     band = float(pos[2]) + half_height - MIN_GRIP_OVERLAP
     half_gap = landing_half_gap(width)
-    standing = torch.nonzero(other_pos[:, 2] + other_hz > band).flatten().tolist()
-    clearance = math.inf
-    swept = 0
+    tops = other_pos[:, 2] + other_hz
+    standing = torch.nonzero(tops > band).flatten().tolist()
+    clearance, swept, crossed = math.inf, 0, False
     if standing:
         sweeps = sweep_footprints(pos, heading, width, half_gap)
-        for k in standing:
-            reach = float(other_pos[k, 2] + other_hz[k]) - bottom
-            spots = landing_footprints(pos, heading, reach, half_gap)
-            clearance = min(clearance, min(polygon_distance(t, other_footprints[k]) for t in spots))
-            if any(polygon_distance(b, other_footprints[k]) < 0.0 for b in sweeps):
-                swept += 1
+        xy, tops = (float(pos[0]), float(pos[1])), tops.tolist()
+        for j, k in enumerate(standing):
+            reach = tops[k] - bottom
+            # No corner of a landing spot or a sweep is further from the part's centre than this.
+            thickness, half_face = tip_section(reach)
+            corner = math.hypot(max(half_gap + thickness, width / 2), half_face)
+            if boxes_gap([xy], other_footprints[k]) - corner > max(clearance, 0.0) + ROUNDING_M:
+                continue
+            # The slots with no part all lie at one far place, one behind the other.
+            i = standing[j - 1]
+            if j and tops[i] == tops[k] and other_footprints[i] == other_footprints[k]:
+                swept += crossed
+                continue
+            for spot in landing_footprints(pos, heading, reach, half_gap):
+                if boxes_gap(spot, other_footprints[k]) <= max(clearance, 0.0) + ROUNDING_M:
+                    clearance = min(clearance, polygon_distance(spot, other_footprints[k]))
+            crossed = any(closer_than(b, other_footprints[k], 0.0) for b in sweeps)
+            swept += crossed
     return clearance, swept
 
 
