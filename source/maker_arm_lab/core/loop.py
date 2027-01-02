@@ -332,7 +332,9 @@ MEASURED pick point is over the part, and keeps the hand up and the jaws open un
 It reads the joint angles that the arm reports, no contact and no part pose but the served row.
 ``glide`` (with ``snap_measured``; off by default) brings the command to the waiting place, over each
 trim and down to the part along minimum-jerk curves (``core.trim.Glide``). A rig's wrist look then
-answers while the hand goes on, and the hand waits for it only over the part.
+answers while the hand goes on, and the hand waits for it only over the part. The look and the policy's
+forward share one GPU, so they take turns: a look waits for the end of a running forward
+(``wrist_held_steps`` counts those steps), and no forward starts while a look is out (``play_on``).
 ``arm_error`` S (0 is off) gives the simulated arm that error, S times the first arm's
 (``core.trim.stand_off``). ``clear_enough`` M (m; 0 is off) ranks every free space over M as equal
 in the perceived selector, so that the narrower side of a part wins (``grasp.rank_grasps``). The
@@ -2422,27 +2424,35 @@ def backend_of(env):
     return getattr(env, "perception_backend", None) or SimPerception(shift)
 
 
-def _wrist_look(st: EnvState, env, rig, i: int, pick, row, late: bool = False) -> None:
+def _wrist_look(
+    st: EnvState, env, rig, i: int, pick, row, late: bool = False, busy: bool = False
+) -> None:
     """``wrist_fix``: take a wrist look at the cycle's target if ``look_due`` says so, and set
     the serving row from it (``wrist_row``). ``row`` is the target row served at selection. A
     miss or a covered target keeps the serving row as it is, and a rig's perceiver says whether
     the part is gone (``forget``), which ends the cycle on the next step. ``late`` lets a wrist camera with
-    ``ask`` answer on a later step, and the hand goes on meanwhile."""
+    ``ask`` answer on a later step, and the hand goes on meanwhile. Its picture is this step's, and while
+    the policy's forward has the GPU (``busy``) the camera's network waits with it: beside each other a
+    forward of 168 ms took 244 (2027-01-02)."""
     c = st.cycle
     due = look_due(c, pick, row if c.serving_row is None else c.serving_row)
-    if c.asked is not None:
-        call, covered = c.asked
-        if not call.done():
+    if c.asked is None:
+        if not due:
             return
-        look, c.asked = call.result(), None
-    elif due:
         x, y, yaw, covered = backend_of(env).wrist_look(env, rig, i, c.target)
         if late and hasattr(st.wrist, "ask"):
             c.asked = st.wrist.ask((x, y), yaw, covered), covered
+        else:
+            look = st.wrist.look((x, y), yaw, covered)
+    if c.asked is not None:
+        call, covered = c.asked
+        if busy and not call.sent:
+            st.counts["wrist_held_steps"] += 1
             return
-        look = st.wrist.look((x, y), yaw, covered)
-    else:
-        return
+        call.go()
+        if not call.done():
+            return
+        look, c.asked = call.result(), None
     st.counts["wrist_looks"] += 1
     st.counts["wrist_covered"] += covered
     st.counts["wrist_misses"] += look is None and not covered
@@ -3648,6 +3658,9 @@ def rollout(
                 state = level.state(torch.from_numpy(state)).numpy()
                 context = None if context is None else level.rows(context)
             extra = {"replan": replan.numpy().copy()} if replan_on_switch else {}
+            for i, st in enumerate(states):  # no forward starts beside a wrist look that is out
+                if st.cycle is not None and st.cycle.asked is not None and rig.idle[i]:
+                    play_on[i] = play_on[i] or not st.cycle.asked[0].done()
             if late_look or bool(play_on.any()):
                 extra["play_on"] = play_on.numpy().copy()
             if retry_noise_at:  # each env's retry mode, which lasts to its cycle's end
@@ -3664,6 +3677,7 @@ def rollout(
                 policy_action = smooth(policy_action, torch.from_numpy(policy.ahead))
             if level is not None:
                 policy_action = level.command(policy_action)
+            busy = bool(getattr(policy, "last_forward", None))  # the server says so, if it can
             replan.zero_()
             play_on.zero_()
             if triggers is not None:
@@ -3743,7 +3757,7 @@ def rollout(
                         continue
                     c = st.cycle
                     if wrist_fix:
-                        _wrist_look(st, env, rig, i, picks[i], ctx_target[i], late=glide)
+                        _wrist_look(st, env, rig, i, picks[i], ctx_target[i], glide, busy)
                         trims[i].asked = c.asked is not None
                     # CONTEXT_TARGET_NAMES: z at 2, width at 5, half height 6. ``wrist_fix``
                     # serves the last wrist look's row; the policy keeps ``ctx_target``'s.
@@ -4413,6 +4427,7 @@ def rollout(
                 + (LOOK_POSE_COUNTS if look_pose else ())
                 + (MARKER_COUNTS if marker_bias else ())
                 + (WRIST_COUNTS if wrist_fix else ())
+                + (("wrist_held_steps",) if wrist_fix and glide else ())
                 + (CLASSIFIER_COUNTS if classifier is not None else ())
                 + (LIFT_VIEW_COUNTS if lift_view_steps else ())
                 + (MISSED_LIFT_COUNTS if missed_lift else ())

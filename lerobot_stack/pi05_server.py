@@ -93,7 +93,8 @@ went to LeRobot's forward.
 --background makes that delay real. The forward runs in a thread of its own while the lane plays
 on, and its chunk arrives at the same call as under the emulation, so the arm of a real rig moves
 through a forward and the simulator's read of the same D counts for it. A forward that is not
-done D calls after its observation holds up that one reply, whose policy_ms is the wait. One
+done D calls after its observation holds up that one reply, whose policy_ms is the wait. Each reply
+says whether a forward still runs (``forward``), for a client whose camera looks share the GPU. One
 client only, of one env. The policy id ends in ``+bg`` and the inference block gains
 ``"background": true``.
 --eager starts the next forward as soon as a chunk arrived, however long the queue. With a checkpoint
@@ -326,6 +327,7 @@ class SharedServer:
                 )
             self._inference["background"] = True
         self._thread = ThreadPoolExecutor(1) if background else None  # one forward at a time
+        self._newest = None  # its last forward, which may still run
         self._still = still
         self._retry = retry_noise_scale
         self._latch = jaw_latch
@@ -496,7 +498,7 @@ class SharedServer:
                 obs["leftover"] = np.stack([leftover(*x) for x in zip(lefts, horizons)])
                 obs["horizon"] = np.array(horizons)
             if self._thread and all(self._lines[lane].left(i) is not None for lane, i in need):
-                chunks = self._thread.submit(self._chunks, obs, retrying)
+                self._newest = chunks = self._thread.submit(self._chunks, obs, retrying)
                 for k, (lane, i) in enumerate(need):
                     self._lines[lane].put(i, lambda k=k: chunks.result()[k])
             else:
@@ -517,6 +519,8 @@ class SharedServer:
             if np.isfinite(action).all():
                 header = {"type": "action", "policy_ms": round(ms, 3)}
                 header["obs_calls"] = self._lines[lane].obs_calls()  # how old the rows are
+                if self._thread:  # whether the GPU works on a forward now, this step's included
+                    header["forward"] = self._newest is not None and not self._newest.done()
                 out = {"action": action}
                 if ahead[lane]:  # the rows that the client may smooth this one with
                     out["ahead"] = self._lines[lane].ahead(ahead[lane])[..., : ACTION_SHAPE[0]]

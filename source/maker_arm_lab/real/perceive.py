@@ -426,15 +426,29 @@ class RealMarker:
         return math.nan
 
 
-@dataclass(frozen=True)
+@dataclass
 class LateLook:
-    """A wrist look on its way (``RealWrist.ask``)."""
+    """A wrist look on its way (``RealWrist.ask``). Its picture is taken, and the worker reads it from
+    ``go`` on."""
 
-    call: Future
-    result: Callable[[], tuple | None]
+    send: Callable[[], Future]
+    read: Callable[[Future], tuple | None]
+    call: Future | None = None
+
+    @property
+    def sent(self) -> bool:
+        return self.call is not None
+
+    def go(self) -> None:
+        if not self.sent:
+            self.call = self.send()
 
     def done(self) -> bool:
-        return self.call.done()
+        return self.sent and self.call.done()
+
+    def result(self) -> tuple | None:
+        self.go()
+        return self.read(self.call)
 
 
 class RealWrist:
@@ -456,10 +470,13 @@ class RealWrist:
 
     def ask(self, xy, yaw: float, hidden: bool) -> LateLook:
         """``look``, answered while the arm goes on. The picture and its camera's place are this
-        step's. In run 8 of the first arm (2026-12-31) a look of 0.1 to 0.16 s stopped the hand 32 mm
-        over the shelf."""
-        call = self.backend.submit("wrist", *self._picture(xy))
-        return LateLook(call, lambda: self._read(self.backend.answer(call)))
+        step's, also when the worker gets them later (``LateLook.go``). In run 8 of the first arm
+        (2026-12-31) a look of 0.1 to 0.16 s stopped the hand 32 mm over the shelf."""
+        picture = self._picture(xy)
+        return LateLook(
+            lambda: self.backend.submit("wrist", *picture),
+            lambda call: self._read(self.backend.answer(call)),
+        )
 
     def _picture(self, xy) -> tuple[dict, dict]:
         env, (z, size) = self.backend.env, self.backend.wrist_target
