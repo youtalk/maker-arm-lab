@@ -261,6 +261,7 @@ def run(args: argparse.Namespace) -> tuple[bool, int, int]:
         near_tracking=args.near_tracking,
         flow=args.flow,
         wrist_max=None if args.wrist_max_deg is None else math.radians(args.wrist_max_deg),
+        release_share=args.release_share,
     )
     install_heap_events(env, rig, args.box_empty)  # MS7f: the refill and the box emptying
     meta = run_meta(

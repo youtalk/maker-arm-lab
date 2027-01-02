@@ -235,7 +235,8 @@ def check_teacher_waits(parser, args) -> None:
 
 
 def add_teacher_motion_arguments(parser) -> None:
-    """How the recorder's teacher moves: ``OracleRig``'s ``flow`` and ``wrist_max``."""
+    """How the recorder's teacher moves: ``OracleRig``'s ``flow``, ``wrist_max`` and
+    ``release_share``."""
     parser.add_argument(
         "--flow",
         action="store_true",
@@ -250,10 +251,20 @@ def add_teacher_motion_arguments(parser) -> None:
         "of the arm allows it. The jaws are the same after a half turn, so a window of 180 deg "
         "and more loses no pick. Default: the branch furthest from every stop",
     )
+    parser.add_argument(
+        "--release_share",
+        type=float,
+        default=0.0,
+        help="with --flow: the jaws begin to open with this share of EXTEND's walk still to go, "
+        "so the arm does not stop over the box (OracleRig.release_share). Default 0: at rest",
+    )
 
 
 def check_teacher_motion(parser, args) -> None:
-    """Refuse a wrist window under a half turn with ``parser.error``."""
+    """Refuse a wrist window under a half turn, and a release share that cannot be walked, with
+    ``parser.error``."""
+    if args.release_share and not (args.flow and 0.0 < args.release_share <= 0.5):
+        parser.error("--release_share is a share of EXTEND's walk up to 0.5, and needs --flow")
     low = math.degrees(arm_joint_limits()[-1][0])
     if args.wrist_max_deg is not None and args.wrist_max_deg < low + 180.0:
         parser.error(f"--wrist_max_deg leaves under a half turn: at least {low + 180.0:.1f}")
@@ -264,6 +275,7 @@ def teacher_motion(args) -> dict:
     return {
         "flow": bool(getattr(args, "flow", False)),
         "wrist_max_deg": getattr(args, "wrist_max_deg", None),
+        "release_share": float(getattr(args, "release_share", 0.0)),
     }
 
 
