@@ -1,7 +1,6 @@
 """The viewer's side door to the cameras (``real.view``, ``scripts/real_view.py``): it must never
 cost the program that reads a camera anything."""
 
-import json
 import os
 import signal
 import subprocess
@@ -9,8 +8,6 @@ import sys
 import threading
 import time
 import types
-import xml.etree.ElementTree as ET
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -168,7 +165,7 @@ def _viewer(monkeypatch, tmp_path, error=None):
         def send(self, *_):
             pass
 
-        send_scene = send
+        send_desk = send_scene = send
 
         def close(self):
             pass
@@ -201,31 +198,6 @@ def test_an_error_leaves_no_folder(monkeypatch, tmp_path, fails):
     with pytest.raises((RuntimeError, FileExistsError)):
         script._run(args)
     assert not view.VIEW_DIR.exists()
-
-
-def test_a_child_ends_with_a_killed_viewer():
-    code = (
-        "import importlib.util, subprocess, sys, time\n"
-        "s = importlib.util.spec_from_file_location('v', 'scripts/real_view.py')\n"
-        "v = importlib.util.module_from_spec(s); s.loader.exec_module(v)\n"
-        "c = subprocess.Popen([*v.WITH_PARENT, 'sleep', '60'])\n"
-        # Before `sleep` runs, setpriv did not ask for the signal yet.
-        "while open(f'/proc/{c.pid}/comm').read() != 'sleep\\n': time.sleep(0.01)\n"
-        "print(c.pid, flush=True); time.sleep(60)"
-    )
-    viewer = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
-    child = Path("/proc", viewer.stdout.readline().strip(), "stat")
-    assert child.exists()
-    viewer.kill()
-    viewer.communicate()
-
-    def gone():
-        try:
-            return child.read_text().split()[2] == "Z"
-        except (FileNotFoundError, ProcessLookupError):
-            return True
-
-    _until(gone)
 
 
 def test_the_log_says_when_a_camera_is_lost_and_when_it_is_back(monkeypatch, capsys):
@@ -281,69 +253,3 @@ def test_the_scene_goes_from_the_perceiver_to_the_3d_panel():
     assert tuple(drawn[3]["pos"]) == part.centre and tuple(drawn[3]["size"]) == part.size
     assert [s["text"] for s in drawn if "text" in s] == ["A", "wide"]
     assert set(script.CLASS_COLORS) == set(PART_CLASSES)
-
-
-def test_the_status_comes_from_the_running_daemon_with_its_own_socket(tmp_path):
-    command = lambda: load_script("real_view").status_command("can4", tmp_path)
-    for pid, line in {
-        "1": "zsh -c pgrep maker-arm-cli serve --interface can4",
-        "2": "/opt/a/maker-arm-cli serve --interface sim --socket /s/sim",
-        "3": "/opt/a/maker-arm-cli status --interface can4",
-    }.items():
-        (tmp_path / pid).mkdir()
-        (tmp_path / pid / "cmdline").write_text(line.replace(" ", "\0") + "\0")
-    (tmp_path / "4").mkdir()  # a process that just ended has no command line
-    assert command() is None
-    (tmp_path / "4" / "cmdline").write_text("maker-arm-cli\0serve\0--interface\0can4\0")
-    exe = [f"{tmp_path}/4/exe", "status", "--interface", "can4"]
-    assert command() == exe
-    (tmp_path / "4" / "cmdline").write_text(
-        "/opt/b/maker-arm-cli\0serve\0--rt\0--interface\0can4\0--socket\0/s/can4.sock\0"
-    )
-    assert command() == [*exe, "--socket", "/s/can4.sock"]
-
-
-def test_the_arm_stays_in_the_panel_when_its_daemon_ends(monkeypatch):
-    script, stop, sent = load_script("real_view"), threading.Event(), []
-    monkeypatch.setattr(script, "STATUS_S", 0.0)
-    monkeypatch.setattr(script, "NO_DAEMON_S", 0.0)
-    says = lambda line: ["sh", "-c", f"echo '{line}'"]
-    daemons = [None, says('STATUS {"q": [1, 1, 1, 1, 1, 1, 0.02]}'), ["false"], None]
-    monkeypatch.setattr(script, "status_command", lambda can: daemons.pop(0))
-
-    class Sender:
-        def send_joints(self, names, q):
-            sent.append(q)
-            if len(sent) == 1:
-                return
-            # The running daemon's command is kept, so its end is one failed read.
-            if len(sent) == 2:
-                monkeypatch.setattr(
-                    script.subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=1)
-                )
-            if not daemons:
-                stop.set()
-
-    zeros = (0.0, 0.1, 0.0, 0.0, 0.0, 0.0)
-    script.watch_arm(types.SimpleNamespace(can_interface="can4", zeros=zeros), Sender(), stop)
-    assert sent[0] == pytest.approx([0, -0.056, 0.149, 0, 0, 0, 0])
-    assert len(sent) >= 4
-    assert all(q == pytest.approx([1, 1.1, 1, 1, 1, 1, 0.02]) for q in sent[1:])
-
-
-def test_the_arm_is_drawn_at_its_true_angles():
-    script = load_script("real_view")
-    line = 'STATUS {"mode": "holding", "q": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.0398], "fault": 0}\n'
-    q = script.joint_angles(line, (0.0, -0.01, 0.0, 0.0, 0.0, 0.02))
-    assert q == pytest.approx([0.1, 0.19, 0.3, 0.4, 0.5, 0.62, 0.0398])
-
-
-def test_the_robot_stands_on_a_desk_frame_and_names_meshes_that_exist(tmp_path):
-    script = load_script("real_view")
-    path = script.describe_robot(RigConfig(desk_z=-0.0437), tmp_path)
-    urdf = json.loads(path.read_text())["robot_state_publisher"]["ros__parameters"]
-    root = ET.fromstring(urdf["robot_description"])
-    joint = next(j for j in root.iter("joint") if j.get("name") == "desk_joint")
-    assert joint.find("parent").get("link") == "mount_link"
-    assert joint.find("origin").get("xyz") == "0 0 -0.0437"
-    assert all(Path(m.get("filename")).is_file() for m in root.iter("mesh"))

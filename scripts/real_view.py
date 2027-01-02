@@ -1,4 +1,4 @@
-"""Show the rig in Conduit: both cameras' pictures, the arm, and what the perception found.
+"""Show the rig in Conduit: both cameras' pictures and what the perception found.
 
     source /opt/ros/jazzy/setup.bash
     ROS_DOMAIN_ID=123 PYTHONPATH=$PWD/source:$PYTHONPATH \\
@@ -16,21 +16,19 @@ own (``router`` of ``maker_arm_remote`` in maker_arm_ros2) and keeps running whe
 
 The topics are ``/view/overhead/image_raw/compressed`` and ``/view/wrist/image_raw/compressed``
 (JPEG, up to 5 a second). ``/view/scene`` holds the tray, the boxes and the parts as the running
-program perceived them last, for Conduit's 3D panel. ``/robot_description`` and ``/tf`` hold the
-arm, through ``robot_state_publisher``. With ``--arm`` the arm moves while its serve daemon runs: the
-viewer reads the daemon's status twice a second, as a monitor, which cannot command it.
+program perceived them last, for Conduit's 3D panel. They stand on the frame ``desk``, which
+``/tf_static`` puts at ``desk_z`` of the rig under ``mount_link``, the arm's. The arm itself is
+``watch.launch.py`` of that package.
 
 It runs until SIGINT or SIGTERM. It prints ``VIEW_READY`` and exactly one ``VIEW_OK {sent}`` or
 ``VIEW_FAIL {reason}`` line. ``scripts/conduit-view.service`` starts it with the Jetson.
 """
 
 import argparse
-import itertools
 import json
 import math
 import os
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -47,15 +45,10 @@ LOST_S = 3.0
 POLL_S = 0.05
 """Between two looks for a program's next copy."""
 JPEG_QUALITY = 80
-STATUS_S = 0.5
-"""Between two reads of the daemon's status, and ``NO_DAEMON_S`` while there is none. Each read is a
-process here and a new connection and thread in the daemon, so they stay rare."""
-NO_DAEMON_S = 2.0
-REST = 'STATUS {"q": [0, -0.156, 0.149, 0, 0, 0, 0]}'
-"""What the daemon says at the arm's rest (``REST`` in ``real_steps/arm.sh``), shown before the first
-read."""
 DESK = "desk"
-"""The frame of the scene: the arm's base frame, with its heights counted from the desk."""
+"""The frame of the scene: ``MOUNT``, with its heights counted from the desk."""
+MOUNT = "mount_link"
+"""The arm's base frame, in the robot's model of maker_arm_ros2."""
 CLASS_COLORS = {
     "slope": (0.90, 0.62, 0.00), "tall": (0.34, 0.71, 0.91), "narrow": (0.00, 0.62, 0.45),
     "wide": (0.94, 0.89, 0.26), "round": (0.00, 0.45, 0.70), "special": (0.84, 0.37, 0.00),
@@ -72,42 +65,8 @@ class TokenArgumentParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     p = TokenArgumentParser(description=__doc__)
     p.add_argument("--rig", required=True)
-    p.add_argument("--arm", action="store_true", help="move the arm as the serve daemon says")
     p.add_argument("--port", type=int, default=7448, help="of the Zenoh router")
     return p
-
-
-WITH_PARENT = ("setpriv", "--pdeathsig", "TERM")
-"""Before a child's command: it gets SIGTERM when this program ends in any way, SIGKILL too."""
-
-
-def end(child: subprocess.Popen) -> None:
-    child.terminate()
-    try:
-        child.wait(timeout=5.0)
-    except subprocess.TimeoutExpired:
-        child.kill()
-
-
-def ros_program(package: str, name: str) -> Path:
-    prefixes = os.environ["AMENT_PREFIX_PATH"].split(":")
-    return next(p for d in prefixes if (p := Path(d, "lib", package, name)).exists())
-
-
-def describe_robot(rig, folder: Path) -> Path:
-    """The parameter file of ``robot_state_publisher``: the Z-up URDF with a ``desk`` frame."""
-    from maker_arm_lab.assets import urdf_prep
-
-    urdf = urdf_prep.write_zup_urdf(urdf_prep.VENDORED_URDF, folder / "robot.urdf").read_text()
-    desk = (
-        f'<link name="{DESK}"/><joint name="desk_joint" type="fixed"><parent link="mount_link"/>'
-        f'<child link="{DESK}"/><origin xyz="0 0 {rig.desk_z!r}" rpy="0 0 0"/></joint></robot>'
-    )
-    urdf = urdf.split("?>", 1)[-1].replace("</robot>", desk)
-    params = {"robot_state_publisher": {"ros__parameters": {"robot_description": urdf}}}
-    path = folder / "robot.yaml"
-    path.write_text(json.dumps(params))  # JSON is YAML
-    return path
 
 
 def shapes(rig, scene: dict) -> list[dict]:
@@ -142,6 +101,7 @@ def watch_scene(rig, sender, stop: threading.Event) -> None:
     """Send the scene at the start and whenever the running program perceived a new one."""
     from maker_arm_lab.real import view
 
+    sender.send_desk(MOUNT, DESK, rig.desk_z)
     sender.send_scene(DESK, shapes(rig, {}))
     at = time.time_ns()
     while not stop.wait(0.5):
@@ -152,56 +112,6 @@ def watch_scene(rig, sender, stop: threading.Event) -> None:
                 sender.send_scene(DESK, shapes(rig, scene))
             except Exception:  # noqa: BLE001 -- the next scene goes on
                 traceback.print_exc()
-
-
-def joint_angles(line: str, zeros) -> list[float]:
-    """The six true joint angles and the jaw of ``maker-arm-cli status``'s line. The rig's zeros
-    take the reported angles to the URDF's (``RigConfig.joint_zeros``)."""
-    q = json.loads(line.removeprefix("STATUS "))["q"]
-    return [a + b for a, b in zip(q, (*zeros, 0.0))]
-
-
-def status_command(interface: str, proc: Path = Path("/proc")) -> list[str] | None:
-    """The command that reads the status of the serve daemon on ``interface``, with that daemon's own
-    binary and socket, or None while no such daemon runs."""
-    for entry in proc.glob("[0-9]*"):
-        try:
-            argv = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
-        except OSError:  # it ended
-            continue
-        if Path(argv[0]).name != "maker-arm-cli" or argv[1:2] != ["serve"]:
-            continue
-        options = dict(itertools.pairwise(argv[2:]))
-        if options.get("--interface") == interface:
-            socket_path = ["--socket", options["--socket"]] if "--socket" in options else []
-            binary = str((entry / "exe").resolve())
-            return [binary, "status", "--interface", interface, *socket_path]
-    return None
-
-
-def watch_arm(rig, sender, stop: threading.Event) -> None:
-    """Send the arm's joint angles. With no daemon they are the last ones, or its rest: a device that
-    joins then still gets the whole arm. Nobody knows whether a hand moved it since."""
-    from maker_arm_lab.assets.urdf_prep import ARM_JOINT_NAMES, GRIPPER_JOINT_NAMES
-
-    names = (*ARM_JOINT_NAMES, GRIPPER_JOINT_NAMES[0])
-    wait_s, command, q = 0.0, None, joint_angles(REST, rig.zeros)
-    while not stop.wait(wait_s):
-        wait_s = NO_DAEMON_S
-        try:
-            command = command or status_command(rig.can_interface)
-            if command is not None:
-                out = subprocess.run(
-                    command, capture_output=True, text=True, timeout=2.0, check=False
-                )
-                if out.returncode == 0:
-                    q, wait_s = joint_angles(out.stdout, rig.zeros), STATUS_S
-                else:
-                    command = None  # that daemon ended
-            sender.send_joints(names, q)
-        except Exception:  # noqa: BLE001 -- the next read goes on
-            command = None
-            traceback.print_exc()
 
 
 class Camera:
@@ -330,22 +240,15 @@ def _run(args) -> tuple[str, int]:
         Camera("overhead", rig.overhead_device, rig.overhead_size),
         Camera("wrist", rig.wrist_device, rig.wrist_size),
     ]
-    sender, threads, robot = None, [], None
+    sender, threads = None, []
     try:
         os.environ["ZENOH_CONFIG_OVERRIDE"] = (
             f'mode="client";connect/endpoints=["tcp/127.0.0.1:{args.port}"]'
         )
         sender = ros.ViewSender(tuple(sent))
         view.VIEW_DIR.mkdir(exist_ok=True)  # from now on the readers leave their copies
-        params = describe_robot(rig, view.VIEW_DIR)
-        exe = ros_program("robot_state_publisher", "robot_state_publisher")
-        robot = subprocess.Popen(
-            [*WITH_PARENT, exe, "--ros-args", "--params-file", params], stdout=sys.stderr
-        )
         jobs = [(watch, (camera, sender.send, stop, sent)) for camera in cameras]
         jobs.append((watch_scene, (rig, sender, stop)))
-        if args.arm:
-            jobs.append((watch_arm, (rig, sender, stop)))
         for target, arguments in jobs:
             threads.append(threading.Thread(target=target, args=arguments))
             threads[-1].start()
@@ -358,8 +261,6 @@ def _run(args) -> tuple[str, int]:
         view.remove_folder()
         if sender is not None:
             sender.close()
-        if robot is not None:
-            end(robot)
     return "VIEW_OK " + json.dumps({"sent": sent}), 0
 
 
