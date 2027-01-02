@@ -13,6 +13,8 @@ A person stands at the red button from ``serve`` to the end of ``home``.
   and waits for no other button.
 - ``serve``, ``go`` and ``home`` ask, and only ``confirm`` within ``CONFIRM_S`` starts them. ``serve``
   first loads the client, about a minute, and asks when the script does: with the torque still off.
+- ``--script`` may be a link to the version in use. Each press follows it anew, and the question names
+  the version that ``confirm`` starts.
 - One step runs at a time, one from a terminal counts too. A step is a process of its own, so a lost
   phone, or the end of this program, neither stops it nor drops the arm.
 
@@ -69,13 +71,14 @@ class Steps:
     """Runs the script's steps, one at a time. ``press`` may be called from several threads.
     ``poll``, a few times a second, hands each line that a step says to ``say``."""
 
-    def __init__(self, command: list[str], env: dict, logs: Path, say):
-        self._command, self._env, self._logs, self._say = command, env, logs, say
+    def __init__(self, script: Path, env: dict, logs: Path, say):
+        self._script, self._env, self._logs, self._say = script, env, logs, say
         self._lock = threading.Lock()
         self._reading = threading.Lock()  # one `status` at a time, so `halt` always finds a thread
         self._step, self._child, self._out = "", None, None
+        self._version = script  # of the running step
         self._rest = b""  # of a line
-        self._asks = None  # the step that waits for `confirm`, and until when
+        self._asks = None  # the step that waits for `confirm`, until when, and its script
         self._tty = None  # our end of serve's terminal
         self._answered = False
 
@@ -105,9 +108,10 @@ class Steps:
             if busy := self.busy():
                 return False, [f"NO: {busy}"]
             self._asks = None
+            script = self._script.resolve()  # a script looks for its own folder
             if step in ("go", "home"):
-                return True, self._ask(step)
-            child, log = self._start(step)
+                return True, self._ask(step, script)
+            child, log = self._start(step, script)
         if step == "serve":
             return True, ["serve: loads ~1 min", "Torque is still OFF"]
         try:
@@ -117,11 +121,11 @@ class Steps:
         self.poll()  # so that the next press finds no step that runs
         return child.returncode == 0, [_last_line(log.read_text(errors="replace"))]
 
-    def _ask(self, step: str) -> list[str]:
+    def _ask(self, step: str, script: Path) -> list[str]:
         """Wait for ``confirm``. What the person reads before it, the newest line last."""
-        self._asks = (step, time.monotonic() + CONFIRM_S)
-        question = f"CONFIRM {step}? ({CONFIRM_S:.0f} s)"
-        return [ASKS[step], "Person at RED button?", "Shelf clear?", question]
+        self._asks = (step, time.monotonic() + CONFIRM_S, script)
+        version, question = f"version: {script.name}", f"CONFIRM {step}? ({CONFIRM_S:.0f} s)"
+        return [ASKS[step], version, "Person at RED button?", "Shelf clear?", question]
 
     def busy(self) -> str:
         if self._child is not None:
@@ -132,12 +136,13 @@ class Steps:
     def _now(self, step: str) -> tuple[bool, list[str]]:
         """A step that ends at once, beside whatever runs."""
         out = subprocess.run(
-            [*self._command, step], env=self._env, stdin=subprocess.DEVNULL, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=ANSWER_S, check=False,
+            ["bash", self._script.resolve(), step], env=self._env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=ANSWER_S,
+            check=False,
         )  # fmt: skip
         return out.returncode == 0, [" ".join(out.stdout.split()) or "no answer"]
 
-    def _start(self, step: str) -> tuple[subprocess.Popen, Path]:
+    def _start(self, step: str, script: Path) -> tuple[subprocess.Popen, Path]:
         self._logs.mkdir(parents=True, exist_ok=True)
         path = self._logs / f"{time.strftime('%Y%m%d_%H%M%S')}.{step}.log"
         stdin = subprocess.DEVNULL
@@ -149,12 +154,13 @@ class Steps:
             self._answered = False
         with open(path, "wb") as log:
             self._child = subprocess.Popen(
-                [*self._command, step], env=self._env, stdin=stdin, stdout=log,
+                ["bash", script, step], env=self._env, stdin=stdin, stdout=log,
                 stderr=subprocess.STDOUT, start_new_session=True,
             )  # fmt: skip
         if step == "serve":
             os.close(stdin)
         self._step, self._out, self._rest = step, open(path, "rb"), b""  # noqa: SIM115
+        self._version = script
         return self._child, path
 
     def _answer(self, word: str) -> None:
@@ -174,7 +180,7 @@ class Steps:
             return True, ["TORQUE comes ON"]
         if busy := self.busy():
             return False, [f"NO: {busy}"]
-        self._start(asks[0])
+        self._start(asks[0], asks[2])
         return True, [f"{asks[0]} starts"]
 
     def poll(self) -> None:
@@ -191,7 +197,7 @@ class Steps:
                 text = [line.decode(errors="replace") for line in lines]
                 asked = self._step == "serve" and QUESTION.encode() in self._rest
                 if asked and not self._answered and self._asks is None:
-                    asking = self._ask("serve")
+                    asking = self._ask("serve", self._version)
                 if ended is not None:
                     text += [self._rest.decode(errors="replace"), f"ended ({ended})"]
                     self._out.close()
@@ -214,7 +220,7 @@ def _last_line(text: str) -> str:
 
 
 def _run(args) -> tuple[str, int]:
-    script = Path(args.script).expanduser().resolve()  # it looks for its own folder
+    script = Path(args.script).expanduser().absolute()
     if not script.exists():
         return "BUTTONS_FAIL " + json.dumps({"reason": f"no script {script}"}), 1
     env = {k: v for k, v in os.environ.items() if not k.startswith(NOT_THE_ARMS)}
@@ -226,9 +232,7 @@ def _run(args) -> tuple[str, int]:
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
     server = None
-    steps = Steps(
-        ["bash", str(script)], env, Path(args.logs).expanduser(), lambda line: server.say(line)
-    )
+    steps = Steps(script, env, Path(args.logs).expanduser(), lambda line: server.say(line))
     server = ros.ButtonServer(STEPS, steps.press)
     try:
         server.say(f"{steps.busy() or 'ready'}, on {args.arm_if}")

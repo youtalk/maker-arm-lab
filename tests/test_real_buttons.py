@@ -31,11 +31,12 @@ esac
 def arm(tmp_path, monkeypatch):
     """(steps, what they said, what the script did), and nothing of it runs on after the test."""
     module = load_script("real_buttons")
-    (tmp_path / "arm").write_text(SCRIPT)
+    (tmp_path / "arm.v1").write_text(SCRIPT)
+    (tmp_path / "arm").symlink_to("arm.v1")
     monkeypatch.setattr(module, "MOVING", "no such step runs")
     said, seen = [], tmp_path / "seen"
     env = {**os.environ, "SEEN": str(seen), "ARM_IF": "sim"}
-    steps = module.Steps(["bash", str(tmp_path / "arm")], env, tmp_path / "logs", said.append)
+    steps = module.Steps(tmp_path / "arm", env, tmp_path / "logs", said.append)
     stop = threading.Event()
 
     def run():
@@ -72,13 +73,29 @@ def test_what_moves_nothing_answers_at_once(arm):
 @pytest.mark.parametrize("step", ["go", "home"])
 def test_a_motion_waits_for_its_confirm(arm, step):
     ok, question = arm.press(step)
-    assert ok and "the arm MOVES. Person at RED button?" in question and arm.did() == []
+    assert ok and "the arm MOVES. version: arm.v1. Person at RED" in question and arm.did() == []
     assert arm.said[-1] == f"CONFIRM {step}? (30 s)" and max(map(len, arm.said)) <= 22
     assert arm.press("confirm")[0]
     arm.press("halt")
     arm.hears(f"{step}: ended")
     assert arm.did().count(step) == 1
     assert arm.press("confirm")[0] is False  # one confirm, one motion
+
+
+def test_a_new_version_behind_the_link_is_used_and_named(arm, tmp_path):
+    def link(version):
+        (tmp_path / version).write_text(f"echo {version} $1 >> $SEEN\n" + SCRIPT)
+        (tmp_path / "arm").unlink()
+        (tmp_path / "arm").symlink_to(version)
+
+    link("arm.v2")
+    assert "version: arm.v2" in arm.press("home")[1]
+    link("arm.v3")  # after the question: the person confirms the version that it named
+    arm.press("confirm")
+    arm.hears("home: ended (0)")
+    assert arm.did() == ["arm.v2", "home", "home"]
+    arm.press("serve")
+    arm.hears("version: arm.v3")
 
 
 def test_a_confirm_that_comes_late_starts_nothing(arm, monkeypatch):

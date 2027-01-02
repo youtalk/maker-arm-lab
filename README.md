@@ -492,14 +492,13 @@ loginctl enable-linger                 # the user's services start at boot and s
 journalctl --user -u conduit-view -f   # VIEW_READY, and a line for each camera that is lost
 ```
 
-`scripts/real_buttons.py` makes the steps of the arm's script buttons in Conduit: the services `/arm/status`, `/arm/look`, `/arm/halt`, `/arm/serve`, `/arm/go`, `/arm/home` and `/arm/confirm`. `serve`, `go` and `home` only ask. The torque or the motion starts when `confirm` follows within 30 s. `halt` works at any time, also beside a running step. What the steps say is on `/arm/state`. A step goes on when the phone or this program is gone. The newest line comes again every second with the time. When that clock stands still, no button works. The services are closed to the network unless `real_router.py` runs with `--buttons <interface>`. Give it the home network only, never `tailscale0`: a person must stand at the e-stop. The other interfaces then get `halt` alone.
+`scripts/real_buttons.py` makes the steps of the arm's script buttons in Conduit: the services `/arm/status`, `/arm/look`, `/arm/halt`, `/arm/serve`, `/arm/go`, `/arm/home` and `/arm/confirm`. `serve`, `go` and `home` only ask. The question names the version, which is the script that `~/data/conduit-view/arm` links to at the time of the press. The torque or the motion starts when `confirm` follows within 30 s. `halt` works at any time, also beside a running step. What the steps say is on `/arm/state`. A step goes on when the phone or this program is gone. The newest line comes again every second with the time. When that clock stands still, no button works. The services are closed to the network unless `real_router.py` runs with `--buttons <interface>`. Give it the home network only, never `tailscale0`: a person must stand at the e-stop. The other interfaces then get `halt` alone.
 
 WARNING: With `--buttons`, every device on that network can move the arm, because nothing proves who presses. `halt` is no e-stop: the arm holds with its torque on, and a Wi-Fi loss takes the button away. In danger press the red button. Make sure that a person is at the e-stop from `serve` to the end of `home`.
 
 ```bash
 ln -sfn ~/src/maker-arm-lab/scripts/real_steps/arm.sh ~/data/conduit-view/arm
 systemctl --user start conduit-buttons@sim   # the simulated arm
-# after a change of the link: systemctl --user restart conduit-buttons@sim
 ```
 
 ```bash
