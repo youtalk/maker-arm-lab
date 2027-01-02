@@ -50,6 +50,7 @@ class _StubEnv:
         self.rig = RigConfig(tag_id=7, tag_offset=(0.0, 0.05, 0.03))
         self.tag = np.array([0.22, 0.03, 0.09])
         self.camera, self.arm = CAMERA, []
+        self.picture_s = 0.0  # what a look's JPEG and its camera's place take
 
     def gripper_tag(self):
         return self.tag
@@ -58,9 +59,14 @@ class _StubEnv:
         self.holds += 1
         raise EvalFailure(f"watchdog_{reason}", detail)
 
-    def overhead_frame(self, latest=False):
-        jpeg = np.frombuffer(b"\xff\xd8\xff\xd9", dtype=np.uint8)
-        return FrameBundle({"camera": self.camera, "depth_camera": None}, {"rgb_jpeg": jpeg})
+    def overhead_frame(self, latest=False, later=False):
+        jpeg, camera = np.frombuffer(b"\xff\xd8\xff\xd9", dtype=np.uint8), self.camera
+
+        def bundle():
+            time.sleep(self.picture_s)
+            return FrameBundle({"camera": camera, "depth_camera": None}, {"rgb_jpeg": jpeg})
+
+        return bundle if later else bundle()
 
     def overhead_arm(self):
         return self.arm
@@ -846,7 +852,9 @@ def test_a_look_ahead_that_fails_holds_the_arm_at_the_selection(rig_parts):
 
 
 def test_the_hand_goes_on_while_the_look_after_a_stow_is_read(rig_parts):
+    """Also while its picture is made: on the loop's thread that slowed a moving arm down."""
     worker, env, backend, rig = _ahead(rig_parts, delay_s=0.2)
+    env.picture_s = 0.15
     assert backend.ask_look(env, rig, 0) and _looks(worker) == 0  # off: the selection takes it
     perceiver, backend.late, rig.at = backend.perceiver(1, 0, {}), True, "box"
     env.arm, started = ["the arm at the release"], time.monotonic()
@@ -854,7 +862,7 @@ def test_the_hand_goes_on_while_the_look_after_a_stow_is_read(rig_parts):
     env.arm = ["the arm on its way"]
     while not backend.ask_look(env, rig, 0):
         time.sleep(0.01)
-    assert time.monotonic() - started > 0.15 and env.holds == 0
+    assert time.monotonic() - started > 0.35 and env.holds == 0
     look = backend.overhead(env, rig, 0)
     assert look.arm == ["the arm at the release"] and _looks(worker) == 1
     assert _places(perceiver.perceive(dataclasses.replace(look, arm=[]))) == [(0.2, 0.0)]

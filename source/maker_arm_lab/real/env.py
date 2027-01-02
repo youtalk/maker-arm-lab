@@ -73,6 +73,8 @@ import time
 import types
 import xml.etree.ElementTree as ET
 from collections import deque
+from collections.abc import Callable
+from functools import partial
 
 import numpy as np
 import torch
@@ -634,11 +636,16 @@ class RealEnv:
             return None
         return points[-1]
 
-    def overhead_frame(self, latest: bool = False) -> FrameBundle:
+    def overhead_frame(
+        self, latest: bool = False, later: bool = False
+    ) -> FrameBundle | Callable[[], FrameBundle]:
         """The worker's view of the overhead frame observed at the last step. The policy may
-        have read a newer one (``stamp_markers``). ``latest`` reads the newest frame instead."""
+        have read a newer one (``stamp_markers``). ``latest`` reads the newest frame instead.
+        ``later`` gives a function that makes the view of this step's frame, on whatever thread
+        calls it: the JPEG and the camera's place take longer than what a step has to spare."""
         frame = self.overhead_source.frames.get() if latest else self._overhead_latest
-        return self.overhead_source.bundle(frame)
+        bundle = partial(self.overhead_source.bundle, frame)
+        return bundle if later else bundle()
 
     def overhead_arm(self) -> list[np.ndarray]:
         """The arm's true joint angles and jaw positions at the steps that the overhead frame of the

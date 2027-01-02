@@ -168,10 +168,11 @@ SKIPS_MAX = 6
 
 @dataclass(frozen=True)
 class OverheadLook:
-    """One perceive call's input: the frame bundle and the FK pick point."""
+    """One perceive call's input: the frame bundle and the FK pick point. A look taken ahead gets its
+    bundle with the answer (``RealPerception._send``)."""
 
-    header: dict
-    arrays: dict
+    header: dict | None
+    arrays: dict | None
     pick: tuple[float, float, float]
     arm: list[np.ndarray] | None = None
     """The arm in the frame (``RealEnv.overhead_arm``) of a look taken during a carry, None for the
@@ -305,12 +306,13 @@ class RealPerceiver:
         """What ``look`` shows. None is a look that was put off (``RealPerception.overhead``)."""
         if look is None:
             return PerceivedState([], self._box_poses, covered=True)
-        hidden = self.backend.hidden(look)
-        self.last_look = look
         if look.reply is None:
             reply, _ = self.backend.request("parts", look.header, look.arrays)
         else:
-            reply, _ = self.backend.answer(look.reply)
+            frame, (reply, _) = self.backend.answer(look.reply)
+            look = replace(look, header=frame.header, arrays=frame.arrays)
+        hidden = self.backend.hidden(look)
+        self.last_look = look
         found = []
         for d in reply.get("detections", []):
             try:
@@ -601,11 +603,17 @@ class RealPerception:
 
     def _send(self, env, rig, i: int) -> None:
         """Take the picture of the next look now, with the arm's place in it, and let the worker read
-        it while the arm goes on."""
-        self._settle()
-        look = self._picture(env, rig, i)
-        call = self.submit("parts", look.header, look.arrays)
-        self._ahead = replace(look, arm=env.overhead_arm(), reply=call)
+        it while the arm goes on. Its JPEG and its camera's place are made on the call's thread too. On
+        the loop's own they took the step to 93 ms, and the arm, which was moving, slowed down from
+        0.77 to 0.45 rad/s (33 looks in the rehearsal of 2027-01-02)."""
+        bundle = env.overhead_frame(later=True)
+
+        def read():
+            frame = bundle()
+            return frame, self.client.call("parts", frame.header, frame.arrays)
+
+        pick = tuple(rig.pick_point(i).tolist())
+        self._ahead = OverheadLook(None, None, pick, env.overhead_arm(), self._start(read))
 
     def ask_look(self, env, rig, i: int, clear: bool = False) -> bool:
         """Whether the next look can be taken without a wait. The loop asks at each step from the
@@ -679,8 +687,8 @@ class RealPerception:
         except WorkerError as err:
             self.env.trip("perception", f"the warm-up: {err}")
         call = Future()
-        call.set_result(answer)
-        self._ahead = OverheadLook(frame.header, frame.arrays, (math.nan,) * 3, reply=call)
+        call.set_result((frame, answer))
+        self._ahead = OverheadLook(None, None, (math.nan,) * 3, reply=call)
         seen = answer[0]
         parts = [d["centre"] for d in seen["detections"] if self.env.rig.may_lie(d["size"])]
         return parts, seen
@@ -695,8 +703,11 @@ class RealPerception:
 
     def submit(self, kind: str, header: dict, arrays: dict) -> Future:
         """``request`` on a thread of its own. The arrays are read there, so nothing may change them."""
+        return self._start(self.client.call, kind, header, arrays)
+
+    def _start(self, call: Callable, *args) -> Future:
         self._settle()
-        self._call = self._pool.submit(self.client.call, kind, header, arrays)
+        self._call = self._pool.submit(call, *args)
         return self._call
 
     def _settle(self) -> None:
