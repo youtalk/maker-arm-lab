@@ -473,13 +473,22 @@ Without `overhead_device` the loop reads the overhead view and its depth from Co
 
 The rig key `parts` names the footprints that lie on the desk, `[[length, width], ...]` in m, for example `[[0.0318, 0.0158]]` for 2x4 bricks. A detection of another size is then no part. Without it a shadow that looks like a brick of another size can become a target.
 
-`scripts/real_view.py` shows both USB cameras in Conduit, on the topics `/view/overhead/image_raw/compressed` and `/view/wrist/image_raw/compressed`, up to 5 pictures a second. For Conduit's 3D panel it sends the arm (`/robot_description`, `/tf`) and `/view/scene`, which holds the tray and the boxes and parts that the running program perceived last. The arm moves with `--cli`, the `maker-arm-cli` of the serve daemon's build. The viewer reads the daemon's status as a monitor, which cannot command the arm. For the arm's real shape, run the [mesh helper](https://conduit.direct/robot-shape/) of Conduit once on the same host. It can run all the time beside the loop. While a program reads a camera, the viewer sends the copies that the program leaves in memory (`real/view.py`). While no program reads it, the viewer opens the camera itself, and lets go of it within a second when a program asks for it. It runs only on idle CPU time. A script that opens a camera without `real/uvc.py` must hold the same lock: `flock /dev/shm/maker_arm_camera_<name>.lock python3 script.py`, where `<name>` is the last part of the device path. It starts its own Zenoh router on port 7448, and Conduit connects to that address with the same domain ID. A device on the interface `--net` can only read, but every device there can see the pictures.
+`scripts/real_view.py` shows both USB cameras in Conduit, on the topics `/view/overhead/image_raw/compressed` and `/view/wrist/image_raw/compressed`, up to 5 pictures a second. For Conduit's 3D panel it sends the arm (`/robot_description`, `/tf`) and `/view/scene`, which holds the tray and the boxes and parts that the running program perceived last. With `--arm` the arm moves while its serve daemon runs. The viewer finds that daemon by itself and reads its status twice a second as a monitor, which cannot command the arm. With no daemon the panel shows the arm where the last daemon left it, or at its rest. For the arm's real shape, run the [mesh helper](https://conduit.direct/robot-shape/) of Conduit once on the same host. It can run all the time beside the loop. While a program reads a camera, the viewer sends the copies that the program leaves in memory (`real/view.py`). While no program reads it, the viewer opens the camera itself, and lets go of it within a second when a program asks for it. It runs only on idle CPU time. A script that opens a camera without `real/uvc.py` must hold the same lock: `flock /dev/shm/maker_arm_camera_<name>.lock python3 script.py`, where `<name>` is the last part of the device path. It starts its own Zenoh router on port 7448, and Conduit connects to that address with the same domain ID. A device on the interface `--net` can only read, but every device there can see the pictures.
 
 ```bash
 source /opt/ros/jazzy/setup.bash
-ROS_DOMAIN_ID=123 PYTHONPATH=$PWD/source:$PYTHONPATH taskset -c 0-3,6-13 \
-    .venv/bin/python scripts/real_view.py --rig rig.json --net wlP1p1s0 \
-    --cli ~/opt/maker-arm-cli-pin/bin/maker-arm-cli   # Thor; VIEW_READY, at the end VIEW_OK
+ROS_DOMAIN_ID=123 PYTHONPATH=$PWD/source:$PYTHONPATH taskset -c 1-4,6-13 \
+    .venv/bin/python scripts/real_view.py --rig rig.json --net wlP1p1s0 --arm   # Thor; VIEW_READY, at the end VIEW_OK
+```
+
+To keep the viewer on, install `scripts/real_view.service` on the Jetson. It starts the viewer at every boot, without a login, and again 10 s after each end. It waits while a run is under way. The viewer ends by itself when the Wi-Fi gets a new IPv4 address, because its router refuses every device that comes in through an address it did not see at its start. The unit reads the code from `~/src/maker-arm-lab-view`. After you change the code there or the link `rig.json`, restart the unit.
+
+```bash
+ln -sfn <rig.json in use> ~/data/conduit-view/rig.json
+cp scripts/real_view.service ~/.config/systemd/user/conduit-view.service
+systemctl --user daemon-reload && systemctl --user enable --now conduit-view
+loginctl enable-linger                 # the user's services start at boot and stay without a login
+journalctl --user -u conduit-view -f   # VIEW_READY, and a line for each camera that is lost
 ```
 
 ```bash
