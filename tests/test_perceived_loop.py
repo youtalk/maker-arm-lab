@@ -682,14 +682,18 @@ def test_the_look_after_the_rigs_own_release_is_read_while_it_retreats():
 
 
 def test_a_rig_is_asked_for_that_look_once_a_carry():
-    """``RealPerception.ask_look`` in that carry: it takes the picture at the release, and the
-    selection after the hand-back takes that answer."""
+    """``RealPerception.ask_look`` in that carry: it says itself when the picture is taken (``clear``,
+    here three steps after the release), and the selection after the hand-back takes that answer."""
     calls = []
 
     class Rig(loop.SimPerception):
-        out = None
+        out, hides = None, 3
 
-        def ask_look(self, env, rig, i):
+        def ask_look(self, env, rig, i, clear=False):
+            assert clear is not bool(rig.idle[i])
+            if self.out is None and self.hides:
+                self.hides -= 1
+                return True
             if self.out is None:
                 calls.append(("picture", bool(rig.idle[i])))
                 self.out = 0
@@ -698,7 +702,7 @@ def test_a_rig_is_asked_for_that_look_once_a_carry():
 
         def overhead(self, env, rig, i):
             calls.append(("taken", self.out is not None))
-            self.out = None
+            self.out, self.hides = None, 3
             return super().overhead(env, rig, i)
 
     payload, flags = _late_rollout(Rig((0.0, 0.0, 0.0)), **HANDOFF)

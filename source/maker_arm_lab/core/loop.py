@@ -360,9 +360,11 @@ it. Now the picture is taken at the release as before, and the policy plays the 
 until the answer is in (``play_on``: it starts no forward, which would share the GPU with the look).
 Only then the next target is chosen. In the simulator the answer takes N steps. A rig's backend
 (``RealPerception.ask_look``) says itself when it is in, and needs no N. After a release of the rig's
-own carry (``carry_guard``) the look is taken at the release too, and read while the rig retreats. The
-target is chosen when the rig hands the arm back, never from the policy's old chunk: that is a plan
-from before the handoff.
+own carry (``carry_guard``) the look is read while the rig retreats. In the simulator it is taken at
+the release too. A rig takes it as soon as the arm hides little of the picking area (``clear``): at the
+release it hid 40 of 49 points, so the next target came from memory (2027-01-02). The target is chosen
+when the rig hands the arm back, never from the policy's old chunk: that is a plan from before the
+handoff.
 
 ``obs_delay`` O (MS7j readiness suite; 0 is off) hands the policy each env's camera frames
 from O control steps before, the real overhead frames' 91 to 114 ms. At each
@@ -3268,10 +3270,11 @@ def rollout(
     look_ahead = getattr(backend_of(env), "look_ahead", None) if perceived else None
     ask_look = getattr(backend_of(env), "ask_look", None) if perceived else None
 
-    def look_is_out(st: EnvState, i: int) -> bool:
-        """``late_look``: whether env ``i`` still waits for the look that it took at the release."""
+    def look_is_out(st: EnvState, i: int, **when) -> bool:
+        """``late_look``: whether env ``i`` still waits for the look that it took at the release, or
+        with ``clear`` on the rig's retreat (``RealPerception.ask_look``)."""
         if ask_look is not None:
-            return not ask_look(env, rig, i)
+            return not ask_look(env, rig, i, **when)
         if late_look and st.early is None:
             st.early = (step + late_look, _look(st, env, rig, i))
         return st.early is not None and step < st.early[0]
@@ -3324,10 +3327,10 @@ def rollout(
                 continue
             if not rig.idle[i]:
                 # ``late_look``: the rig has let its carry's part go over a box and retreats. The look
-                # that the selection after it needs is taken now and read on the way.
+                # that the selection after it needs is taken and read on the way.
                 c = st.cycle
                 if c is not None and c.handoff == "carrying" and c.handoff_over:
-                    play_on[i] = look_is_out(st, i)
+                    play_on[i] = look_is_out(st, i, clear=True)
                     st.counts["late_look_steps"] += bool(play_on[i])
                 continue
             stowed_now = {b for b in range(k) if bool(in_bin[i, b])}
