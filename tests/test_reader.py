@@ -181,6 +181,30 @@ def test_snap_gives_the_bricks_true_size():
     assert reader.snap((0.031, 0.0102, 0.0149)) == pytest.approx([0.0318, 0.0096, 0.0158])  # a side
     plate = reader.snap((0.0325, 0.0151, 0.0040))
     assert plate == pytest.approx([0.0318, 0.0158, 0.0032])
+    five = [0.0398, 0.0158, 0.0096]  # no such brick: as it was read
+    assert reader.snap(five) == five
+
+
+@pytest.mark.parametrize(
+    "read",
+    [(0.0315, 0.0158, 0.0095), (0.0311, 0.0094, 0.0155), (0.0305, 0.0115, 0.0125)],
+    ids=["flat", "side", "between"],
+)
+def test_a_two_wide_brick_is_served_as_a_flat_one(read):
+    part = {"centre": [0.2, 0.0, 0.0060], "size": list(read)}
+    reader.settle(part)
+    assert part["size"] == pytest.approx([0.0318, 0.0158, 0.0096])
+    assert part["centre"][2] == pytest.approx(0.0048)
+
+
+@pytest.mark.parametrize(
+    "size",
+    [(0.0318, 0.0078, 0.0096), (0.0318, 0.0096, 0.0078), (0.0318, 0.0158, 0.0032)]
+    + [(0.0318, 0.0158, 0.0288), (0.0158, 0.0078, 0.0096), (0.0318, 0.0318, 0.0096)]
+    + [(0.0158, 0.0096, 0.0318), (0.0158, 0.0078, 0.0192)],
+)
+def test_another_brick_keeps_its_size(size):
+    assert reader.laid_flat(size) == list(size)
 
 
 def test_a_level_part_lies_on_the_floor_or_on_another():
