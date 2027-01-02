@@ -272,6 +272,12 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         "free, so that the narrower side wins; 0 off",
     )
     parser.add_argument(
+        "--failed_last",
+        action="store_true",
+        help="with --perceived: a part that failed waits until every other part that can be "
+        "gripped had as many tries",
+    )
+    parser.add_argument(
         "--scripted_place",
         action="store_true",
         help="MS7a fallback: at the cycle's first hold plus a 5 cm lift the teacher resumes at "
@@ -578,6 +584,8 @@ def parse_args(argv=None, parser_cls=_TokenEmittingParser) -> argparse.Namespace
         parser.error("--arm_error is a scale of 0 or more")
     if not 0.0 <= args.clear_enough < math.inf or (args.clear_enough and not args.perceived):
         parser.error("--clear_enough is a space of 0 m or more and needs --perceived")
+    if args.failed_last and not args.perceived:
+        parser.error("--failed_last needs --perceived")
     if not 0.0 <= args.level_desk < math.inf or (args.level_desk and args.oracle_driver):
         parser.error("--level_desk is a drop of 0 m or more and serves a policy, not the oracle")
     if args.look_pose and not args.perceived:
@@ -864,6 +872,7 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
             glide=args.glide,
             arm_error=args.arm_error,
             clear_enough=args.clear_enough,
+            failed_last=args.failed_last,
             carry_limit=args.carry_limit,
             lift_limit=args.lift_limit,
             up_limit=args.up_limit,

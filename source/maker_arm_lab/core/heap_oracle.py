@@ -240,6 +240,9 @@ class HeapOracle(oracle.EnvOracle):
         # Failures before ``_candidates`` excludes a key; the heap loop's --cell_failure_cap
         # (MS7f) sets it on its perceived selectors, the teacher keeps CELL_FAILURE_CAP.
         self.cell_failure_cap = CELL_FAILURE_CAP
+        # Rank the parts that failed fewer times first (``_by_failures``): the heap loop's
+        # --failed_last switch.
+        self.failed_last = False
         # False under the heap loop's --perceived (MS7c design section 6): the selector reads
         # no part's destination, so ``_candidates`` skips ``_stowed``; its any-box filter on
         # the perceived boxes already drops a stowed part.
@@ -384,8 +387,15 @@ class HeapOracle(oracle.EnvOracle):
         only a part whose every grasp reaches the band."""
         return min(float(self.sizes[part][k]) for k in self.parts[part].closing_axes)
 
+    def _by_failures(self, scene, ranked: list[grasp.Grasp]) -> list[grasp.Grasp]:
+        """``ranked`` with the parts that failed fewer times in front, else in the same order."""
+        failed = lambda b: self.failures.get(
+            self._failure_key(b, scene.brick_pos[b, :2].tolist()), 0
+        )
+        return sorted(ranked, key=lambda g: failed(g.part))
+
     def _ranked(self, scene: oracle.SceneSnapshot, mask: torch.Tensor) -> list[grasp.Grasp]:
-        return grasp.rank_grasps(
+        ranked = grasp.rank_grasps(
             self.sizes,
             scene.brick_pos,
             scene.brick_quat,
@@ -397,6 +407,7 @@ class HeapOracle(oracle.EnvOracle):
             self.clear_first,
             self.clear_enough,
         )
+        return self._by_failures(scene, ranked) if self.failed_last else ranked
 
     def _push_heading(self, center: tuple[float, float]) -> float:
         """A push heading from ``self._push_rng``, biased toward the drop disc's centre.

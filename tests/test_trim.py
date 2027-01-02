@@ -208,6 +208,7 @@ def test_the_rollout_records_the_switches_and_its_arm_stands_beside_its_command(
         {"arm_error": -1.0},
         {"clear_enough": 0.02},
         {"clear_enough": -1.0},
+        {"failed_last": True},
     ],
 )
 def test_a_switch_without_what_it_needs_is_refused(switches, capsys):
@@ -225,7 +226,9 @@ def test_a_switch_without_what_it_needs_is_refused(switches, capsys):
 
 def test_the_supervisor_keeps_reads_with_other_switches_apart():
     flags = ["--snap_measured", "--glide", "--arm_error", "1", "--clear_enough", "0.02"]
+    flags += ["--failed_last"]
     on, off = ge.loop_switches(flags), ge.loop_switches([])
     assert on["glide"] is True and off["glide"] is False
     assert (on["snap_measured"], on["arm_error"], on["clear_enough"]) == (True, 1.0, 0.02)
     assert (off["snap_measured"], off["arm_error"], off["clear_enough"]) == (False, 0.0, 0.0)
+    assert (on["failed_last"], off["failed_last"]) == (True, False)

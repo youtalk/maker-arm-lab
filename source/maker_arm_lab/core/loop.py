@@ -337,8 +337,12 @@ forward share one GPU, so they take turns: a look waits for the end of a running
 (``wrist_held_steps`` counts those steps), and no forward starts while a look is out (``play_on``).
 ``arm_error`` S (0 is off) gives the simulated arm that error, S times the first arm's
 (``core.trim.stand_off``). ``clear_enough`` M (m; 0 is off) ranks every free space over M as equal
-in the perceived selector, so that the narrower side of a part wins (``grasp.rank_grasps``). The
-``inference`` block records each only when on.
+in the perceived selector, so that the narrower side of a part wins (``grasp.rank_grasps``).
+``failed_last`` takes the parts that failed fewer cycles first, so a part that failed waits until
+every other part that can be gripped had as many tries. On heaps of 30 parts of all families the
+pi0.5 policy spent a quarter of its tries on tiles, four of five of them empty, and 9 to 22 of 150
+parts got no try before the budget ended (2027-01-02). The ``inference`` block records each only when
+on.
 
 ``record_all`` (MS7i, with a policy, desk boxes, the continuous gripper, a served target row
 and an env built with ``record_all``) records every frame of the episode, the policy's, a
@@ -2736,6 +2740,7 @@ def rollout(
     glide: bool = False,
     arm_error: float = 0.0,
     clear_enough: float = 0.0,
+    failed_last: bool = False,
     carry_limit: int = 0,
     lift_limit: int = 0,
     up_limit: int = 0,
@@ -2816,9 +2821,9 @@ def rollout(
     it needs ``square_wrist``.
     ``blend`` smooths the policy's arm rows (``core.blend``), a Gaussian's sigma in control steps. It
     needs a policy whose ``step`` takes ``ahead`` and leaves the rows after its own in ``ahead``.
-    ``snap_measured``, ``glide``, ``arm_error`` and ``clear_enough`` are the module docstring's: the
-    first needs ``pick_snap``, the second the first, the last ``perceived``, and the two numbers are
-    0 or more.
+    ``snap_measured``, ``glide``, ``arm_error``, ``clear_enough`` and ``failed_last`` are the module
+    docstring's: the first needs ``pick_snap``, the second the first, the last two ``perceived``, and
+    the two numbers are 0 or more.
     ``record_all`` (MS7i) is the module docstring's; it needs a policy, desk boxes, the
     continuous gripper, a served target row and the env's recorder with ``record_all``.
     ``pi05_prompt`` (MS7i) is the module docstring's; it needs a policy and a served target row,
@@ -2965,6 +2970,8 @@ def rollout(
         raise EvalFailure("arm_error", "is a scale of 0 or more")
     if not 0.0 <= clear_enough < math.inf or (clear_enough and not perceived):
         raise EvalFailure("clear_enough", "is a space of 0 m or more and needs perceived")
+    if failed_last and not perceived:
+        raise EvalFailure("failed_last", "needs perceived")
     if grip_guard and not carry_guard:
         raise EvalFailure(
             "grip_guard", "hands a part over as carry_guard does: it needs carry_guard"
@@ -3143,6 +3150,7 @@ def rollout(
             st.selector.box_filter_xy = box_filter_xy
             st.selector.clear_first = clear_first
             st.selector.clear_enough = clear_enough
+            st.selector.failed_last = failed_last
             st.selector.overhang_guard = overhang_guard
             if box_walls:
                 # L9: the grasp model and the rake also read the perceived boxes' walls.
@@ -3220,6 +3228,8 @@ def rollout(
         switches["arm_error"] = float(arm_error)
     if clear_enough:
         switches["clear_enough"] = float(clear_enough)
+    if failed_last:
+        switches["failed_last"] = True
     if carry_limit:
         switches["carry_limit"] = int(carry_limit)
     if lift_limit:

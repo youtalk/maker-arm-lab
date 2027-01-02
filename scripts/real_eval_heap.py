@@ -186,6 +186,7 @@ SERVED_PI05_SWITCHES = {
     "close_on": True,
     "grip_guard": True,
     "look_pose": True,
+    "failed_last": True,
     "square_above": 0.080,
     "scripted_rake": False,
 }
@@ -204,8 +205,10 @@ tries with all these rules on the simulator one reached it, and it was stowed.
 ``grip_guard`` keeps a part that the policy would let go on its way up: with white and clear bricks,
 40 % of them turned over or on a side, 189 of 200 parts went into the right box with it and 184
 without, in 200 tries and not 222. ``look_pose``: a run with nothing left to take ends on a look
-from where the arm hides nothing. No rake: with no grip possible the loop would sweep the closed
-jaws along the desk, which no real arm has done yet."""
+from where the arm hides nothing. ``failed_last``: a part that failed waits until the others had as
+many tries. On five simulated heaps of 30 parts of all families 126 of 150 went into the right box
+with it and 108 without, in 192 tries each, and 4 parts got no try and not 22. No rake: with no grip
+possible the loop would sweep the closed jaws along the desk, which no real arm has done yet."""
 PI05_FORWARD_S = 0.9
 """What a refill of the pi0.5 queue may add to a tick. It runs up to two forwards, because a still
 chunk is drawn again. One took at most 166 ms on an idle RTX 5090

@@ -382,12 +382,13 @@ LOOP_SWITCHES = (
     "close_on",
     "grip_guard",
     "look_pose",
+    "failed_last",
 )
 """The heap loop's protocol switches (core.loop.rollout); the client records them in the
 payload's inference block under "loop", and the cache matches on them. ``carry_guard`` (MS7g),
 ``pi05_prompt`` and ``release_handoff`` (MS7i), ``snap_measured``, ``glide``, ``close_on``,
-``grip_guard`` and ``look_pose`` are recorded only when on, so a payload without one ran with it
-off. The last six reach the client through --client_flags."""
+``grip_guard``, ``look_pose`` and ``failed_last`` are recorded only when on, so a payload without one
+ran with it off. The last seven reach the client through --client_flags."""
 LOOP_SETTINGS = (
     "rake_cap",
     "retry_noise_at",
