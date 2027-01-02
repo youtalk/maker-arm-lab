@@ -693,6 +693,25 @@ def test_a_look_that_is_put_off_reads_no_picture(run4, worker_calls):
     assert not look(OVER_SHELF, []).covered and worker_calls() == asked + 1 and pictures
 
 
+def test_on_the_rigs_retreat_the_look_waits_until_the_arm_hides_little(run4, worker_calls):
+    """``clear``: over the box the arm hides most of the area (40 of its 49 points in the rehearsal of
+    2027-01-02). A picture from there shows no part, and the next target then comes from memory."""
+    perceiver, env, _ = run4
+    backend, rig, asked = perceiver.backend, _Rig(), worker_calls()
+    backend.late = True
+    for over in (RELEASE, OVER_BOX):
+        env.arm = [over]
+        assert backend.ask_look(env, rig, 0, clear=True)
+        assert backend._ahead is None and worker_calls() == asked
+    env.arm = [START]
+    while not backend.ask_look(env, rig, 0, clear=True):
+        env.arm = [RELEASE]  # taken already: where the arm goes on to does not count
+    assert backend.overhead(env, rig, 0).arm == [START] and worker_calls() == asked + 1
+    env.arm = [RELEASE]  # the policy's own release does not wait
+    backend.ask_look(env, rig, 0)
+    assert backend._ahead is not None
+
+
 def test_looks_are_put_off_only_for_a_while_and_a_found_part_starts_anew(run4, worker_calls):
     perceiver, env, look = run4
     env.marker_points, perceiver.took = torch.tensor([[*BLUE, 0.005]]), True

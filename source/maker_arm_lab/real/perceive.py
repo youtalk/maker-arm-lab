@@ -590,14 +590,25 @@ class RealPerception:
         call = self.submit("parts", look.header, look.arrays)
         self._ahead = replace(look, arm=env.overhead_arm(), reply=call)
 
-    def ask_look(self, env, rig, i: int) -> bool:
+    def ask_look(self, env, rig, i: int, clear: bool = False) -> bool:
         """Whether the next look can be taken without a wait. The loop asks at each step from the
         release on. The first time the picture goes out, and then the hand goes on until the answer is
-        in. In run 12 of the first arm (2027-01-01) the hand stood over the box for it, 1.2 s."""
+        in. In run 12 of the first arm (2027-01-01) the hand stood over the box for it, 1.2 s.
+
+        With ``clear``, on the retreat of the rig's own carry, the picture waits until the arm hides
+        ``FEW_HIDDEN`` points of the area or fewer. Until then no look is out. If the retreat ends
+        before, the selection takes its own."""
         if self.late and self._ahead is None:
+            if clear and self._arm_hides() > FEW_HIDDEN:
+                return True
             self.env.ticks.note_perception()
             self._send(env, rig, i)
         return self._ahead is None or self._ahead.reply.done()
+
+    def _arm_hides(self) -> int:
+        """How many of the 49 points of ``Hidden.area`` the arm hides at this step, from the camera's
+        place in the last look. It takes no picture."""
+        return int(self.hidden(replace(self.last_perceiver.last_look, arm=None)).area.sum())
 
     def drop_look(self) -> None:
         """Forget the look taken ahead: the carry lost its part, which now lies somewhere else."""

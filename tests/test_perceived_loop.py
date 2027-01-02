@@ -6,6 +6,7 @@ test (MS7c design section 10), on the three-part MuJoCo heap with four desk boxe
 import json
 import math
 import random
+import re
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -661,14 +662,54 @@ def test_the_hand_goes_on_while_the_look_after_a_stow_is_read():
     assert "late_look" not in plain["inference"]["loop"] and "p" not in flags
 
 
-def test_a_look_after_the_rigs_own_release_is_waited_for():
-    """A carry that went over to the rig ends at its retreat. What the policy has left then is a plan
-    from before the handoff, and it shut the jaws and sank by 28 mm over nothing (2027-01-01)."""
-    handoff = {"carry_guard": True, "guard_margin": 0.2, "release_handoff": True}
-    payload, flags = _late_rollout(late_look=12, **handoff)
+HANDOFF = {"carry_guard": True, "guard_margin": 0.2, "release_handoff": True}
+"""Every carry goes over to the rig at the box's rim."""
+
+
+def test_the_look_after_the_rigs_own_release_is_read_while_it_retreats():
+    """The rig's own carry goes on from its release to its retreat, so the look is taken at the release
+    and its answer is in when the rig hands the arm back. The new target comes at the hand-back and
+    not before: what the policy has left is a plan from before the handoff, and it shut the jaws and
+    sank by 28 mm over nothing (2027-01-01)."""
+    payload, flags = _late_rollout(late_look=12, **HANDOFF)
     rows = payload["episodes"][0]["cycle_census"]
     assert [row["handoff"] for row in rows[:2]] == ["placed", "placed"], rows
+    assert len(re.findall(r"(?<!p)p{12}\.{5,}r", flags)) == 2 and "pr" not in flags, flags
+    plain, flags = _late_rollout(**HANDOFF)
     assert "p" not in flags
+    same = [e["episodes"][0]["cycle_reasons"] for e in (payload, plain)]
+    assert same[0] == same[1]
+
+
+def test_a_rig_is_asked_for_that_look_once_a_carry():
+    """``RealPerception.ask_look`` in that carry: it says itself when the picture is taken (``clear``,
+    here three steps after the release), and the selection after the hand-back takes that answer."""
+    calls = []
+
+    class Rig(loop.SimPerception):
+        out, hides = None, 3
+
+        def ask_look(self, env, rig, i, clear=False):
+            assert clear is not bool(rig.idle[i])
+            if self.out is None and self.hides:
+                self.hides -= 1
+                return True
+            if self.out is None:
+                calls.append(("picture", bool(rig.idle[i])))
+                self.out = 0
+            self.out += 1
+            return self.out > 5
+
+        def overhead(self, env, rig, i):
+            calls.append(("taken", self.out is not None))
+            self.out, self.hides = None, 3
+            return super().overhead(env, rig, i)
+
+    payload, flags = _late_rollout(Rig((0.0, 0.0, 0.0)), **HANDOFF)
+    assert payload["episodes"][0]["cycle_census"][0]["handoff"] == "placed"
+    first = [("taken", False)]  # the episode's first selection has no release before it
+    assert calls[:5] == first + [("picture", False), ("taken", True)] * 2, calls
+    assert len(re.findall(r"(?<!p)p{5}\.{5,}r", flags)) == 2
 
 
 def test_a_rigs_backend_says_itself_when_its_look_is_in():
