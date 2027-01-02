@@ -215,6 +215,9 @@ BRICKS_M = np.array(
 LEAN_MAX = 0.8  # INITIAL: the reader's scores on the rig's pictures measure it
 """From which ``lean`` on a part counts as tilted. In the rig's soft pictures the studs hardly show,
 and the network then often takes a level brick for a tilted one, but is not sure of it."""
+SCORE_MIN = 0.5
+"""The least score of a part on the rig. In 16 looks at 77 bricks on the first arm's rig the mean of
+two networks found 74 of them within 10 mm, and two that were not there (2027-01-02)."""
 SETTLE_M = 0.004
 """How far off half its height a level part's middle may be read and still be taken to lie on the
 floor. The thinnest part under another lifts it by 3.2 mm, and a hand that is that much too low still
@@ -245,18 +248,27 @@ def settle(part: dict) -> None:
         part["centre"][2] = half
 
 
-class Reader:
-    """The trained network behind one call: a picture and its camera in, the parts out."""
+def mean(outs: list[dict]) -> dict:
+    """The mean of the outputs of several networks for one batch: one network misses a part, or sees
+    one that is not there, where another one does not."""
+    return {k: sum(o[k].float() for o in outs) / len(outs) for k in HEADS}
 
-    def __init__(self, path, device: str = "cuda"):
+
+class Reader:
+    """The trained networks behind one call: a picture and its camera in, the parts out. With more
+    than one of ``paths`` the parts are read from the ``mean`` of their outputs."""
+
+    def __init__(self, paths, device: str = "cuda", score_min: float = SCORE_MIN):
         import torch
 
-        saved = torch.load(path, map_location=device, weights_only=True)
-        if saved["heads"] != HEADS:
-            raise ValueError(f"{path} was trained for other heads: {saved['heads']}")
-        self.net = net(pretrained=False)
-        self.net.load_state_dict(saved["net"])
-        self.net, self.device = self.net.to(device).eval(), device
+        self.nets, self.device, self.score_min = [], device, score_min
+        for path in paths:
+            saved = torch.load(path, map_location=device, weights_only=True)
+            if saved["heads"] != HEADS:
+                raise ValueError(f"{path} was trained for other heads: {saved['heads']}")
+            one = net(pretrained=False)
+            one.load_state_dict(saved["net"])
+            self.nets.append(one.to(device).eval())
 
     def parts(self, rgb: np.ndarray, k, rot, pos, floor_z: float) -> list[dict]:
         """``decode``'s parts of the (H, W, 3) uint8 ``rgb``, their sizes snapped and their centres
@@ -269,7 +281,7 @@ class Reader:
             torch.inference_mode(),
             torch.autocast(self.device, torch.bfloat16, enabled=self.device == "cuda"),
         ):
-            found = decode(self.net(x))[0]
+            found = decode(mean([one(x) for one in self.nets]), self.score_min)[0]
         for p in found:
             if p["lean"] <= LEAN_MAX:
                 settle(p)

@@ -319,7 +319,10 @@ def main(argv=None) -> int:
     parser.add_argument("--rig", required=True, help="the rig JSON")
     parser.add_argument("--model", default="facebook/sam2.1-hiera-small")
     parser.add_argument(
-        "--reader", help="weights of train_reader.py: the trained reader answers ``parts``"
+        "--reader",
+        nargs="+",
+        help="weights of train_reader.py: the trained reader answers ``parts``, from the mean of "
+        "the networks when there are more than one",
     )
     args = parser.parse_args(argv)
     try:

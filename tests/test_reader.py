@@ -198,13 +198,27 @@ def test_the_reader_reads_its_saved_weights(tmp_path):
     net = reader.net(pretrained=False)
     torch.save({"net": net.half().state_dict(), "heads": reader.HEADS}, tmp_path / "r.pt")
     k, rot, pos = _camera()
-    found = reader.Reader(tmp_path / "r.pt", "cpu").parts(
+    found = reader.Reader([tmp_path / "r.pt"] * 2, "cpu").parts(
         np.zeros((480, 640, 3), np.uint8), k, rot, pos, 0.0
     )
     assert isinstance(found, list)
     torch.save({"net": net.state_dict(), "heads": {"heat": 1}}, tmp_path / "old.pt")
     with pytest.raises(ValueError, match="other heads"):
-        reader.Reader(tmp_path / "old.pt", "cpu")
+        reader.Reader([tmp_path / "old.pt"], "cpu")
+
+
+def test_two_networks_outvote_one_that_is_unsure():
+    outs = [
+        {k: torch.zeros(1, c, reader.GRID, reader.GRID) for k, c in reader.HEADS.items()}
+        for _ in range(2)
+    ]
+    for out in outs:
+        out["heat"] -= 6.0
+    outs[0]["heat"][0, 0, 40, 40], outs[1]["heat"][0, 0, 40, 40] = 3.0, -1.0  # one misses it
+    outs[0]["heat"][0, 0, 90, 90], outs[1]["heat"][0, 0, 90, 90] = 0.5, -3.0  # one makes it up
+    assert len(reader.decode(outs[0], reader.SCORE_MIN)[0]) == 2
+    (part,) = reader.decode(reader.mean(outs), reader.SCORE_MIN)[0]
+    assert part["centre"][:2] == pytest.approx(reader.to_base((162.0, 162.0)).tolist())
 
 
 def test_an_empty_line_in_a_set_is_no_picture(tmp_path):
