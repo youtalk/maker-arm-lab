@@ -7,6 +7,7 @@ import math
 import random
 from pathlib import Path
 
+import mujoco
 import numpy as np
 import pytest
 import torch
@@ -201,3 +202,21 @@ def test_an_empty_line_in_a_set_is_no_picture(tmp_path):
     row = {"picture": "1_00000.jpg", "parts": []}
     (tmp_path / "1.jsonl").write_text("\n" + json.dumps(row) + "\n\n")
     assert [r for _, r in trainer.Pictures([tmp_path]).rows] == [row]
+
+
+def test_a_lamp_shines_where_it_is_drawn():
+    maker = _load("scripts/mj_reader_set.py")
+    lights = '<light name="dome"/><light name="sun" type="directional"/>'
+    m = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{lights}</worldbody></mujoco>")
+    d = mujoco.MjData(m)
+    mujoco.mj_forward(m, d)
+    rng, s = random.Random(0), m.light("sun").id
+    lamps = [lamp for _ in range(20) for lamp in maker.light(m, rng)]
+    assert min(lamp[2] for lamp in lamps) < -0.8 < -0.5 < max(lamp[2] for lamp in lamps)
+    for lamp in lamps:
+        maker.aim(m, d, 2.0 * lamp)
+        assert np.allclose(d.light_xdir[s], lamp, atol=1e-5)
+        foot = d.light_xpos[s] - d.light_xpos[s][2] / lamp[2] * lamp
+        assert np.allclose(foot, (0.2, 0.0, 0.0), atol=1e-5)
+    for lamp in (maker.light(m, rng, rig=True)[0] for _ in range(20)):  # a low one, towards +y
+        assert lamp[1] > 0.6 and -0.75 < lamp[2] < -0.2

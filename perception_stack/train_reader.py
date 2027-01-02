@@ -143,12 +143,12 @@ def dirty(x):
         return F.interpolate(small, x.shape[-2:], mode="bicubic", align_corners=False)
 
     x = x.clamp(1e-4, 1) ** draw(0.6, 1.7, 1)
-    x = x * field(3, 0.75, 1.25) * draw(0.4, 1.5, 1) * draw(0.88, 1.12, 3)
+    x = x * field(3, 0.75, 1.25) * draw(0.4, 1.5, 1) * draw(0.82, 1.18, 3)
     grey = x.mean(1, keepdim=True)
     x = grey + (x - grey) * draw(0.5, 1.5, 1)
     x = x + draw(-0.06, 0.06, 1)
     x = x + field(24, -1.0, 1.0) * draw(0.0, 0.05, 1)  # grain of a desk, dust, compression
-    sigma = float(torch.empty(1).uniform_(0.0, 2.4))
+    sigma = float(torch.empty(1).uniform_(0.0, 2.7))
     if sigma > 0.3:
         x = _blur(x, sigma)
     elif torch.rand(1) < 0.5:  # a camera's own sharpening
@@ -259,7 +259,9 @@ def train(args) -> dict:
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(args.seed)
     data, held = Pictures(args.train), Pictures([args.held])
-    net = reader.net(pretrained=not args.no_pretrained).to(device)
+    net = reader.net(pretrained=not (args.no_pretrained or args.start)).to(device)
+    if args.start:
+        net.load_state_dict(torch.load(args.start, map_location=device, weights_only=True)["net"])
     loader = torch.utils.data.DataLoader(
         data,
         args.batch,
@@ -323,6 +325,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--log", type=int, default=50)
     parser.add_argument("--no_pretrained", action="store_true")
+    parser.add_argument("--start", help="weights of an earlier run to go on from")
     return parser.parse_args(argv)
 
 
