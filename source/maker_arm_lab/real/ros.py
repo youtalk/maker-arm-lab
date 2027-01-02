@@ -214,7 +214,6 @@ class ButtonServer:
                     response.success, response.message = press(name)
                 except Exception as err:  # noqa: BLE001 -- the button shows it, the next press goes on
                     response.success, response.message = False, f"{type(err).__name__}: {err}"
-                self._node.get_logger().info(f"{name}: {response.message}")
                 return response
 
             self._node.create_service(Trigger, f"/arm/{name}", answer, callback_group=group)

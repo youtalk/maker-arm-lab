@@ -42,12 +42,9 @@ ANSWER_S = 4.0
 """For an answer with a result. Conduit gives up after 5 s."""
 QUESTION = "Type yes"
 """In the script's question before the torque comes on."""
-AT_THE_STOP = (
-    "Is a person at the red e-stop, and is the shelf clear? In danger press that, not halt. "
-    f"confirm within {CONFIRM_S:.0f} s"
-)
-HOLDS = "No e-stop: the arm HOLDS WITH TORQUE. In danger press the red button."
-ASKS = {"go": "The arm will MOVE and sort", "home": "The arm will MOVE to its rest and let go"}
+ASKS = {"serve": "serve: TORQUE goes ON", "go": "go: the arm MOVES", "home": "home: the arm MOVES"}
+HOLDS = ("HALT: the arm HOLDS", "Torque is still ON", "Danger? RED button!")
+"""Short lines: Conduit cuts a log line on half a phone's width after 22 characters."""
 MOVING = "^bash [^ ]*real_steps/arm.sh (check|serve|walk|jaws|client|up|back|go|home)"
 """A running step, as ``pgrep -f`` finds it."""
 NOT_THE_ARMS = ("ROS_", "AMENT_", "RMW_", "ZENOH_", "PYTHON", "LD_")
@@ -83,9 +80,15 @@ class Steps:
         self._answered = False
 
     def press(self, step: str) -> tuple[bool, str]:
+        ok, lines = self._press(step)
+        for line in lines:
+            self._say(line)
+        return ok, ". ".join(lines)
+
+    def _press(self, step: str) -> tuple[bool, list[str]]:
         if step == "status":
             if not self._reading.acquire(blocking=False):
-                return False, "the last status still runs"
+                return False, ["the last status still runs"]
             try:
                 return self._now("status")
             finally:
@@ -95,42 +98,44 @@ class Steps:
                 self._asks = None
                 self._answer("no")
             ok, now = self._now("halt")
-            return ok, f"{HOLDS} {now}"
+            return ok, [*now, *HOLDS]
         with self._lock:
             if step == "confirm":
                 return self._confirm()
             if busy := self.busy():
-                return False, busy
+                return False, [f"NO: {busy}"]
             self._asks = None
-            if step in ASKS:
-                self._asks = (step, time.monotonic() + CONFIRM_S)
-                return True, f"{ASKS[step]}. {AT_THE_STOP}"
+            if step in ("go", "home"):
+                return True, self._ask(step)
             child, log = self._start(step)
         if step == "serve":
-            return (
-                True,
-                "The client loads for about a minute, no torque yet. Then the question comes",
-            )
+            return True, ["serve: loads ~1 min", "Torque is still OFF"]
         try:
             child.wait(timeout=ANSWER_S)
         except subprocess.TimeoutExpired:
-            return True, f"{step} runs, its answer comes on /arm/state"
+            return True, [f"{step} runs, wait"]
         self.poll()  # so that the next press finds no step that runs
-        return child.returncode == 0, _last_line(log.read_text(errors="replace"))
+        return child.returncode == 0, [_last_line(log.read_text(errors="replace"))]
+
+    def _ask(self, step: str) -> list[str]:
+        """Wait for ``confirm``. What the person reads before it, the newest line last."""
+        self._asks = (step, time.monotonic() + CONFIRM_S)
+        question = f"CONFIRM {step}? ({CONFIRM_S:.0f} s)"
+        return [ASKS[step], "Person at RED button?", "Shelf clear?", question]
 
     def busy(self) -> str:
         if self._child is not None:
-            return f"{self._step} still runs. halt ends its motion"
+            return f"{self._step} still runs"
         seen = subprocess.run(["pgrep", "-f", MOVING], capture_output=True, check=False).stdout
-        return "a step runs that these buttons did not start" if seen else ""
+        return "a terminal's step runs" if seen else ""
 
-    def _now(self, step: str) -> tuple[bool, str]:
+    def _now(self, step: str) -> tuple[bool, list[str]]:
         """A step that ends at once, beside whatever runs."""
         out = subprocess.run(
             [*self._command, step], env=self._env, stdin=subprocess.DEVNULL, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=ANSWER_S, check=False,
         )  # fmt: skip
-        return out.returncode == 0, " ".join(out.stdout.split()) or "no answer"
+        return out.returncode == 0, [" ".join(out.stdout.split()) or "no answer"]
 
     def _start(self, step: str) -> tuple[subprocess.Popen, Path]:
         self._logs.mkdir(parents=True, exist_ok=True)
@@ -158,22 +163,22 @@ class Steps:
             self._answered = True
             os.write(self._tty, f"{word}\n".encode())
 
-    def _confirm(self) -> tuple[bool, str]:
+    def _confirm(self) -> tuple[bool, list[str]]:
         asks, self._asks = self._asks, None
         if asks is None or time.monotonic() > asks[1]:
             if asks is not None and asks[0] == "serve":
                 self._answer("no")
-            return False, "nothing to confirm, or too late: press the step again"
+            return False, ["NO: nothing to CONFIRM"]
         if asks[0] == "serve":
             self._answer("yes")
-            return True, "The TORQUE comes on"
+            return True, ["TORQUE comes ON"]
         if busy := self.busy():
-            return False, busy
+            return False, [f"NO: {busy}"]
         self._start(asks[0])
-        return True, f"{asks[0]} starts. halt ends the motion, and the arm holds"
+        return True, [f"{asks[0]} starts"]
 
     def poll(self) -> None:
-        said = []
+        said, asking = [], []
         with self._lock:
             if self._tty is not None:
                 try:
@@ -186,17 +191,16 @@ class Steps:
                 text = [line.decode(errors="replace") for line in lines]
                 asked = self._step == "serve" and QUESTION.encode() in self._rest
                 if asked and not self._answered and self._asks is None:
-                    self._asks = ("serve", time.monotonic() + CONFIRM_S)
-                    text.append(f"CONFIRM: the TORQUE will come on. {AT_THE_STOP}")
+                    asking = self._ask("serve")
                 if ended is not None:
                     text += [self._rest.decode(errors="replace"), f"ended ({ended})"]
                     self._out.close()
                     self._child = None
                     if self._asks is not None and self._asks[0] == "serve":
                         self._asks = None
-                said += [f"{self._step}: {line}" for line in text if line.strip()]
+                said += [f"{self._step}: {line}" for line in text if line.strip()] + asking
             if self._asks is not None and time.monotonic() > self._asks[1]:
-                said.append(f"{self._asks[0]}: no confirm came, nothing starts")
+                said.append(f"{self._asks[0]}: too late, not started")
                 if self._asks[0] == "serve":
                     self._answer("no")
                 self._asks = None

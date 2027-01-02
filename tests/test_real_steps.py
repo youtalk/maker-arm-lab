@@ -294,7 +294,7 @@ def test_conduits_buttons_take_the_arm_through_a_run(arm, put, tmp_path):
     thread.start()
     try:
         assert steps.press("serve")[0]
-        hears("CONFIRM: the TORQUE")
+        hears("CONFIRM serve?")
         assert steps.press("status") == (True, "no daemon")
         assert steps.press("confirm")[0]
         hears("serve: ended (0)")

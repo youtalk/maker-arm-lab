@@ -65,14 +65,15 @@ class Arm:
 def test_what_moves_nothing_answers_at_once(arm):
     assert arm.press("status") == (True, "the arm is at its rest")
     assert arm.press("look") == (False, "no brick")
-    assert arm.said[-1] == "look: ended (1)"
+    assert arm.said[-2:] == ["look: ended (1)", "no brick"]
     assert arm.press("confirm")[0] is False
 
 
 @pytest.mark.parametrize("step", ["go", "home"])
 def test_a_motion_waits_for_its_confirm(arm, step):
     ok, question = arm.press(step)
-    assert ok and "MOVE" in question and "e-stop" in question and arm.did() == []
+    assert ok and "the arm MOVES. Person at RED button?" in question and arm.did() == []
+    assert arm.said[-1] == f"CONFIRM {step}? (30 s)" and max(map(len, arm.said)) <= 22
     assert arm.press("confirm")[0]
     arm.press("halt")
     arm.hears(f"{step}: ended")
@@ -83,19 +84,19 @@ def test_a_motion_waits_for_its_confirm(arm, step):
 def test_a_confirm_that_comes_late_starts_nothing(arm, monkeypatch):
     monkeypatch.setattr(arm.module, "CONFIRM_S", 0.1)
     arm.press("go")
-    arm.hears("go: no confirm came")
+    arm.hears("go: too late")
     assert arm.press("confirm")[0] is False and arm.did() == []
     arm.press("serve")
-    arm.hears("serve: no confirm came")
+    arm.hears("serve: too late")
     arm.hears("NO: nothing started")
     assert "torque" not in arm.did()
 
 
 def test_the_torque_waits_for_the_confirm_of_the_scripts_own_question(arm):
     assert arm.press("serve")[0]
-    arm.hears("CONFIRM: the TORQUE")
+    arm.hears("CONFIRM serve?")
     assert "torque" not in arm.did()
-    assert arm.press("go") == (False, "serve still runs. halt ends its motion")
+    assert arm.press("go") == (False, "NO: serve still runs")
     assert arm.press("confirm")[0]
     arm.hears("serve: ended (0)")
     assert "torque" in arm.did()
@@ -108,7 +109,7 @@ def test_halt_works_beside_a_step_and_takes_back_a_question(arm):
     assert arm.press("confirm")[0] is False
     arm.press("serve")
     ok, says = arm.press("halt")  # before the question came
-    assert ok and says.startswith("No e-stop") and says.endswith("the arm holds")
+    assert ok and says.startswith("the arm holds") and says.endswith("RED button!")
     arm.hears("NO: nothing started")
     assert "torque" not in arm.did() and "go" not in arm.did()
 
@@ -116,7 +117,7 @@ def test_halt_works_beside_a_step_and_takes_back_a_question(arm):
 def test_a_step_in_a_terminal_counts(arm, monkeypatch):
     arm.press("go")
     monkeypatch.setattr(arm.module, "MOVING", f"^{sys.executable}")
-    assert arm.press("confirm") == (False, "a step runs that these buttons did not start")
+    assert arm.press("confirm") == (False, "NO: a terminal's step runs")
     assert arm.press("home")[0] is False and arm.did() == []
 
 
