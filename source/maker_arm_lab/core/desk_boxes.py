@@ -211,6 +211,45 @@ the grader's region, whose lower face is the box floor, so a z error of a few mm
 at rest in its box put it back among the candidates: 92 cycles of MS7c candidate 3."""
 
 
+WIDE_BAND_X, WIDE_BAND_Y = (0.05, 0.17), (0.25, 0.28)
+WIDE_MAX_YAW = math.radians(15.0)
+WIDE_INTERIOR = (0.075, 0.075, 0.04)
+"""The boxes of ``--wide_area``: their middles and turn, and the footprint of the first real arm's
+boxes. So far out the release needs ``--release_lean``. The flowing teacher placed 197 of 200 parts
+there in 20 scenes of ten (no cameras, the desk 34 mm lower, bricks to 0.28 m from the base), and
+87 of 90 in the tray in nine."""
+
+
+def use_wide_area() -> None:
+    """Widen this process's picking area to ``layout.WIDE_AREA`` and put its boxes beside it. Every
+    reader of the tray's floor then reads the area, as on a desk with no tray. Call it once, before
+    the env is built."""
+    global DESK_BOX_BAND_X, DESK_BOX_BAND_Y, DESK_BOX_MAX_YAW, DESK_BOX_INTERIOR_MANY
+    DESK_BOX_BAND_X, DESK_BOX_BAND_Y = WIDE_BAND_X, WIDE_BAND_Y
+    DESK_BOX_MAX_YAW, DESK_BOX_INTERIOR_MANY = WIDE_MAX_YAW, WIDE_INTERIOR
+    (x0, x1), (y0, y1) = layout.WIDE_AREA
+    layout.TRAY_CENTER = ((x0 + x1) / 2, (y0 + y1) / 2)
+    layout.TRAY_INTERIOR = (x1 - x0, y1 - y0)
+    layout.reach_wide()
+
+
+FLAT_TRAY_BAND_Y = (0.195, 0.22)
+"""The boxes beside ``--flat_tray``: clear of its rim at abs(y) 0.1224, and far enough out that the
+side camera sees the floor over the near ones and the feet of the far ones."""
+
+
+def use_flat_tray() -> None:
+    """Give this process's tray the floor and the walls of ``layout.FLAT_TRAY``, and move the boxes
+    beside it. Call it once, before the env is built."""
+    global DESK_BOX_BAND_Y
+    DESK_BOX_BAND_Y = FLAT_TRAY_BAND_Y
+    (x0, x1), (y0, y1) = layout.FLAT_TRAY
+    layout.TRAY_CENTER = ((x0 + x1) / 2, (y0 + y1) / 2)
+    layout.TRAY_INTERIOR = (x1 - x0, y1 - y0)
+    layout.TRAY_WALL_HEIGHT = layout.FLAT_TRAY_WALL_HEIGHT
+    layout.reach_wide()
+
+
 def interior(n: int) -> tuple[float, float, float]:
     """The interior of every box when ``n`` MS7a desk boxes stand on the desk. The functions
     below take each box's own interior (``size``), which is this one with the box draw off."""

@@ -1928,6 +1928,9 @@ STRESS_EXAMPLES = [
     ["--native_view", "--wrist_offset=0,0,180,0,0,0", "--overhead_fov_delta=-18"],
     ["--camera_spread", "1.5"],
     ["--desk_drop=0.04", "--desk_row"],
+    ["--sparse_gap", "0.05", "--tray", "--part_looks", "--sparse_turned", "0.4"],
+    ["--sparse_gap", "0.05", "--wide_area", "--desk_boxes", "4"],
+    ["--tray", "--tray_lean", "45", "--flat_tray", "--desk_boxes", "4"],
 ]
 
 
@@ -1942,7 +1945,9 @@ def test_the_supervisors_stress_copy_matches_the_core_module():
         parser = argparse.ArgumentParser()
         add_stress_arguments(parser)
         parser.add_argument("--tray", action="store_true")
+        parser.add_argument("--tray_lean", type=float, default=0.0)
         parser.add_argument("--perceived", action="store_true")
+        parser.add_argument("--desk_boxes", type=int, default=0)
         assert ge.stress_block(flags) == stress_from_args(parser.parse_known_args(flags)[0]).block()
 
 

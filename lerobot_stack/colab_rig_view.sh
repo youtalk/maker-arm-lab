@@ -22,7 +22,8 @@
 #      i records on run seed SEED + i and layout seed SEED + 5000 + i), WORK (/content/rig_view),
 #      OVERHEAD (phone, stand, left, right or shelf: where the overhead camera stands, below),
 #      VIEW and WARP_VIEW (the stress knobs of the rig's cameras in full, in its place), SPREAD
-#      (1.5), TEACHER (none: more flags of the teacher); for read
+#      (1.5), TEACHER (none: more flags of the teacher), SCENE (the deep tray, "--wide_area" or
+#      "--tray --tray_lean 45 --flat_tray"); for read
 #      ADAPTER, TOKENIZER (the paligemma tokenizer folder), TAG, ROWS ("sim rig warp"), DRAWS (4)
 # -> one RIG_VIEW_OK / RIG_VIEW_FAIL line.
 set -euo pipefail
@@ -75,6 +76,9 @@ WARP_VIEW=${WARP_VIEW:-$CAMERAS --warp_back}
 # "--part_looks --sparse_turned 0.4" adds bricks in any colour, white and clear ones too, and bricks
 # that lie with the underside up or on the long side
 TEACHER=${TEACHER:-}
+# where the bricks lie. "--wide_area" is the bare desk, over about twice the tray's floor, with the
+# boxes further out. "--tray --tray_lean 45 --flat_tray" is the tray printed for the rig
+SCENE=${SCENE:---tray --tray_lean 30 --deep_tray}
 SPREAD=${SPREAD:-1.5} # each episode's calibration error, on the demonstrations alone
 export MUJOCO_GL=${MUJOCO_GL:-egl} PYTHONPATH=$REPO/source
 LAB=${LAB_PYTHON:-$REPO/.venv/bin/python}
@@ -107,12 +111,12 @@ record() { # heap $1: the scene of the readiness suite, on the train split, at t
     local name
     name=$(printf 'rig_%04d' "$1")
     [ ! -f "$WORK/shards/$name.meta.json" ] || return 0
-    # shellcheck disable=SC2086 # TEACHER and VIEW are lists of flags
+    # shellcheck disable=SC2086 # SCENE, TEACHER and VIEW are lists of flags
     "$LAB" scripts/mj_generate_batch.py --out_dir "$WORK/shards" --shard_name "$name" \
         --attempts 1 --num_envs 1 --run_seed $((SEED + $1)) --layout_seed $((SEED + 5000 + $1)) \
         --heap_k "${HEAP_K:-10}" --sparse_gap 0.035 --parts_split train --episode_draws \
-        --gripper continuous --perceived --tray --desk_boxes 4 --tray_lean 30 --deep_tray \
-        --deep_box_floor --release_lean --carry_via --passenger_check --wall_band_cont \
+        --gripper continuous --perceived $SCENE --desk_boxes 4 --deep_box_floor --release_lean \
+        --carry_via --passenger_check --wall_band_cont \
         --descend_speed 3.0 --lift_hold_steps 10 --release_steps 10 --landing_steps 15 \
         --close_steps 25 --close_guard --abandon_cycle --end_at_done \
         $TEACHER $VIEW --camera_spread "$SPREAD" > "$WORK/shards/$name.log" 2>&1 \
@@ -155,7 +159,7 @@ data() {
     [ "$FEW" -ge 1 ] && [ "$FEW" -lt "$HEAPS" ] || fail "want 1 <= FEW < HEAPS"
     [ -x "$CONVERT" ] || bash lerobot_stack/setup_lerobot_env.sh || fail "no conversion venv"
     export -f record
-    export LAB WORK SEED TEACHER VIEW SPREAD HEAP_K
+    export LAB WORK SEED SCENE TEACHER VIEW SPREAD HEAP_K
     seq 0 $((HEAPS - 1)) | OMP_NUM_THREADS=1 xargs -P "$JOBS" -I{} bash -c 'record {}'
     local shards=() few=() rest=() i shard
     for ((i = 0; i < HEAPS; i++)); do

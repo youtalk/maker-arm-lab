@@ -133,6 +133,19 @@ def test_data_records_the_view_of_the_chosen_overhead_camera(run, extra, offset)
         assert ("--flow" in args) == ("TEACHER" in extra)
 
 
+@pytest.mark.parametrize("scene", ["", "--wide_area", "--tray --tray_lean 45 --flat_tray"])
+def test_the_recorder_takes_the_flags_of_each_scene(run, scene):
+    from helpers import load_script
+
+    code, out, rows = run("data", OVERHEAD="shelf", TEACHER="--part_looks", SCENE=scene)
+    assert code == 0, out
+    batch = load_script("mj_generate_batch")
+    args = batch.parse_args(rows[0][3])
+    assert args.tray == ("wide" not in scene) and args.deep_tray == (not scene)
+    stress = batch.stress_from_args(args)
+    assert (stress.wide_area, stress.flat_tray) == ("wide" in scene, "flat" in scene)
+
+
 @pytest.mark.parametrize("overhead", ["phone", "stand", "shelf"])
 def test_the_script_and_the_heap_clients_agree_on_the_view(overhead):
     """The views of the script parse, for the recorder and for the readiness suite."""

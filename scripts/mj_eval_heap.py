@@ -41,7 +41,7 @@ os.environ.setdefault("MUJOCO_GL", "egl")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lerobot_stack"))
 import policy_client
-from maker_arm_lab.core import oracle, perception
+from maker_arm_lab.core import desk_boxes, oracle, perception
 from maker_arm_lab.core.batch_loop import (
     MAX_HEAP_K,
     PARTS_SPLITS,
@@ -688,6 +688,10 @@ def main(argv=None, parser_cls=_TokenEmittingParser, run=None, episode_s=None) -
         draw["slot_colors"] = perm
         parts = heap_parts(args)
         stress = stress_from_args(args)
+        if stress.wide_area:
+            desk_boxes.use_wide_area()
+        if stress.flat_tray:
+            desk_boxes.use_flat_tray()
         env = MjLegoSortEnv(
             args.num_envs,
             draw,
