@@ -25,12 +25,13 @@ import time
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import Point
+from geometry_msgs.msg import Point, TransformStamped
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import CameraInfo as CameraInfoMsg
-from sensor_msgs.msg import CompressedImage, Image, JointState
+from sensor_msgs.msg import CompressedImage, Image
+from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker, MarkerArray
 
 from maker_arm_lab.real.frames import Arrival, CameraInfo, DepthFrame, JpegFrame, relay
@@ -139,8 +140,8 @@ class ViewSender:
     """Publishes pictures for a person who watches in Conduit (``scripts/real_view.py``), as
     ``/view/<name>/image_raw/compressed``. Best effort with a queue of one: a slow network loses
     pictures and delays nobody. ``send_scene`` publishes shapes on ``/view/scene``, which a device
-    that joins later gets too, and ``send_joints`` the arm's pose for ``robot_state_publisher``. The
-    caller handles the signals."""
+    that joins later gets too, and ``send_desk`` the frame they stand on. The caller handles the
+    signals."""
 
     def __init__(self, names):
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
@@ -154,7 +155,7 @@ class ViewSender:
         }
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._scene = self._node.create_publisher(MarkerArray, "/view/scene", latched)
-        self._joints = self._node.create_publisher(JointState, "/joint_states", 1)
+        self._frames = self._node.create_publisher(TFMessage, "/tf_static", latched)
 
     def send(self, name: str, jpeg: bytes, at_ns: int) -> None:
         msg = CompressedImage(format="jpeg", data=array.array("B", jpeg))
@@ -180,10 +181,12 @@ class ViewSender:
             msg.markers.append(m)
         self._scene.publish(msg)
 
-    def send_joints(self, names, positions) -> None:
-        msg = JointState(name=list(names), position=[float(q) for q in positions])
-        msg.header.stamp = self._node.get_clock().now().to_msg()
-        self._joints.publish(msg)
+    def send_desk(self, parent: str, frame_id: str, z: float) -> None:
+        """Put ``frame_id`` at the height ``z`` of ``parent``, without a turn."""
+        desk = TransformStamped(child_frame_id=frame_id)
+        desk.header.frame_id, desk.header.stamp = parent, self._node.get_clock().now().to_msg()
+        desk.transform.translation.z, desk.transform.rotation.w = float(z), 1.0
+        self._frames.publish(TFMessage(transforms=[desk]))
 
     def close(self) -> None:
         self._node.destroy_node()
