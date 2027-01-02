@@ -514,6 +514,19 @@ def test_build_world_checks_the_desk_before_it_connects_the_arm():
     assert body.index("dynamics = load_model(args)") < connect
 
 
+@pytest.mark.parametrize("floor, reach", [((0.14, 0.18), 0.28), ((0.20, 0.216), 0.31)])
+def test_a_tray_beyond_the_old_reach_widens_it(monkeypatch, floor, reach):
+    from maker_arm_lab.core import layout
+
+    for name in ("SCATTER_MAX_RADIUS", "REACH_WEDGE_RADIUS", "X_LIMIT_MARGIN"):
+        monkeypatch.setattr(layout, name, getattr(layout, name))
+    far = (0.285, 0.1)
+    assert not layout.in_reach(*far, layout.DEFAULT_BIN_LAYOUT)
+    real_eval_heap.reach_the_tray(RigConfig(tray_centre=(0.195, 0.0), tray_interior=floor))
+    assert layout.SCATTER_MAX_RADIUS == reach
+    assert layout.in_reach(*far, layout.DEFAULT_BIN_LAYOUT) == (reach > 0.3)
+
+
 def test_the_row_grid_is_a_switch_that_is_off_and_reaches_the_env():
     parse = real_eval_heap.parse_args
     assert parse(ARGS).row_grid is False  # as every run so far
