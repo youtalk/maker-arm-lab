@@ -44,7 +44,7 @@ QUESTION = "Type yes"
 """In the script's question before the torque comes on."""
 ASKS = {"serve": "serve: TORQUE goes ON", "go": "go: the arm MOVES", "home": "home: the arm MOVES"}
 HOLDS = ("HALT: the arm HOLDS", "Torque is still ON", "Danger? RED button!")
-"""Short lines: Conduit cuts a log line on half a phone's width after 22 characters."""
+"""Short lines: a log panel as wide as an iPhone shows about 30 characters, one of half the width 12."""
 MOVING = "^bash [^ ]*real_steps/arm.sh (check|serve|walk|jaws|client|up|back|go|home)"
 """A running step, as ``pgrep -f`` finds it."""
 NOT_THE_ARMS = ("ROS_", "AMENT_", "RMW_", "ZENOH_", "PYTHON", "LD_")

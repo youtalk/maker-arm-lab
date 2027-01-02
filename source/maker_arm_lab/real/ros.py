@@ -202,7 +202,7 @@ class ButtonServer:
 
     def __init__(self, names, press):
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
-        self._node = rclpy.create_node("maker_arm_buttons")
+        self._node = rclpy.create_node("arm")  # short: Conduit's log shows it before each line
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self._state = self._node.create_publisher(String, "/arm/state", latched)
         self._line = ""
