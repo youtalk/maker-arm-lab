@@ -98,7 +98,7 @@ class Steps:
                 self._asks = None
                 self._answer("no")
             ok, now = self._now("halt")
-            return ok, [*now, *HOLDS]
+            return ok, now if "no daemon" in now[0] else [*now, *HOLDS]
         with self._lock:
             if step == "confirm":
                 return self._confirm()

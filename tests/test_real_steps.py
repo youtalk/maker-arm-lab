@@ -306,6 +306,7 @@ def test_conduits_buttons_take_the_arm_through_a_run(arm, put, tmp_path):
         assert any("THE ARM HOLDS" in line for line in said)
         assert steps.press("home")[0] and steps.press("confirm")[0]
         hears("home: ended (0)")
+        assert steps.press("halt") == (True, "nothing moves the arm no daemon")
         assert steps.press("status") == (True, "no daemon")
     finally:
         stop.set()
