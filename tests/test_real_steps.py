@@ -310,6 +310,27 @@ def test_a_ctrl_c_on_the_way_home_holds_the_arm_and_says_so(arm, put, tmp_path):
     assert "GOOD release" in arm("home")
 
 
+def test_a_halt_counts_from_the_moment_of_the_command(arm, put, tmp_path):
+    put(f"REST={WAKES}")
+    arm("serve", typed="yes\n")
+    halt = tmp_path / "runs" / "sim.halt"
+    halt.touch()
+    assert "NOT STARTED walk" in arm("walk", CHAIN="1", BEGAN=str(time.time() - 1))
+    os.utime(halt, (time.time() - 5,) * 2)
+    assert "GOOD walk" in arm("walk")  # a halt from before the command
+    # one between the start of `home` and its first line, which deleted the file once
+    put('[ "$STEP$COMES" != home1 ] || touch "$ARM_DATA/runs/sim.halt"')
+    assert "THE ARM HOLDS" in arm("home", COMES="1")
+    assert "GOOD release" in arm("home", COMES="0")
+
+
+def test_a_halt_reaches_a_move_that_starts_a_moment_later(arm):
+    late = "sleep 0.3; exec -a 'x/maker-arm-cli run --interface sim ' sleep 20"
+    move = subprocess.Popen(["bash", "-c", late])
+    arm("halt")
+    assert move.wait(timeout=5) == -signal.SIGINT
+
+
 def test_a_step_out_of_its_order_moves_nothing(arm, waits):
     assert arm("walk") == "NO: no daemon runs, serve comes first\n"
     out = arm("serve", typed="yes\n", SIM_TEMP_C="48")

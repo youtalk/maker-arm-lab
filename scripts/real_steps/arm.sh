@@ -14,6 +14,9 @@
 # Ctrl-C does the same as halt. The e-stop cuts the power: the arm FALLS. A person is at the e-stop
 # from serve to release. ARM_IF=sim rehearses every step on the simulated arm.
 set -u
+# When the person gave this command, in s, also for the steps that it starts
+[ -n "${CHAIN:-}" ] || BEGAN=${EPOCHREALTIME/,/.}
+export BEGAN
 STEP=${1:-}
 BRICKS=${2:-0}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -81,6 +84,10 @@ run_plan() {
 }
 # move NAME PLACE FLAGS...: a motion that must end at PLACE
 move() {
+  ! halted || { # the last word before the arm moves
+    echo "NOT STARTED $1: a halt came first"
+    exit 1
+  }
   run_plan "$1" "${@:3}" 2>&1 | grep -i "error\|warn"
   now
   if [ "$AT" = "$2" ] && [ "$MODE" = holding ]; then
@@ -94,12 +101,19 @@ move() {
 # A chain of steps, each in a shell of its own, so that Ctrl-C ends the step and is seen here too.
 step() { bash "$HERE/arm.sh" "$@"; }
 chain() {
-  [ -n "${CHAIN:-}" ] || rm -f "${HALT:?}"
   export CHAIN=1
   CUT=
   trap 'CUT=1' INT
 }
-halted() { [ -n "$CUT" ] || [ -e "$HALT" ]; }
+# A halt counts if its file is newer than the command that asks. No step deletes the file: that lost
+# a halt between the start of `go` and its first line. 20 ms of grace, for the file's time comes from
+# the kernel's ticks.
+halted() {
+  local at
+  [ -z "${CUT:-}" ] || return 0
+  at=$(stat -c %.6Y "$HALT" 2> /dev/null) || return 1
+  awk "BEGIN {exit !($at > $BEGAN - 0.02)}"
+}
 stay() {
   echo ">>> THE ARM HOLDS, and its motors get warm: $(told)"
   echo ">>> Look at the arm, then type the step:  home"
@@ -253,6 +267,7 @@ case $STEP in
     exec > >(tee -ai "$LOG/$ARM_IF.home.log") 2>&1
     TEE=$!
     trap 'exec >&- 2>&-; wait "$TEE"' EXIT
+    halted && stay
     [ "$AT" = rest ] || {
       [ "$AT" = start ] || [ "$AT" = between ] || step up || stay
       halted && stay
@@ -278,8 +293,10 @@ case $STEP in
     [ "$AT" = start ] || no "the arm is not at the start pose (it is: $AT)"
     [ -n "${CALLED:-}" ] || call  # by `go`, before the walk
     read -r PID L < "$WAITS"
+    halted && stay
     trap 'CUT=1; kill -INT "$PID" 2> /dev/null' INT HUP TERM
     touch "$CALL.arm"
+    ! halted || kill -INT "$PID" 2> /dev/null
     # the client's own advice after its token is to release the arm: here that would drop it
     (
       trap '' INT
@@ -329,10 +346,12 @@ case $STEP in
     call
     export CALLED=1
     hears CLIENT_SEES || {
+      halted && stay
       echo ">>> The client gave up, and nothing has moved."
       step home
       exit 1
     }
+    halted && stay
     step walk || {
       now
       [ "$AT" = rest ] && ! halted && exit 1
@@ -379,9 +398,22 @@ case $STEP in
 
   halt)
     touch "$HALT"
-    pkill -INT -f -- "maker-arm-cli run --interface $ARM_IF " ||
-      pkill -INT -f -- "real_eval_heap.py .*--socket $SOCKET" || echo "nothing moves the arm"
-    sleep .5
+    # The signal again and again, until no step has moved the arm for 0.6 s: one that was just
+    # starting is met too. Both programs take a second signal well.
+    HIT=
+    QUIET=0
+    for K in {0..59}; do
+      if pkill -INT -f -- "maker-arm-cli run --interface $ARM_IF "; then
+        HIT=1
+        QUIET=0
+      else
+        [ $((K % 3)) != 0 ] || ! pkill -INT -f -- "real_eval_heap.py .*--socket $SOCKET" || HIT=1
+        QUIET=$((QUIET + 1))
+        [ "$QUIET" -lt 6 ] || break
+      fi
+      sleep .1
+    done
+    [ -n "$HIT" ] || echo "nothing moves the arm"
     told
     ;;
 
