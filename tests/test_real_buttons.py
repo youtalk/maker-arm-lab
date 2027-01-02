@@ -113,8 +113,9 @@ def test_the_torque_waits_for_the_confirm_of_the_scripts_own_question(arm):
     assert arm.press("serve")[0]
     arm.hears("CONFIRM serve?")
     assert "torque" not in arm.did()
-    assert arm.press("go") == (False, "NO: serve still runs")
+    assert arm.press("go") == arm.press("serve") == (False, "NO: press CONFIRM")
     assert arm.press("confirm")[0]
+    assert arm.press("go") == (False, "NO: serve still runs")
     arm.hears("serve: ended (0)")
     assert "torque" in arm.did()
     arm.hears("THE SHOULDER IS HOT")  # heat.py writes to serve's terminal

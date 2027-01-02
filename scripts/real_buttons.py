@@ -129,7 +129,7 @@ class Steps:
 
     def busy(self) -> str:
         if self._child is not None:
-            return f"{self._step} still runs"
+            return f"{self._step} still runs" if self._asks is None else "press CONFIRM"
         seen = subprocess.run(["pgrep", "-f", MOVING], capture_output=True, check=False).stdout
         return "a terminal's step runs" if seen else ""
 
