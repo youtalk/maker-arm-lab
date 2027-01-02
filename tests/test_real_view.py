@@ -209,6 +209,8 @@ def test_a_child_ends_with_a_killed_viewer():
         "s = importlib.util.spec_from_file_location('v', 'scripts/real_view.py')\n"
         "v = importlib.util.module_from_spec(s); s.loader.exec_module(v)\n"
         "c = subprocess.Popen([*v.WITH_PARENT, 'sleep', '60'])\n"
+        # Before `sleep` runs, setpriv did not ask for the signal yet.
+        "while open(f'/proc/{c.pid}/comm').read() != 'sleep\\n': time.sleep(0.01)\n"
         "print(c.pid, flush=True); time.sleep(60)"
     )
     viewer = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
